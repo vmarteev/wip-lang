@@ -567,6 +567,9 @@ extend Lowerer {
 		self.aliasStack.push((module, sym))
 		self.enter(self.moduleOf(module), source.ast, source.imports.clone())
 		val ty = self.resolveTy(source.decl.ty)
+		val differs =
+			self.writesTargetType(source.decl.ty) ||
+			self.declaredForAnotherTarget(module as u32, sym)
 		self.enter(hereModule, &hereAst, hereImports)
 		self.aliasStack.pop()
 		self.typeParams = typeParams
@@ -586,6 +589,7 @@ extend Lowerer {
 			return said
 
 		updated.ty = ty
+		updated.differsByTarget = differs
 		self.modules[module].aliases.put(sym, updated)
 		return ty
 	}
@@ -917,6 +921,7 @@ extend Lowerer {
 						.Some((n, _)) => n
 						.None => .None
 					},
+					differsByTarget: self.writesTargetType(f.ty),
 				),
 			)
 		}
@@ -1017,48 +1022,66 @@ extend Lowerer {
 		}
 	}
 
-	/// The defaults of these functions' parameters, once every function is
-	/// declared: each with the function's type parameters in scope, since one
-	/// that is code is generic as the function is.
-	var fn checkParamDefaults(defaults: &[(FnId, i64, ast::ExprId, Option<Ty>)]) = {
-		for (id, index, value, selfTy) in defaults {
+	/// The defaults of `id`'s parameters, checked now where they are not
+	/// yet: in the file that declares it, with its type parameters in scope,
+	/// since one that is code is generic as the function is, and a method's
+	/// `Self`. A call asks before it reads them, so a field's default that
+	/// leaves one out finds them, however the two are ordered.
+	var fn ensureParamDefaults(id: FnId) = {
+		val .Some(pending) = self.pendingParamDefaults.remove(&id) else return
+		val visit = self.visit(pending.file)
+		self.typeParams = self.program.fns[id].generics.clone()
+		self.selfTy = pending.selfTy
+		for (index, value) in pending.params {
 			val ty = self.program.fns[id].params[index].ty
 			if self.hasError(ty) then
 				continue
 
-			// A default is read as the signature is, with the function's type
-			// parameters, and a method's `Self`, in scope.
-			self.typeParams = self.program.fns[id].generics.clone()
-			self.selfTy = selfTy
-			val default = self.defaultOf(value, ty)
-			self.program.fns[id].params[index].default = default
+			self.program.fns[id].params[index].default = self.defaultOf(value, ty)
 		}
-		self.typeParams.clear()
-		self.selfTy = .None
+		self.returnFrom(visit)
 	}
 
 	/// The defaults of `def`'s fields, checked now where they are not yet: in
-	/// the file that declares them, from wherever they were asked for, which
-	/// is put back as it was. A literal asks before it reads them, so one in
-	/// another type's default finds them however the two are ordered.
+	/// the file that declares them, from wherever they were asked for. A
+	/// literal asks before it reads them, so one in another type's default
+	/// finds them however the two are ordered.
 	var fn ensureDefaults(def: TypeDef) = {
 		val .Some(source) = self.defaultSources.remove(&def) else return
-		val hereAst = self.ast
-		val hereModule = self.current
-		val hereImports = self.imports.clone()
-		val lambdas = mem::replace(&var self.lambdas, source.lambdas.clone())
-		val lambdaEnvs = mem::replace(&var self.lambdaEnvs, source.lambdaEnvs.clone())
-		val generators = mem::replace(&var self.generators, source.generators.clone())
-		val typeParams = mem::replace(&var self.typeParams, Vec())
-		val selfTy = mem::replace(&var self.selfTy, .None)
-		self.enter(source.module, source.ast, source.imports.clone())
+		val visit = self.visit(source.file)
 		self.checkFieldDefaults([(source.item, def)])
-		self.enter(hereModule, &hereAst, hereImports)
-		self.lambdas = lambdas
-		self.lambdaEnvs = lambdaEnvs
-		self.generators = generators
-		self.typeParams = typeParams
-		self.selfTy = selfTy
+		self.returnFrom(visit)
+	}
+
+	/// Enters `file` to check a default it declares, in a body of its own and
+	/// with no type parameters in scope, and answers what was put aside for
+	/// it, which `returnFrom` puts back.
+	var fn visit(file: i64): Visit = {
+		val source = self.defaultFiles[file].clone()
+		val visit = Visit(
+			ast: self.ast,
+			module: self.current,
+			imports: mem::replace(&var self.imports, FileImports()),
+			lambdas: mem::replace(&var self.lambdas, source.lambdas),
+			lambdaEnvs: mem::replace(&var self.lambdaEnvs, source.lambdaEnvs),
+			generators: mem::replace(&var self.generators, source.generators),
+			typeParams: mem::replace(&var self.typeParams, Vec()),
+			selfTy: mem::replace(&var self.selfTy, .None),
+			state: mem::replace(&var self.state, BodyState()),
+		)
+		self.enter(source.module, source.ast, source.imports)
+		return visit
+	}
+
+	/// Puts back what `visit` put aside.
+	var fn returnFrom(visit: Visit) keeps visit = {
+		self.enter(visit.module, visit.ast, visit.imports)
+		self.lambdas = visit.lambdas
+		self.lambdaEnvs = visit.lambdaEnvs
+		self.generators = visit.generators
+		self.typeParams = visit.typeParams
+		self.selfTy = visit.selfTy
+		self.state = visit.state
 	}
 
 	var fn checkFieldDefaults(types: &[(Declared, TypeDef)]) = {
@@ -2238,6 +2261,7 @@ extend Lowerer {
 			instanceOf: .None,
 			params:,
 			ret:,
+			resultDiffersByTarget: sig.ret is .Some(t) && self.writesTargetType(t),
 			retSpan: match sig.ret {
 				.Some(t) => file.types[t].span
 				.None => .None
@@ -2638,6 +2662,7 @@ extend Lowerer {
 				span: p.span,
 				default: .None,
 				implicit: p.isImplicit,
+				differsByTarget: self.writesTargetType(p.ty),
 			))
 		}
 		return (params, deferred)

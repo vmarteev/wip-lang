@@ -645,6 +645,56 @@ fn main() = {
 }
 ```
 
+A lent closure, and one kept in a `val`, captures of a variable the parts
+its body reaches, where it reaches the variable only through fields:
+`self.handlers[row].rules` captures `self.handlers`, and nothing else of
+`self`. So a callback in a method may read one field of `self` while
+another is lent `&var` beside it, and two closures lent to one call may
+each write a field of one struct. Of a part and a part inside it, the
+outer is captured; a variable the body names whole, passing it or calling
+its method, is captured whole, and so is what an owned closure captures:
+
+```wip,run
+struct Field {
+    text: String = ""
+    most: i64 = 2
+
+    // The callback reads `self.most` while `self.text` is lent beside it.
+    var fn typed(letter: str) = edit(&var self.text, (text) => {
+        if text.len() < self.most then text.push(letter)
+    })
+}
+
+fn edit(text: &var String, f: &var (text: &var String) => void) = f(&var text)
+
+fn main() = {
+    var field = Field()
+    for letter in ["a", "b", "c"] do
+        field.typed(letter)
+
+    assert(field.text == "ab")
+}
+```
+
+```wip,error=E0413
+struct Counts {
+    lines: i64 = 0
+    words: i64 = 0
+}
+
+fn both(first: &var () => void, second: &var () => void) = {
+    first()
+    second()
+}
+
+fn main() = {
+    var counts = Counts()
+    both(() => counts.lines += 1, () => counts.words += 1)
+    // Both write `counts.lines`.
+    both(() => counts.lines += 1, () => counts.lines += 2)
+}
+```
+
 What calls a closure one call at a time, in order — a slice's `map`,
 `filter`, `fold`, `find` and `any`, an `Option`'s `map`, an iterator's
 `fold` and `find` — takes `&var (…) => R`, so the closure may change what it
@@ -941,10 +991,22 @@ length of an array given where `[T; N]` is taken: `total([1, 2, 3])` is
 `total<3>`, which a call writes with a constant's name, `total<SIDE>(…)`.
 Where they cannot be, they are written at the call: `firstEqual<i64>(…)`.
 A generic type's static function is called through the type, and the
-type's arguments are written after its name, `Pair<i64>::zero()`; the
-function's own are still inferred.
+type's arguments are written after its name, `Pair<i64>::zero()`. The
+function's own are inferred, or written after the function's name,
+`Pair::of<char>(...)`, as after a method's; the type's are then inferred.
+A path has one list of them, so one of the two is inferred.
 
 ```wip,run
+interface Unit {
+    static fn name(): str
+}
+
+struct Metres
+
+extend Metres: Unit {
+    static fn name(): str = "m"
+}
+
 struct Pair<T> {
     first: T
     second: T
@@ -955,11 +1017,19 @@ extend Pair<T> {
         Pair(first: a, second: b),
         tag,
     )
+
+    // `U` is in no parameter, so a call writes it.
+    static fn measured<U: Unit>(a: T, b: T): (Pair<T>, str) = (
+        Pair(first: a, second: b),
+        U::name(),
+    )
 }
 
 fn main() = {
     val (pair, tag) = Pair<i64>::of(1, 2, 'x')
     assert(pair.first + pair.second == 3 && tag == 'x')
+    val (_, unit) = Pair::measured<Metres>(1.5, 2.5)
+    assert(unit == "m")
 }
 ```
 

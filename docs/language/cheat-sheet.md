@@ -77,11 +77,13 @@ for the first of several conditions; `match` for the values of one thing.
 
 ```wip,run
 var total = 0
-for i in 0..5 {
+for i in 0..5 do
     total += i // 0, 1, 2, 3, 4
-}
-for x in [10, 20] do
+
+for (at, x) in [10, 20].indexed() {
+    assert(at < 2)
     total += x
+}
 
 var n = 3
 while n > 0 do
@@ -96,11 +98,13 @@ assert(total == 40 && n == 0)
 ```
 
 `do` before a body of one statement, braces for more, or for a loop in a
-loop. [Page 4](04-expressions.md#loops)
+loop; `indexed()` walks a list with each position.
+[Page 4](04-expressions.md#loops)
 
 ## Structs and enums
 
 ```wip,run
+@derive(Eq)
 struct Point {
     x: f64
     y: f64
@@ -123,6 +127,8 @@ fn area(shape: &Shape): f64 = match shape {
 fn main() = {
     val p = Point(x: 3.0, y: 4.0) // two fields or more are named
     assert(p.length() == 5.0)
+    val y = 4.0
+    assert(Point(x: 3.0, y:) == p) // `y:` is `y: y`
     assert(area(.Rect(width: 2.0, height: 3.0)) == 6.0)
     val shape = Shape::Circle(radius: 1.0) // nothing expected: the enum's name
     assert(shape is .Circle(..) && area(&shape) == 3.0)
@@ -282,9 +288,71 @@ fn main() = {
 
 [Page 7](07-references.md#projections-lending-a-place-out-of-a-call), and [what a signature says about borrows](07-references.md#what-a-signature-says-about-borrows)
 
+## Places as values
+
+```wip,run
+struct Palette {
+    chosen: i64 = 0
+}
+
+struct Settings {
+    darkMode: bool = false
+    volume: i64 = 5
+    palette: Option<Palette> = .None
+}
+
+// A control keeps the place it changes: it reads it from a `&` and
+// writes it from a `&var`, in whatever state it is given.
+struct Toggle<S> {
+    place: lend (s: &S) => &bool
+}
+
+fn press<S>(toggle: &Toggle<S>, state: &var S) = {
+    val now = toggle.place(&state)
+    toggle.place(&var state) = !now
+}
+
+fn raise(state: &var Settings, at: (s: &var Settings) => &var i64) = {
+    at(&var state) += 1
+}
+
+fn main() = {
+    var settings = Settings()
+    val dark: Toggle<Settings> = Toggle(place: .darkMode) // a field's path
+    press(&dark, &var settings)
+    raise(&var settings, .volume)
+    raise(&var settings, (s) => lend s.volume) // the same, as a lambda
+    assert(settings.darkMode && settings.volume == 7)
+
+    // `?` where the place may not be there: changed only where it is.
+    val chosen: lend (s: &Settings) => Option<&i64> = .palette?.chosen
+    assert(!chosen(&var settings, (n) => n += 1))
+    settings.palette = Palette()
+    assert(chosen(&var settings, (n) => n += 1))
+    assert(settings.palette is .Some(palette) && palette.chosen == 1)
+}
+```
+
+A function value may lend a place of its one reference argument, and its
+call is a place: read, written and lent on. A path that begins with a dot,
+`.darkMode` or `.items[at].done`, is such a function written short.
+[Page 7](07-references.md#a-function-value-that-lends-a-place)
+
 ## Errors
 
 ```wip,run
+import std::collections::{Map}
+
+struct Person {
+    nickname: Option<String> = .None
+}
+
+// `x[k]?`: the element, or nothing.
+fn nickname(
+    people: &Map<str, Person>,
+    key: str,
+): Option<i64> = people[&key]?.nickname?.len()
+
 fn parse(text: str): Result<i64, str> = {
     val n = text.toInt().mapErr((_) => "not a number")?
     if n < 0 then
@@ -309,11 +377,15 @@ fn main() = {
     assert(save("a").isOk())
     val sure = parse("3").unwrap() // a panic where it holds an error
     assert(sure == 3)
+    var people: Map<str, Person> = Map()
+    people.put("bo", Person(nickname: "Bobby")) // made a `String`, then `.Some`
+    assert(nickname(&people, "bo") == 5)
 }
 ```
 
 A value where an `Option` or a `Result` is expected is its `.Some` or its
-`.Ok`; `.None` and `.Err(…)` are written. `?` passes an error up; `panic`
+`.Ok`, a literal made a `String` first where one is held; `.None` and
+`.Err(...)` are written. `?` passes an error up; `panic`
 and `assert` stop the program, for what must not happen. A helper that
 takes `implicit at: Location` is told its caller's place, and
 `panic(message, at: at)` reports it there. [Page 9](09-errors.md)
@@ -424,7 +496,8 @@ import geometry::{Point, origin}
 fn main() = {
     var p = origin()
     p.y = 5 // `pub var`: any module writes it
-    assert(p.x == 0 && p.y == 5)
+    val q = Point(x: 0, y: 5) // every field seen here: built here too
+    assert(p.x == q.x && p.y == q.y)
 }
 
 // file: geometry/geometry.wip
@@ -433,10 +506,14 @@ pub struct Point {
     pub var y: i64
 }
 
-pub fn origin(): Point = Point(x: 0, y: 0)
+pub fn origin(): Point = Point(x: 0, y: offset())
+
+// `package`: seen by the modules of this package, and no other's.
+package fn offset(): i64 = 0
 ```
 
-A directory is a module, and `pub` is what it exports. [Page 2](02-modules.md)
+A directory is a module, and `pub` is what it exports; `package` is what
+the modules of one package share. [Page 2](02-modules.md)
 
 ## The tools
 
@@ -447,8 +524,10 @@ A directory is a module, and `pub` is what it exports. [Page 2](02-modules.md)
 | `wip test .` | runs the `@test` functions of `*.test.wip` files |
 | `wip check main.wip` | checks without building |
 | `wip fmt .` | lays the code out |
-| `wip fix .` | makes the fixes that change no meaning: a needless `clone()` or `move` |
+| `wip fix .` | makes the fixes that change no meaning: a needless `clone()`, `move` or cast |
 | `wip doc .` | writes the documentation of what a module exports |
 | `wip bindgen header.h` | writes a module that calls a C library |
+| `wip debug main` | starts the debugger on a debug build |
+| `wip cache` | says where builds are kept, and how large |
 
 [Page 12](12-tools.md)

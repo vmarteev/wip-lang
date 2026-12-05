@@ -158,6 +158,7 @@ extend Lowerer {
 		for p in params {
 			val local = self.declare(p.name, p.ty, .Param, p.nameSpan)
 			self.state.body.locals[local].implicit = p.implicit
+			self.state.body.locals[local].differsByTarget = p.differsByTarget
 			self.state.body.params.push(local)
 		}
 		val value =
@@ -322,7 +323,13 @@ extend Lowerer {
 	}
 
 	var fn declare(name: Symbol, ty: Ty, kind: LocalKind, span: Span): LocalId = {
-		val id = self.state.body.locals.add(Local(name:, ty:, kind:, span:))
+		val id = self.state.body.locals.add(Local(
+			name:,
+			ty:,
+			kind:,
+			span:,
+			differsByTarget: self.state.fromTarget,
+		))
 		val last = self.state.scopes.len() - 1
 		self.state.scopes[last].put(name, id)
 		return id
@@ -658,6 +665,10 @@ extend Lowerer {
 					if mutable then .Var else .Let(Span::new(keyword, keyword + 3))
 				val local = self.declare(name.sym, ty, localKind, name.span)
 				self.state.body.locals[local].implicit = isImplicit
+				self.state.body.locals[local].differsByTarget = match written {
+					.Some(t) => self.writesTargetType(t)
+					.None => self.mayDifferByTarget(kept)
+				}
 				if waits {
 					self.state.pendingLocals.put(local, PendingLocal(
 						init:,
@@ -1111,7 +1122,9 @@ extend Lowerer {
 			.None => ERROR
 		}
 		val before = self.state.body.locals.len()
+		val fromTarget = self.boundFrom(e)
 		val pattern = self.elementPattern(&binding, elementTy, elem, kind, e)
+		self.state.fromTarget = fromTarget
 		self.aliasesInto(before, e)
 		val checkedBody = self.loopBody(label, &body)
 		self.state.scopes.pop()
@@ -1136,9 +1149,14 @@ extend Lowerer {
 			val l = self.operand(lo, .None)
 			(l, self.operand(hi, self.tyOf(l)))
 		}
-		val loTy = self.tyOf(low)
-		val hiTy = self.tyOf(high)
+		// A bound that never ends counts in the other's type: the loop is
+		// never reached.
+		val loTy =
+			if self.tyOf(low) == NEVER && self.tyOf(high) != NEVER then self.tyOf(high)
+			else self.tyOf(low)
+		val hiTy = if self.tyOf(high) == NEVER then loTy else self.tyOf(high)
 		val ty = when {
+			loTy == NEVER => I64
 			self.isPoisoned(loTy) || self.isPoisoned(hiTy) => ERROR
 			loTy == hiTy && self.program.types.isInteger(loTy) => loTy
 			else => {
@@ -1150,6 +1168,9 @@ extend Lowerer {
 			}
 		}
 		self.state.scopes.push(Map())
+		val fromTarget = self.state.fromTarget
+		self.state.fromTarget =
+			fromTarget || self.mayDifferByTarget(low) || self.mayDifferByTarget(high)
 		val local: Option<LocalId> = match binding.kind {
 			.Binding(symbol, isVar) => self.declare(
 				symbol,
@@ -1170,6 +1191,7 @@ extend Lowerer {
 				Option::None
 			}
 		}
+		self.state.fromTarget = fromTarget
 		val checkedBody = self.loopBody(label, &body)
 		self.state.scopes.pop()
 		return .ForRange(binding: local, lo: low, hi: high, inclusive:, body: checkedBody)
@@ -1208,8 +1230,14 @@ extend Lowerer {
 			val l = self.operand(lo, .None)
 			(l, self.operand(hi, self.tyOf(l)))
 		}
+		// A low bound that never ends leaves before the high one is worked
+		// out; a high one that never ends leaves the range counting in the
+		// low one's type.
+		if self.tyOf(low) == NEVER then
+			return low
+
 		val loTy = self.tyOf(low)
-		val hiTy = self.tyOf(high)
+		val hiTy = if self.tyOf(high) == NEVER then loTy else self.tyOf(high)
 		if self.isPoisoned(loTy) || self.isPoisoned(hiTy) then
 			return self.errorExpr(span)
 
@@ -1454,16 +1482,23 @@ extend Lowerer {
 		// A `then` branch that takes its type from beside it, `1.0`, takes
 		// the `else` branch's: checked after it, with the condition's
 		// bindings put back in scope for it.
-		if hint.isNone() && self.blockTakesTypeBeside(&thenBlock) && !self.takesTypeBeside(elseAt) {
+		if hint.isNone() &&
+			self.blockPartTakesTypeBeside(&thenBlock) &&
+			!self.partTakesTypeBeside(elseAt) {
 			val matched = self.takeMatched()
 			val .Some(bindings) = self.state.scopes.pop() else panic("the condition's scope")
-			val (checkedElse, elseTy) = self.elseBlock(elseAt, .None)
+			var (checkedElse, elseTy) = self.elseBlock(elseAt, .None)
 			self.state.scopes.push(bindings)
 			self.state.matched.append(matched)
-			val expected: Option<Ty> = if elseTy != NEVER then elseTy else .None
+			val undecided = checkedElse.value is .Some(value) && self.decidesNothing(value)
+			val expected: Option<Ty> = if elseTy != NEVER && !undecided then elseTy else .None
 			val reported = self.errorsReported()
 			val (checkedThen, thenTy) = self.checkBlock(&thenBlock, expected)
 			self.endScope()
+			if undecided && checkedElse.value is .Some(value) {
+				checkedElse.value = self.coerce(value, thenTy, .None)
+				elseTy = thenTy
+			}
 			// A branch that could not take the other's type has been reported,
 			// and the `if` says nothing more of its type.
 			val ty = when {

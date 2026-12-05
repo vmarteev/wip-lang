@@ -2,6 +2,78 @@
 
 Each version published, newest first.
 
+## 0.21.0 - 2026-12-05
+
+**The language**
+
+- **A value made the success, then wrapped:** where an `Option<T>` or a
+  `Result<T, E>` is expected, a value that would be made a `T` where a `T`
+  is expected is made one and wrapped: a literal or any text copied into
+  a `String`, a named function made a closure, owned or lent, an integer
+  widened. `Dragged(text: "Tea")` with `text: Option<String>` is
+  `.Some("Tea")`. Each was refused before.
+- **A type's function's own type arguments,** written after its name:
+  `Keymap::readFor<TodoAction>(text)`. The type's are inferred, from the
+  arguments or what is expected. A function whose own parameter nothing
+  infers could not be called before.
+- **An `Option` compared with a variable that owns memory,** `found() ==
+  spot`, lends the variable to the comparison, so it is still there
+  after it, where it was refused (E0303).
+- **A lent closure captures the parts it names:** a callback that reaches
+  a variable only through fields, `self.handlers[row].rules`, captures
+  those parts, each by a reference of its own, so `&var self.view` may be
+  lent to the same call. A variable named whole is captured whole, and an
+  owned closure and a generator still capture whole variables.
+- **A string literal takes the type of the part beside it,** written
+  first too: `if saving then "Saving" else "Saves: \(n)"` is a `String`,
+  as the other order was. Among an `if`'s branches, a `match`'s arms or an
+  array's elements a literal waits for a part that says its type. A
+  `String` read through a reference says none, since it cannot be taken
+  from there: the literal stays a `str`, and the `String` is reported.
+- **A field's default may leave out a defaulted argument:** `width: Size
+  = .fit()`, and an interpolation as a default, were refused, since
+  fields' defaults were checked before any parameter's.
+- **A lending pair's answer borrows its argument alone,** not the pair or
+  the list it was taken from, and a generic view is lent through the
+  pairs a parameter holds in its fields, its variants and its
+  collections, as a concrete view was.
+- **A lend of what never ends is refused,** `lend { lend bag.items[0] }`,
+  where the build panicked; and an operand that never ends, `1 +
+  panic("x")` or `a[{ return }] = 1`, leaves the rest of its expression
+  unreached, where the build panicked. A call's argument that never ends
+  makes no call, an array's element that never ends takes the others'
+  type, and an interpolation's hole that never ends ends the function
+  where it is reached, where it was left out and the program went on.
+
+**Warnings**
+
+- **E0490:** `as` converting a value to the type it already has, which
+  `wip fix` takes away, with the parentheses that held it alone. A cast
+  is kept where the value may be another type on another target: C's
+  `long` or an alias of it, an alias each target declares its own way, a
+  generic call's answer, a block or a branch.
+- **E0491:** a string literal's `toString()` where a `String`, or an
+  `Option` or a `Result` of one, is expected, which `wip fix` takes away.
+- **E0492:** `.None`, `.Some`, `.Ok` or `.Err` where an `Option` or a
+  `Result` of a type with a variant of that name is expected: the
+  wrapper's own is taken, as before, and both spellings are offered,
+  `Option::None` and `Radius::None`, neither made.
+
+**The tools**
+
+- **`wip run`** waiting for a failed program to change builds it again
+  only where a file or a directory it watches holds other than it did:
+  news of a write that changed nothing, or news Windows gives late, no
+  longer builds it again; and it no longer takes the library's files for
+  the program's where the program is named from its own directory.
+- **A Windows program's main thread** reserves 8 MB of stack, as a Mac's
+  and Linux's has, where the linker gave it 1 MB, so a program recurses
+  as deeply there as elsewhere.
+- **`wip bindgen`** writes an enumeration's constants without the
+  warnings the compiler now gives.
+- **Helps** that show where type arguments go write each left out as
+  `...`.
+
 ## 0.20.0 - 2026-12-04
 
 **Places as values:** a function value may lend a place, so a control, a

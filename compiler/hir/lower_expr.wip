@@ -17,6 +17,7 @@ import syntax::{
 	MISMATCHED_TYPES,
 	MOVE_INFERRED,
 	MOVE_NOT_A_PLACE,
+	NEEDLESS_CAST,
 	NOTHING_TO_WRAP,
 	NOT_A_VALUE,
 	NULL_WITHOUT_TYPE,
@@ -200,7 +201,13 @@ extend Lowerer {
 			}
 			.Name(sym) => self.name(sym, hint, span)
 			.SelfRef => self.selfExpr(span)
-			.Paren(inner) => self.infer(inner, hint)
+			.Paren(inner) => {
+				val around = self.state.parenAround
+				self.state.parenAround = (self.ast.exprs[inner].span, span)
+				val lowered = self.infer(inner, hint)
+				self.state.parenAround = around
+				lowered
+			}
 			.Path(leadingDot, segments, typeArgs) => {
 				var item = ItemUse::plain(.None, hint, span)
 				item.typeArgs = typeArgs.asRef()
@@ -775,18 +782,36 @@ extend Lowerer {
 		// its own does: a literal before it, `[1.0, x]`, takes it.
 		var deciding = 0
 		if elemHint.isNone() {
-			while deciding < elems.len() && self.takesTypeBeside(elems[deciding]) do
+			while deciding < elems.len() && self.partTakesTypeBeside(elems[deciding]) do
 				deciding += 1
 
 			if deciding == elems.len() then
 				deciding = 0
 		}
-		val first = match elemHint {
+		var first = match elemHint {
 			.Some(t) => self.arrayElement(elems[deciding], t)
-			.None => {
-				val inferred = self.infer(elems[deciding], .None)
-				self.keptReference(inferred).unwrapOr(inferred)
+			.None => self.elementAlone(elems[deciding])
+		}
+		// A part that never ends says no type, nor does one read through a
+		// reference: the next that says its own decides, or, where none after
+		// it does, the first not checked yet.
+		var ended: Vec<(i64, ExprId)> = Vec()
+		while elemHint.isNone() && (self.tyOf(first) == NEVER || self.decidesNothing(first)) {
+			ended.push((deciding, first))
+			var next = deciding + 1
+			while next < elems.len() && self.partTakesTypeBeside(elems[next]) do
+				next += 1
+
+			if next == elems.len() {
+				next = 0
+				while next < elems.len() && ended.any((part) => part.0 == next) do
+					next += 1
 			}
+			if next == elems.len() then
+				break
+
+			deciding = next
+			first = self.elementAlone(elems[deciding])
 		}
 		val elem = match elemHint {
 			.Some(t) => t
@@ -794,25 +819,52 @@ extend Lowerer {
 		}
 		var checked: Vec<ExprId> = Vec()
 		if elemHint.isNone() && self.program.types.isInteger(elem) then
-			return self.integerArray(&elems, deciding, first, span)
+			return self.integerArray(&elems, deciding, first, &ended, span)
 
-		for i in 0..elems.len() do
-			checked.push(if i == deciding then first else self.arrayElement(elems[i], elem))
+		for i in 0..elems.len() {
+			val part =
+				if i == deciding then first
+				else match ended.find((done) => done.0 == i) {
+					.Some(done) if self.tyOf(done.1) == NEVER => done.1
+					.Some(done) => self.coerce(done.1, elem, .None)
+					.None => self.arrayElement(elems[i], elem)
+				}
+			checked.push(part)
+		}
 
 		val ty = self.intern(.Array(elem:, len: elems.len() as u64))
 		return self.alloc(.Array(checked), ty, span)
 	}
 
-	/// An array of integers where nothing says its element type: each
+	/// An element of an array checked where nothing is expected of it: a
+	/// reference it keeps is the element.
+	var fn elementAlone(e: ast::ExprId): ExprId = {
+		val inferred = self.infer(e, .None)
+		return self.keptReference(inferred).unwrapOr(inferred)
+	}
+
+	/// An array of integers where nothing says its element type, and the parts
+	/// that never end checked already, `ended`: each
 	/// element takes the type of the one that decided it where it says none
 	/// of its own, and the array holds the integer type that holds them all,
 	/// where one does, the others widened to it.
-	var fn integerArray(elems: &[ast::ExprId], deciding: i64, first: ExprId, span: Span): ExprId = {
+	var fn integerArray(
+		elems: &[ast::ExprId],
+		deciding: i64,
+		first: ExprId,
+		ended: &[(i64, ExprId)],
+		span: Span,
+	): ExprId = {
 		val decided = self.tyOf(first)
 		var elem = decided
 		var inferred: Vec<ExprId> = Vec()
 		for i in 0..elems.len() {
-			val e = if i == deciding then first else self.infer(elems[i], decided)
+			val e =
+				if i == deciding then first
+				else match ended.find((done) => done.0 == i) {
+					.Some(done) => done.1
+					.None => self.infer(elems[i], decided)
+				}
 			if self.partsType(elem, self.tyOf(e)) is .Some(wide) then
 				elem = wide
 
@@ -865,7 +917,7 @@ extend Lowerer {
 
 		var deciding = parts[0]
 		for part in parts {
-			if tupleWritten(self.ast, part).isNone() && !self.takesTypeBeside(part) {
+			if tupleWritten(self.ast, part).isNone() && !self.partTakesTypeBeside(part) {
 				deciding = part
 				break
 			}
@@ -873,6 +925,13 @@ extend Lowerer {
 		val inferred = self.infer(deciding, .None)
 		val checked = self.keptReference(inferred).unwrapOr(inferred)
 		self.state.early.put(deciding, checked)
+		// A value read through a reference decides nothing: the first part,
+		// which says its own type alone, does.
+		if deciding != parts[0] && self.decidesNothing(checked) {
+			val alone = self.infer(parts[0], .None)
+			self.state.early.put(parts[0], alone)
+			return self.tyOf(alone)
+		}
 		return self.tyOf(checked)
 	}
 
@@ -959,6 +1018,10 @@ extend Lowerer {
 
 				val e = self.operand(operand, hint)
 				val ty = self.tyOf(e)
+				// What never ends is negated by nothing: it leaves first.
+				if ty == NEVER then
+					return e
+
 				if self.program.types.intTy(ty) is .Some(t) && !t.signed() {
 					self.report(
 						Diagnostic::error(
@@ -995,6 +1058,9 @@ extend Lowerer {
 			.Not => {
 				val e = self.operand(operand, hint)
 				val ty = self.tyOf(e)
+				if ty == NEVER then
+					return e
+
 				if ty == BOOL || self.program.types.isInteger(ty) then
 					return self.alloc(.Unary(op: .Not, operand: e), ty, span)
 
@@ -1137,6 +1203,10 @@ extend Lowerer {
 
 		val e = self.infer(operand, innerHint)
 		val inner = self.tyOf(e)
+		// What never ends is boxed by nothing: it leaves first.
+		if inner == NEVER then
+			return e
+
 		if self.isPoisoned(inner) then
 			return self.errorExpr(span)
 
@@ -1275,7 +1345,13 @@ extend Lowerer {
 			self.widenedBeside(l, r)
 		}
 		// An `Option` or a `Result` compared with a value of its success's type
-		// is compared with its `.Some` or its `.Ok`: `chosen == i`.
+		// is compared with its `.Some` or its `.Ok`: `chosen == i`. A place
+		// that owns memory is lent to the comparison instead, since wrapping
+		// it would move it.
+		if op is .Eq | .Ne && self.heldBeside(l1, r1, span) is .Some(test) then
+			return if op == .Eq then test
+			else self.alloc(.Unary(op: .Not, operand: test), BOOL, span)
+
 		val (l0, r0) = if op is .Eq | .Ne then self.wrappedBeside(l1, r1) else (l1, r1)
 		val lt0 = self.tyOf(l0)
 		val rt0 = self.tyOf(r0)
@@ -1427,6 +1503,43 @@ extend Lowerer {
 	/// `Result` of its type, where it is compared with one. Not a place that
 	/// owns memory, which the variant would take: one is compared with
 	/// `.Some(value)` written, which says it is moved.
+	/// `found() == spot`, an `Option` or a `Result` beside a place of its
+	/// success's type that owns memory, which `wrappedBeside` would move
+	/// into a `.Some` or an `.Ok`: the prelude's `optionHolds(&found(),
+	/// &spot)` or `resultHolds`, which lend it. Nothing where the wrapper
+	/// does not compare, which is reported as for the wrapped value.
+	var fn heldBeside(lhs: ExprId, rhs: ExprId, span: Span): Option<ExprId> = {
+		for (wrapper, value) in [(lhs, rhs), (rhs, lhs)] {
+			if self.wrappableBeside(value) then
+				continue
+
+			val wrapperTy = self.tyOf(wrapper)
+			val .Some((_, inner)) = self.success(wrapperTy) else continue
+			if inner != self.tyOf(value) || self.interfaceMethod(.Eq, wrapperTy).isNone() then
+				continue
+
+			val .Enum(id, args) = self.kind(wrapperTy) else continue
+			val known = &self.program.preludeItems
+			val which: KnownFn =
+				if known.enumeration(.Option) == id then .OptionHolds else .ResultHolds
+			val holds = known.function(which)?
+			val lentWrapper = self.alloc(
+				.Ref(wrapper),
+				self.intern(.Ref(inner: wrapperTy, kind: .Shared)),
+				span,
+			)
+			val lentValue = self.alloc(.Ref(value), self.intern(.Ref(inner:, kind: .Shared)), span)
+			// Evaluated as written, left to right.
+			val order: Vec<u32> = if wrapper == lhs then [0, 1] else [1, 0]
+			return self.alloc(
+				.Call(callee: holds, args: [lentWrapper, lentValue], typeArgs: args, order:),
+				BOOL,
+				span,
+			)
+		}
+		return .None
+	}
+
 	var fn comparedWrapped(value: ExprId, other: Ty): Option<ExprId> = {
 		if !self.wrappableBeside(value) then
 			return .None
@@ -1494,6 +1607,10 @@ extend Lowerer {
 		// The operand may be a range of elements.
 		val e = self.inferBorrowed(operand, innerHint)
 		val inner = self.tyOf(e)
+		// What never ends has no place to lend: it leaves first.
+		if inner == NEVER then
+			return e
+
 		if self.isPoisoned(inner) then
 			return self.errorExpr(span)
 
@@ -2001,10 +2118,18 @@ extend Lowerer {
 			.Lt | .Le | .Gt | .Ge => self.program.preludeItems.interfaceOf(.Ord)
 			_ => .None
 		}
+		// An `Option` beside a value of its success's type compares as the
+		// `Option`, which is asked.
+		val compared: Option<Ty> = when {
+			lt == rt => lt
+			op is .Eq | .Ne && self.success(lt) is .Some((_, inner)) && inner == rt => lt
+			op is .Eq | .Ne && self.success(rt) is .Some((_, inner)) && inner == lt => rt
+			else => .None
+		}
 		var unmet: Option<(Constraint, Vec<(Ty, Constraint)>)> = .None
-		if lt == rt && wanted is .Some(interfaceId) {
+		if compared is .Some(ty) && wanted is .Some(interfaceId) {
 			val constraint = Constraint(interfaceId:, args: .empty())
-			val chain = self.unmetChain(lt, constraint)
+			val chain = self.unmetChain(ty, constraint)
 			if !chain.isEmpty() then
 				unmet = (constraint, chain)
 		}
@@ -2013,7 +2138,9 @@ extend Lowerer {
 		val declared = self.declaredType(lt)
 		when {
 			unmet is .Some((constraint, chain)) => {
-				diagnostic = diagnostic.withHelp(self.unmetHelp(lt, constraint, &chain))
+				diagnostic = diagnostic.withHelp(
+					self.unmetHelp(compared.unwrapOr(lt), constraint, &chain),
+				)
 				// The type that lacks it is the innermost, which is where it is
 				// written, if the program may write it.
 				val (arg, condition) = chain[chain.len() - 1]
@@ -2031,7 +2158,7 @@ extend Lowerer {
 					"an implementation may hold only for some type arguments: `extend Option<T: Eq>: Eq`",
 				)
 			}
-			op is .Eq | .Ne && declared => {
+			op is .Eq | .Ne && declared && lt == rt => {
 				val typeName = self.tyName(lt)
 				val name = typeName.toStr().trimMatches("`")
 				diagnostic = diagnostic.withHelp("write `@derive(Eq)` on `\(name)`, and the compiler writes the comparison field by field").withNote(
@@ -2114,10 +2241,24 @@ extend Lowerer {
 		val hint: Option<Ty> =
 			if self.ast.exprs[expr].kind is .Null && self.kind(target) is .Ptr(..) then target
 			else .None
+		// Asked before the value is checked, which may decide a local that
+		// waits for its type.
+		val ownType = self.saysItsOwnType(expr)
 		val e = self.operand(expr, hint)
 		val from = self.tyOf(e)
-		if self.isPoisoned(from) || self.hasError(target) then
+		if self.hasError(target) then
 			return self.errorExpr(span)
+
+		// What never ends converts to nothing: it leaves before the `as`.
+		if from == NEVER then
+			return e
+
+		if self.isPoisoned(from) then
+			return self.errorExpr(span)
+
+		// `as%` that cuts nothing is warned of as such, and its fix writes `as`.
+		if from == target && ownType && !wrapping then
+			self.needlessCast(e, expr, ty, span)
 
 		if wrapping then
 			return self.wrappingCast(e, from, target, op, span)
@@ -2208,6 +2349,64 @@ extend Lowerer {
 		}
 		self.report(diagnostic)
 		return self.errorExpr(span)
+	}
+
+	/// Warns of a number cast to the type it already has, `i as i64` of an
+	/// `i64`: the fix takes the cast away. Only where the value says its type
+	/// itself, so that nothing around it decides another once the cast is
+	/// gone, and the type is written as one of the numbers, the same on every
+	/// target. A value whose type may be another on another target keeps its
+	/// cast: C's `long` is an `i64` on a Mac and an `i32` on Windows, and a
+	/// function declared for each target may answer each its own.
+	var fn needlessCast(e: ExprId, expr: ast::ExprId, ty: ast::TypeId, span: Span) = {
+		val from = self.tyOf(e)
+		if !self.program.types.isNumeric(from) || self.inDerived() || self.state.rechecking > 0 then
+			return
+
+		val .Named(name, args) = self.ast.types[ty].kind else return
+		if !args.isEmpty() || !isFixedNumber(self.text(name)) || self.mayDifferByTarget(e) then
+			return
+
+		val written = self.tyName(from)
+		val cast = Span::new(self.ast.exprs[expr].span.hi, span.hi)
+		// Parentheses that held the cast alone go with it, where the value
+		// needs none of its own: `(n as i64) * 2` is `n * 2`.
+		val alone =
+			self.state.parenAround is .Some((inner, _)) &&
+			inner == span &&
+			standsAlone(self.ast, expr)
+		val edits: own<[Edit]> = match self.state.parenAround {
+			.Some((_, outer)) if alone => [
+				Edit::replace(Span::new(outer.lo, self.ast.exprs[expr].span.lo), ""),
+				Edit::replace(Span::new(self.ast.exprs[expr].span.hi, outer.hi), ""),
+			]
+			_ => [Edit::replace(cast, "")]
+		}
+		self.report(
+			Diagnostic::warning(NEEDLESS_CAST, "`as` converts nothing here", cast, "already \(written)").withNote(
+				"the value is of the type it is cast to, so the cast changes nothing",
+			).withFix("take the cast away", edits),
+		)
+	}
+
+	/// Whether a value says its own type, whatever is expected of it: a
+	/// variable, a field, an element, a call, a cast, and an operator on one.
+	/// Not a literal or a constant, which take the type expected, nor a
+	/// local that waits for its type.
+	fn saysItsOwnType(e: ast::ExprId): bool = match self.ast.exprs[e].kind {
+		.Paren(inner) => self.saysItsOwnType(inner)
+		.Name(sym) =>
+			!self.namesConstant(sym, self.ast.exprs[e].span) && self.waitingLocal(e).isNone()
+		.SelfRef | .Field(..) | .Index(..) | .Call(..) | .Cast(..) => true
+		.Unary(op: .Neg | .Not, operand, ..) => self.saysItsOwnType(operand)
+		.Binary(op, lhs, rhs, ..) => match op {
+			.Add | .Sub | .Mul | .Div | .Rem | .BitAnd | .BitOr | .BitXor =>
+				self.saysItsOwnType(lhs) || self.saysItsOwnType(rhs)
+			// A shift is its left operand's type.
+			.Shl | .Shr => self.saysItsOwnType(lhs)
+			_ => false
+		}
+		_ => false
 	}
 
 	/// Warns of an ASCII character's literal made a byte, `'[' as u8`, which
@@ -2480,3 +2679,10 @@ fn byteEscaped(byte: u8): String = match byte {
 	_ if byte >= 0x20 && byte < 0x7F => "\(byte as char)"
 	_ => "\\u{\(byte, radix: 16, upper: true)}"
 }
+
+/// Whether an expression is read as one wherever it is written, so that
+/// parentheses around it say nothing: a name, a literal, a call, a field, an
+/// element, or what parentheses already hold.
+fn standsAlone(file: &ast::Ast, e: ast::ExprId): bool =
+	file.exprs[e].kind is .Int(..) | .Float(..) | .Str(..) | .Char(..) | .Byte(..) | .Bool(..)
+	| .Name(..) | .SelfRef | .Paren(..) | .Path(..) | .Call(..) | .Field(..) | .Index(..)

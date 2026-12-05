@@ -755,8 +755,9 @@ a `.Some(value)` or an `.Ok(value)` where the type expected says it, written
 short or in full, `Option::Some(value)`, and a
 `return .Ok()` where the result is a `Result<void, E>` (E0469), a
 `String::of(text)` or a `Vec::of([…])` where the type expected says it
-(E0483 and E0484), a list walked by `forwards().enumerate()`, which its
-`indexed()` is (E0482), a named argument `x: x`, which `x:` says
+(E0483 and E0484), and a literal's `toString()` there (E0491), a cast to
+the type a value already has (E0490), a list walked by
+`forwards().enumerate()`, which its `indexed()` is (E0482), a named argument `x: x`, which `x:` says
 (E0485, [page 3](03-functions.md#arguments)), an `own` before a lambda
 that captures nothing, where an owned closure is expected (E0489,
 [page 3](03-functions.md#functions-as-values)), what is never used but a

@@ -215,6 +215,19 @@ assert(1e20 as i64 == 9223372036854775807)
 val small = 300 as u8
 ```
 
+A cast to the type a value already has converts nothing, and is a warning
+whose fix takes it away (E0490). It is given where the value says its type
+itself, a variable, a field, a call or an operator on one, and not where
+the cast decides it: a literal or a constant cast takes its type from the
+cast, and would take another from what is beside it once the cast is gone.
+Nor where the type may be another on another target: a value of C's
+`long`, which is an `i64` on a Mac and an `i32` on Windows, of an alias
+of it or one each target declares for itself, or of a function each
+target declares for itself. A value is warned of only where what its type
+comes from is followed to where the type was written, so a call whose
+result names a type parameter, as an element taken from a `Vec`, a block
+or a branch keeps its cast.
+
 `as%` makes an integer, or a character, another integer type by keeping
 its low bits and reading them in that type: the value modulo 2 to the
 type's width. It is for a cut that is meant — a byte taken out of a word,
@@ -333,8 +346,9 @@ function answers, an element pushed, a variable declared or assigned as a
 `String`. Where nothing expects a `String`, text is a `str`, which costs
 nothing. So `String::of(text)` written where a `String` is expected says
 what the type already does, and is a warning, whose fix writes the text
-alone (E0483); where nothing else says it, `val name = String::of(line)`,
-the call is what makes the value a `String`, and stays.
+alone (E0483), and so is a literal's `toString()` there, or where an
+`Option<String>` is, whose fix writes the literal alone (E0491); where nothing else says it, `val name =
+String::of(line)`, the call is what makes the value a `String`, and stays.
 
 ```wip,run
 struct Dialog {
@@ -964,7 +978,9 @@ Where an `Option` or a `Result` is expected, a value of the type it holds
 is its `.Some` or its `.Ok`, and a variant the `Option` or the `Result` does
 not have is looked for in that type: `return .Array(items)` where a
 `Result<Json, E>` is expected is the `.Ok` of a `Json`. `.None` and
-`.Err(…)` are written ([page 9](09-errors.md#a-value-where-one-is-expected)).
+`.Err(...)` are written, and are the wrapper's even where the type it holds
+has a `None` or an `Err` of its own, which is warned of
+([page 9](09-errors.md#a-value-where-one-is-expected)).
 
 A variant of one field, named by its path and not called, is the function
 from its field to its enum, as a type's function named by its path is a

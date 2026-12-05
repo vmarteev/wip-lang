@@ -672,6 +672,39 @@ is a `?` after a step that is no `Option`, and a variant that holds
 nothing. A pair of a `lend fn` is not one of a place that may not be
 there: written as a path, it is.
 
+What a pair answers to a `&` is a view of a place in its argument, and of
+nothing in the pair, which is made from its parameter and never from what
+it captured. So a function given pairs and the state they reach says
+`from` the state alone, whether the state's type is known or a type
+parameter, and what holds the pairs may change while the answer is read.
+A function value that is no pair, though its type answers the same, may
+answer what it captured, and its call borrows the value as well:
+
+```wip,run
+struct Screen {
+    title: String = "Notes"
+    subtitle: Option<String> = .None
+}
+
+type Place<S, T> = own<lend (s: &S) => Option<&T>>
+
+// The place of row `at`, in whatever state the rows reach.
+fn text<S>(
+    rows: &Vec<Place<S, String>>,
+    state: &S,
+    at: i64,
+): Option<&String> from state = rows[at](&state)
+
+fn main() = {
+    val screen = Screen()
+    var rows: Vec<Place<Screen, String>> = [.title, .subtitle?]
+    assert(text(&rows, &screen, 1).isNone())
+    val title = text(&rows, &screen, 0)
+    rows.clear()
+    assert(title is .Some(t) && t == "Notes")
+}
+```
+
 A lambda is one where it lends through a chain from its parameter, with
 `?` where the chain may end: its half that reads is the chain as written,
 and its half that writes is made from the same chain, each pair in it

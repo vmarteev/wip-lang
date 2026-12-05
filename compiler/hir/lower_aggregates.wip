@@ -13,6 +13,7 @@ import syntax::{
 	PACKAGE,
 	REST_NOT_LAST,
 	SELF_OUTSIDE_METHOD,
+	SHARED_VARIANT,
 	STRUCT_LITERAL_FIELDS,
 	Span,
 	Symbol,
@@ -598,7 +599,7 @@ extend Lowerer {
 		}
 		var list = TyList::empty()
 		if !generics.isEmpty() {
-			val writtenForm = "\(structName)<\(elided(generics.len()))>(…)"
+			val writtenForm = "\(structName)<\(elided(generics.len()))>(...)"
 			val tys = self.finishTypeArgs(&structName, &writtenForm, &generics, inference, span)
 			list = self.program.types.internList(&tys)
 		}
@@ -1071,7 +1072,89 @@ extend Lowerer {
 				self.state.writtenWrappers.put(made, "\(self.text(enumSym))\(args)::\(self.text(variant.sym))")
 			}
 		}
+		// Not a wrapper warned of as said by the type: its fix takes the name
+		// away.
+		if enumName.isNone() && !self.state.writtenSuccesses.contains(&made) then
+			self.sharedVariant(made, variant, hint, item.args)
+
 		return made
+	}
+
+	/// E0492: a `.Name` where an `Option` or a `Result` is expected, taken
+	/// as the wrapper's own, where the type the wrapper holds has a variant
+	/// of that name that would take what is written too, as the same
+	/// `.Name` does anywhere else that type is expected: `radius: .None`,
+	/// with `radius: Option<Radius>` and a `Radius::None`, is no radius, not
+	/// a `Radius::None`. Both spellings are offered, since only the writer
+	/// knows which was meant. What is written fits the other variant where
+	/// it has as many fields as are given, and a value given is of its
+	/// field's type or is a literal or a `.Name`, which would take it; so
+	/// `.Ok(.Err(why))` is not warned of where the held `Ok` has no fields,
+	/// nor `.Some(value)` where the held `Some` takes another type. Not where
+	/// the wrapper holds another `Option` or `Result`, whose variants inside
+	/// are written `.Some(.None)` by the rule that wraps a value once; nor in
+	/// what `@derive` writes, nor in a waiting local's value checked again.
+	var fn sharedVariant(
+		made: ExprId,
+		variant: ast::Name,
+		hint: Option<Ty>,
+		written: Option<&[ast::ExprId]>,
+	) = {
+		val .Some(expected) = hint else return
+		val .Some((wrapper, inner)) = self.success(expected) else return
+		val .Variant(id, args: values, ..) = self.state.body.exprs[made].kind else return
+		if id != wrapper || self.inDerived() || self.state.rechecking > 0 then
+			return
+
+		val held = self.underRefs(inner)
+		val .Enum(id: heldId, args: heldArgs) = self.kind(held) else return
+		if self.success(held).isSome() then
+			return
+
+		val named = variant.sym
+		val .Some(other) = self.program.enums[heldId].variants.find((v) => v.name == named) else {
+			return
+		}
+		val fields: Vec<Ty> = [
+			for f in other.fields do
+				yield f.ty
+		]
+		val count = if written is .Some(args) then args.len() else 0
+		if fields.len() != count || values.len() != count then
+			return
+
+		if written is .Some(args) {
+			val tys = self.program.types.list(heldArgs).toVec()
+			for i in 0..count {
+				val field = self.program.types.subst(fields[i], &tys)
+				if self.tyOf(values[i]) != field && !self.takesTypeFromPlace(args[i]) then
+					return
+			}
+		}
+		val name = self.text(variant.sym)
+		val args = if written.isSome() then "(...)" else ""
+		val wrapperName = self.text(self.program.enums[wrapper].name)
+		val heldName = self.text(self.program.enums[heldId].name)
+		val span = self.state.body.exprs[made].span
+		val end = if count == 0 then span.hi else variant.span.hi
+		self.report(
+			Diagnostic::warning(
+				SHARED_VARIANT,
+				"`.\(name)` is the `\(wrapperName)`'s, not `\(heldName)::\(name)`",
+				Span::new(span.lo, end),
+				"\(self.tyName(expected)) expected here",
+			).withNote(
+				"where an `Option` or a `Result` is expected, a `.Name` is its own variant where it has one, and a variant of the type it holds only where it has not",
+			).withHelp("write `\(wrapperName)::\(name)\(args)` for the `\(wrapperName)`'s, or `\(heldName)::\(name)\(args)` for `\(heldName)`'s"),
+		)
+	}
+
+	/// Whether an expression takes its type from where it is written, as a
+	/// literal and a `.Name` do, so that it would fit another field there.
+	fn takesTypeFromPlace(e: ast::ExprId): bool = match self.ast.exprs[e].kind {
+		.Int(..) | .Float(..) | .Str(..) | .Interpolation(..) => true
+		.Paren(inner) => self.takesTypeFromPlace(inner)
+		_ => self.beginsWithDot(e)
 	}
 
 	/// Whether a variant written with its enum's name, `Option::Some(value)`,

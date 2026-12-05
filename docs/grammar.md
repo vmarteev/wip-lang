@@ -631,7 +631,9 @@ pathExpr    = "." fieldName | exprPath ; (* "." names a variant of the type
                through `x[k]` where it finds the element: `.documents[id]?` *)
 exprPath    = IDENT typeArgs? ( "::" IDENT typeArgs? )* ;
             (* at most one typeArgs, after the generic item's name, and only
-               where R7 allows: f<i64>(x), Pair<A, B>(…), Option<i64>::None *)
+               where R7 allows: f<i64>(x), Pair<A, B>(...), Option<i64>::None;
+               after a type's function's name they are its own,
+               Keymap::readFor<A>(...) *)
 
 arrayLit    = "[" ( element ( ";" expr | ( "," element )* ","? ) )? "]" ;
 element     = expr | forElement ;

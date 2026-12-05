@@ -111,6 +111,10 @@ struct AliasDef {
 	/// `package`: seen by every module of its package.
 	isPackage: bool = false
 	span: Span
+	/// Whether what it names may be another type on another target: one of
+	/// C's types that differ, or an alias another target declares too.
+	/// Known once its body is resolved.
+	differsByTarget: bool = false
 }
 
 /// How far the checker has come through a program, in order: what it learns
@@ -135,18 +139,49 @@ view struct AliasSource {
 	imports: FileImports
 }
 
-/// Where a type whose fields have defaults is declared, with what its file
-/// sees: its defaults are checked there, when a literal first needs them or
-/// in their turn, whichever comes first.
+/// What a file sees, where a default it declares is checked out of its
+/// turn: its module, its imports, and the lambdas and generators its
+/// defaults may hold.
 @derive(Clone)
-view struct DefaultSource {
-	item: Declared
+view struct DefaultFile {
 	module: i64
 	ast: &ast::Ast
 	imports: FileImports
 	lambdas: Map<ast::ExprId, FnId>
 	lambdaEnvs: Map<FnId, StructId>
 	generators: Map<ast::ExprId, StructId>
+}
+
+/// Where a type whose fields have defaults is declared, an index of
+/// `Lowerer.defaultFiles`: its defaults are checked there, when a literal
+/// first needs them or in their turn, whichever comes first.
+view struct DefaultSource {
+	item: Declared
+	file: i64
+}
+
+/// A function's parameters whose defaults are not checked yet, with the
+/// file that declares it, an index of `Lowerer.defaultFiles`, and a
+/// method's `Self`: checked when a call first leaves one out, or in their
+/// turn, whichever comes first.
+struct PendingParamDefaults {
+	file: i64
+	selfTy: Option<Ty>
+	params: Vec<(i64, ast::ExprId)>
+}
+
+/// What `Lowerer.visit` puts aside while a file's default is checked out
+/// of its turn, and `returnFrom` puts back.
+view struct Visit {
+	ast: &ast::Ast
+	module: i64
+	imports: FileImports
+	lambdas: Map<ast::ExprId, FnId>
+	lambdaEnvs: Map<FnId, StructId>
+	generators: Map<ast::ExprId, StructId>
+	typeParams: Vec<GenericParamDef>
+	selfTy: Option<Ty>
+	state: BodyState
 }
 
 /// The names one module declares, and what it exports; or, where it has a
@@ -547,28 +582,39 @@ pub fn lower(
 	// written before them can be checked.
 	lowerer.flushConstraintChecks()
 	// Defaults, once every function is declared, since one may be code that
-	// calls one; a field's first, since a parameter's may be a literal that
-	// leaves one out.
+	// calls one. Each is checked in its turn, or before it where another
+	// needs it: a field's that calls a function leaving out a parameter, or
+	// a parameter's that is a literal leaving out a field.
+	lowerer.defaultFiles = [
+		for i in 0..files.len() do
+			yield DefaultFile(
+				module: files[i].0,
+				ast: files[i].1,
+				imports: imports[i].clone(),
+				lambdas: lambdas[i].clone(),
+				lambdaEnvs: envs[i].clone(),
+				generators: generators[i].clone(),
+			)
+	]
 	for i in 0..files.len() {
 		for (item, def) in types[i] do
 			if item.hasFieldDefaults() then
-				lowerer.defaultSources.put(def, DefaultSource(
-					item:,
-					module: files[i].0,
-					ast: files[i].1,
-					imports: imports[i].clone(),
-					lambdas: lambdas[i].clone(),
-					lambdaEnvs: envs[i].clone(),
-					generators: generators[i].clone(),
-				))
+				lowerer.defaultSources.put(def, DefaultSource(item:, file: i))
+
+		for (id, index, value, selfTy) in paramDefaults[i] do
+			lowerer.pendingParamDefaults.atOrPut(id, PendingParamDefaults(
+				file: i,
+				selfTy:,
+				params: Vec(),
+			)).params.push((index, value))
 	}
 	for declared in types {
 		for (_, def) in declared do
 			lowerer.ensureDefaults(def)
 	}
-	for i in 0..files.len() {
-		lowerer.enterFile(i, &files, &imports, &lambdas, &envs, &generators)
-		lowerer.checkParamDefaults(&paramDefaults[i])
+	for defaults in paramDefaults {
+		for (id, _, _, _) in defaults do
+			lowerer.ensureParamDefaults(id)
 	}
 	// Every constant that was not needed by a type is worked out here, and
 	// each top-level `assert` checked, to be run once the program is.
@@ -850,6 +896,12 @@ view struct Lowerer {
 	/// Set where a type leaves out an argument whose default is not read yet,
 	/// while the defaults are read.
 	defaultWaits: bool
+	/// What each file sees, where a default it declares is checked out of
+	/// its turn.
+	defaultFiles: Vec<DefaultFile>
+	/// The functions whose parameters' defaults are not checked yet. One is
+	/// taken out as they are checked, as a type is from `defaultSources`.
+	pendingParamDefaults: Map<FnId, PendingParamDefaults>
 	/// The types whose field defaults are not checked yet. One is taken out
 	/// as its defaults are checked, so a default that needs its own type's
 	/// finds none.
@@ -911,6 +963,9 @@ view struct Lowerer {
 /// behind would be a body checked against another one's locals.
 struct BodyState {
 	body: Body = Body()
+	/// The parentheses the expression being lowered is the whole of: its
+	/// span, and theirs. A needless cast's fix takes them away with it.
+	parenAround: Option<(Span, Span)> = .None
 	/// The byte literals, `b'x'`: a `u8`, compared with a `u8` alone, which
 	/// a constant of another type is not.
 	byteLiterals: Set<ExprId> = Set()
@@ -929,6 +984,10 @@ struct BodyState {
 	/// Those of them warned of: a `.Some` or an `.Ok` around one stays,
 	/// since the text or the list alone would not be of the success's type.
 	saidConversions: Set<ExprId> = Set()
+	/// Whether the names a pattern binds now are bound from a value whose
+	/// type may be another on another target, which each local declared
+	/// then is marked with.
+	fromTarget: bool = false
 	/// How deep the checker is in a waiting local's value, checked again
 	/// against what its first use says: a type expected there is partly the
 	/// value's own, so no conversion is marked as said by it.
@@ -1096,6 +1155,8 @@ extend Lowerer {
 			aliasSources: Map(),
 			aliasStack: Vec(),
 			defaultWaits: false,
+			defaultFiles: Vec(),
+			pendingParamDefaults: Map(),
 			defaultSources: Map(),
 			pendingConstraints: Vec(),
 			lambdas: Map(),

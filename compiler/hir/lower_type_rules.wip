@@ -51,6 +51,10 @@ extend CTypes {
 /// gives.
 val C_TARGET_TYPES: [str; 3] = ["c_char", "c_long", "c_ulong"]
 
+/// Whether `name` names a number type that is the same on every target:
+/// one of Wip's, or one of C's that does not differ.
+fn isFixedNumber(name: str): bool = BUILTIN_TYPES.any((builtin) => builtin.0 == name)
+
 @comptime
 val BUILTIN_TYPES: [(str, Ty); 34] = [
 	// What does not return: a `panic`, a `return`, a loop that never ends.
@@ -469,6 +473,118 @@ extend Lowerer {
 		val list = self.program.types.list(args)
 		return if list.len() == 2 then (list[0], list[1]) else .None
 	}
+
+	/// Whether a type is written with one of C's that differ between
+	/// targets, anywhere in it: `c_long`, `&c_char`, `[c_ulong; 4]`, `() =>
+	/// c_long`, or an alias that names one, or that another target declares
+	/// too, as a library declares a socket for each system.
+	fn writesTargetType(ty: ast::TypeId): bool = match self.ast.types[ty].kind {
+		.Named(name, args) =>
+			C_TARGET_TYPES.contains(self.text(name)) ||
+				self.aliasScope(name) is .Some(scope) && self.aliasDiffersByTarget(scope, name) ||
+				args.any((arg) => self.writesTargetType(arg))
+		.Path(segments, args) =>
+			self.resolvePathQuietly(&segments) is .Item(module, name) &&
+				self.aliasDiffersByTarget(module, name.sym) ||
+				args.any((arg) => self.writesTargetType(arg))
+		.Own(inner, ..) | .Ref(inner, ..) | .Array(elem: inner, ..) | .Slice(elem: inner)
+		| .LendFn(inner) => self.writesTargetType(inner)
+		.Fn(params, ret) =>
+			params.any((param) => self.writesTargetType(param.ty)) || self.writesTargetType(ret)
+		.Dyn(args: dynArgs, ..) => dynArgs.any((arg) => self.writesTargetType(arg))
+		_ => false
+	}
+
+	/// Whether the alias `sym` of the scope `module` may name another type on
+	/// another target: so where its body is not resolved yet, which cannot
+	/// say otherwise.
+	fn aliasDiffersByTarget(
+		module: i64,
+		sym: Symbol,
+	): bool = match self.modules[module].aliases.get(&sym) {
+		.Some(alias) => alias.ty.isNone() || alias.differsByTarget
+		.None => false
+	}
+
+	/// Whether a value's type may be another on another target: read from
+	/// what was declared with one of C's types that differ, a variable, a
+	/// parameter, a field or a function's result, or from a function or a
+	/// struct another target declares too, in a file of its own or under an
+	/// `@target`, or worked out from one. A value is the same on every target
+	/// only where what its type comes from is followed to its end: a call
+	/// whose result names a type parameter takes it from its arguments, or
+	/// from type arguments written, and a value of any other kind, a block,
+	/// a branch, a call of a closure or a constant, is taken to differ.
+	fn mayDifferByTarget(e: ExprId): bool = match self.state.body.exprs[e].kind {
+		.Int(..) | .Float(..) | .Bool(..) | .Str(..) | .LengthOf(..) | .Len(..) => false
+		.Local(local) => self.state.body.locals[local].differsByTarget
+		.Call(callee, ..) =>
+			self.fnDiffersByTarget(callee) ||
+				self.program.types.isGeneric(self.program.fns[callee].ret)
+		.Field(base, index) =>
+			self.fieldDiffersByTarget(base, index) || self.mayDifferByTarget(base)
+		.Index(base, ..) | .Deref(base) | .Ref(base) | .Unary(operand: base, ..) | .Move(base)
+		| .Undropped(base) => self.mayDifferByTarget(base)
+		.Binary(lhs, rhs, ..) => self.mayDifferByTarget(lhs) || self.mayDifferByTarget(rhs)
+		_ => true
+	}
+
+	/// Marks what a pattern binds from now on as bound from `source`, where
+	/// its type may be another on another target, and answers how it was
+	/// marked before, which the caller puts back once the pattern is bound.
+	var fn boundFrom(source: ExprId): bool = {
+		val outer = self.state.fromTarget
+		self.state.fromTarget = outer || self.mayDifferByTarget(source)
+		return outer
+	}
+
+	/// Whether a function's result may be another type on another target:
+	/// written with one of C's types that differ, or the function, or the
+	/// type it is a method of, declared for another target too.
+	fn fnDiffersByTarget(callee: FnId): bool = {
+		val f = &self.program.fns[callee]
+		if f.resultDiffersByTarget then
+			return true
+
+		return match f.owner {
+			.Some(.Struct(id)) => self.declaredForAnotherTarget(
+				self.program.structs[id].module,
+				self.program.structs[id].name,
+			)
+			.Some(.Enum(id)) => self.declaredForAnotherTarget(
+				self.program.enums[id].module,
+				self.program.enums[id].name,
+			)
+			.Some(_) => false
+			.None => self.declaredForAnotherTarget(f.module, f.name)
+		}
+	}
+
+	/// Whether the field `index` of the struct `base` is, read through any
+	/// references, declared with one of C's types that differ, or of a
+	/// struct another target declares too.
+	fn fieldDiffersByTarget(base: ExprId, index: u32): bool = {
+		var ty = self.tyOf(base)
+		while self.program.referred(ty) is .Some(inner) do
+			ty = inner
+
+		val .Struct(id, ..) = self.kind(ty) else return false
+		val def = &self.program.structs[id]
+		// A closure's environment and a generator's state are given their
+		// fields once their bodies are checked, and hold no C type.
+		if index as i64 >= def.fields.len() then
+			return false
+
+		return def.fields[index as i64].differsByTarget ||
+			self.declaredForAnotherTarget(def.module, def.name)
+	}
+
+	/// Whether the module `module` declares `name` for another target too,
+	/// in a file of its own or under an `@target`.
+	fn declaredForAnotherTarget(
+		module: u32,
+		name: Symbol,
+	): bool = self.modules[module as i64].declaredElsewhere.contains(String::of(self.text(name)))
 
 	/// Types for which no further errors should be reported.
 	fn isPoisoned(ty: Ty): bool = ty == NEVER || self.hasError(ty)

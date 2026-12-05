@@ -4,8 +4,9 @@
 // becomes a function of its own and the expression is that function's
 // address. A lambda that captures is a closure: a pair of what it captured
 // and that address. A closure lent for one call, `&(…) => R` or `&var (…) =>
-// R`, keeps references to the variables it names in the frame of the
-// function that wrote it; an owned closure, `own<(…) => R>`, holds the values
+// R`, keeps references to the variables it names, or to the parts of them it
+// reaches through fields, in the frame of the function that wrote it; an
+// owned closure, `own<(...) => R>`, holds the values
 // themselves on the heap, and carries its own drop function so that it can
 // be dropped without knowing which lambda made it.
 
@@ -68,6 +69,13 @@ struct Capture {
 	/// Whether an owned closure holds a copy of plain data it named through
 	/// a reference, read through it where the closure is made.
 	copied: bool = false
+	/// The fields, from the variable, of the part of it a closure lent for
+	/// a call holds a reference to, where its body named only that part:
+	/// nothing where it holds the whole.
+	path: Vec<u32> = Vec()
+	/// Where its body writes it: the reads of the environment's field each
+	/// write reached it through.
+	writtenAt: Vec<ExprId> = Vec()
 }
 
 /// Where a captured variable is, in the body that makes the closure.
@@ -124,6 +132,93 @@ fn usedExprs(body: &Body): Set<ExprId> = {
 
 	return used
 }
+
+/// What holds each expression a body reaches from its value: how many
+/// hold it, the field taken of it, and its dereference. Expressions the
+/// checker made and let go of are not reached, and hold nothing.
+struct Holders {
+	counts: Map<ExprId, i64> = Map()
+	fieldOf: Map<ExprId, ExprId> = Map()
+	derefOf: Map<ExprId, ExprId> = Map()
+	/// The reference taken of each, as a closure inside takes what it
+	/// captured.
+	refOf: Map<ExprId, ExprId> = Map()
+	/// Each read of a field of a closure's environment, by the field.
+	reads: Map<u32, Vec<ExprId>> = Map()
+}
+
+/// The holders of what `body` reaches, where `env` is the local that holds
+/// the closure's environment.
+fn holdersIn(body: &Body, env: LocalId): Holders = {
+	var holders = Holders()
+	var stack: Vec<ExprId> = Vec()
+	var blocks: Vec<&Block> = Vec()
+	if body.value is .Some(value) then
+		stack.push(value)
+
+	while true {
+		while blocks.pop() is .Some(block) {
+			for s in block.stmts {
+				for child in body.stmts[s].kind.children() do
+					stack.push(child)
+
+				for inner in body.stmts[s].kind.blocks() do
+					blocks.push(&inner)
+			}
+			if block.value is .Some(value) then
+				stack.push(value)
+		}
+		val .Some(e) = stack.pop() else break
+		holders.counts.put(e, holders.counts.get(&e).unwrapOr(0) + 1)
+		// Held more than once, it is walked once.
+		if holders.counts.get(&e).unwrapOr(0) > 1 then
+			continue
+
+		val kind = &body.exprs[e].kind
+		match kind {
+			.Field(base, index) => {
+				holders.fieldOf.put(base, e)
+				if body.exprs[base].kind is .Deref(inner) &&
+					body.exprs[inner].kind is .Local(local) &&
+					local == env {
+					if !holders.reads.contains(&index) then
+						holders.reads.put(index, Vec())
+
+					holders.reads.at(&index).push(e)
+				}
+			}
+			.Deref(inner) => { holders.derefOf.put(inner, e) }
+			.Ref(inner) => { holders.refOf.put(inner, e) }
+			_ => {}
+		}
+		for child in kind.children() do
+			stack.push(child)
+
+		for inner in kind.blocks() do
+			blocks.push(&inner)
+
+		for arm in kind.arms() {
+			if arm.guard is .Some(guard) then
+				stack.push(guard)
+
+			stack.push(arm.body)
+		}
+	}
+	return holders
+}
+
+/// Where a closure lent for a call reads a variable it captured: the read
+/// of the environment's field, and the fields its body takes of it, each
+/// the expression of that step, outermost last.
+struct PartUse {
+	read: ExprId
+	steps: Vec<u32>
+	exprs: Vec<ExprId>
+}
+
+/// Whether `prefix` is the start of `path`, or all of it.
+fn startsPath(path: &[u32], prefix: &[u32]): bool =
+	prefix.len() <= path.len() && path[0..prefix.len()] == prefix
 
 /// A closure made of a named function, which `makeFnClosures` writes the
 /// code of: the body it is in, where, the function, and the closure's type.
@@ -698,7 +793,9 @@ extend Lowerer {
 				// A kept closure was checked as one that may write: what it only
 				// reads, it holds by `&`.
 				val envKind = if kept then CaptureKind::Lent(.Var) else kind
-				val env = self.buildEnv(id, captures, envKind, clean, span)
+				// One lent for a call holds the parts of a variable it names.
+				val held = if kind is .Lent(_) then self.capturedParts(id, captures) else captures
+				val env = self.buildEnv(id, held, envKind, clean, span)
 				val ty = match kind {
 					.Lent(k) => self.intern(.Ref(inner: valueTy, kind: k))
 					.Owned(..) => self.intern(.Own(valueTy))
@@ -1005,6 +1102,19 @@ extend Lowerer {
 				default: .None,
 			))
 			var (place, localTy) = self.capturedValue(&capture)
+			// A part of the variable: its fields, taken where the closure is
+			// made.
+			if !capture.path.isEmpty() {
+				if self.kind(localTy) is .Ref(inner, ..) {
+					place = self.alloc(.Deref(place), inner, capture.span)
+					localTy = inner
+				}
+				for index in capture.path {
+					val fieldTy = self.structFieldTy(localTy, index as i64)
+					place = self.alloc(.Field(base: place, index:), fieldTy, capture.span)
+					localTy = fieldTy
+				}
+			}
 			if capture.copied {
 				place = self.alloc(.Deref(place), capture.ty, capture.span)
 				localTy = capture.ty
@@ -1078,8 +1188,11 @@ extend Lowerer {
 						self.alloc(.Ref(target), capture.ty, capture.span)
 					} else place
 				}
-				.Lent(k) => {
-					if k == .Var && !read {
+				// What it holds by `&var` must be a place that may be written:
+				// a part of what a `&` reaches is held by `&`, whatever the
+				// closure is.
+				.Lent(_) => {
+					if self.kind(capture.ty) is .Ref(kind: .Var, ..) && !read {
 						match self.notWritable(place, .Borrow) {
 							.Some(diagnostic) => self.report(diagnostic)
 							.None => {}
@@ -1108,6 +1221,182 @@ extend Lowerer {
 			}
 			.Generator => panic("a generator builds its own struct")
 		}
+	}
+
+	/// What a closure lent for a call captured of each variable whose body
+	/// reads only fields of it: those parts, each a capture of its own, in
+	/// place of the whole, so that what the closure is lent beside may take
+	/// the rest. `w.handlers[row].rules` captures `w.handlers`, and `&var
+	/// w.view` may be lent to the same call. Of a part and a part inside it,
+	/// the outer is captured. A closure inside captures parts of what this
+	/// one captured, so this one captures them in turn. A variable named
+	/// alone, given whole to a closure inside, or reached through a
+	/// reference a field holds is captured whole, as is one whose part would
+	/// be a function value.
+	var fn capturedParts(id: FnId, given: Vec<Capture>): Vec<Capture> = {
+		var captures = given
+		var .Some(body) = self.program.fns[id].body.take() else return captures
+		if body.params.isEmpty() {
+			self.program.fns[id].body = body
+			return captures
+		}
+		val holders = holdersIn(&body, body.params[0])
+		val count = captures.len()
+		for at in 0..count {
+			if captures[at].heldAsOne then
+				continue
+
+			val .Ref(inner: root, kind: refKind) = self.kind(captures[at].ty) else continue
+			if self.kind(root) is .Fn(..) then
+				continue
+
+			// Each read, and the fields taken of it: none where the variable
+			// is read whole.
+			var uses: Vec<PartUse> = Vec()
+			var whole = false
+			val field = at as u32
+			val .Some(readsHere) = holders.reads.get(&field) else continue
+			for read in readsHere {
+				val .Some(start) = self.partUse(&body, read, &holders) else {
+					whole = true
+					break
+				}
+				uses.push(start)
+			}
+			if whole || uses.isEmpty() then
+				continue
+
+			// The parts captured: of each read, the shortest of the paths read
+			// that it starts with.
+			var parts: Vec<Vec<u32>> = Vec()
+			var partOf: Vec<i64> = Vec()
+			for u in uses {
+				var shortest = u.steps.clone()
+				for other in uses.items() do
+					if other.steps.len() < shortest.len() && startsPath(&u.steps, &other.steps) then
+						shortest = other.steps.clone()
+
+				var found: Option<i64> = .None
+				for (i, part) in parts.indexed() do
+					if part == shortest then
+						found = i
+
+				match found {
+					.Some(i) => partOf.push(i)
+					.None => {
+						parts.push(shortest)
+						partOf.push(parts.len() - 1)
+					}
+				}
+			}
+			// Each part's type, a reference to it of the kind the variable's
+			// was, and its field: the first takes the variable's, and the
+			// others follow every capture, so that no other field moves.
+			var types: Vec<Ty> = Vec()
+			var fields: Vec<u32> = Vec()
+			val next = captures.len()
+			for i in 0..parts.len() {
+				var n = 0
+				while partOf[n] != i do
+					n += 1
+
+				val top = uses[n].exprs[parts[i].len() - 1]
+				types.push(self.intern(.Ref(inner: body.exprs[top].ty, kind: refKind)))
+				fields.push(if i == 0 then at as u32 else (next + i - 1) as u32)
+			}
+			// Each read is of its part's field, dereferenced where the part
+			// was named; what it was reached through is read no more.
+			for (n, u) in uses.indexed() {
+				val i = partOf[n]
+				val depth = parts[i].len()
+				val .Field(base, ..) = body.exprs[u.read].kind else continue
+				body.exprs[u.read].kind = .Field(base:, index: fields[i])
+				body.exprs[u.read].ty = types[i]
+				val deref = holders.derefOf.get(&u.read).unwrap()
+				body.exprs[deref].kind = .Bool(false)
+				body.exprs[deref].ty = BOOL
+				for d in 0..depth - 1 {
+					body.exprs[u.exprs[d]].kind = .Bool(false)
+					body.exprs[u.exprs[d]].ty = BOOL
+				}
+				body.exprs[u.exprs[depth - 1]].kind = .Deref(u.read)
+			}
+			// A part is written where a write reached the variable through one
+			// of its reads, or a closure inside holds it by `&var`; where the
+			// body wrote it otherwise, every part is.
+			val written = captures[at].written
+			val writtenAt = captures[at].writtenAt.clone()
+			for (i, part) in parts.indexed() {
+				var partWritten = written && writtenAt.isEmpty()
+				for (n, u) in uses.indexed() {
+					if partOf[n] != i then
+						continue
+
+					val top = u.exprs[u.exprs.len() - 1]
+					val lentToWrite = match holders.refOf.get(&top) {
+						.Some(r) => self.kind(body.exprs[r].ty) is .Ref(kind: .Var, ..)
+						.None => false
+					}
+					if writtenAt.contains(&u.read) || lentToWrite then
+						partWritten = true
+				}
+
+				val one = Capture(
+					from: captures[at].from,
+					name: captures[at].name,
+					ty: types[i],
+					span: captures[at].span,
+					written: partWritten,
+					heldAsOne: false,
+					path: part.clone(),
+				)
+				if i == 0 then
+					captures[at] = one
+				else
+					captures.push(one)
+			}
+		}
+		self.program.fns[id].body = body
+		return captures
+	}
+
+	/// The fields a closure's body takes of a variable it captured, where
+	/// it reads it at `read`, the environment's field: each a field it may
+	/// name, whose value is not a reference or a function, held by nothing
+	/// else. Nothing where it takes none, and reads the variable whole.
+	fn partUse(body: &Body, read: ExprId, holders: &Holders): Option<PartUse> = {
+		val one = (e: ExprId) => holders.counts.get(&e).unwrapOr(0) == 1
+		if !one(read) then
+			return .None
+
+		val deref = holders.derefOf.get(&read)?
+		var steps: Vec<u32> = Vec()
+		var exprs: Vec<ExprId> = Vec()
+		var at = deref
+		while one(at) && holders.fieldOf.get(&at) is .Some(field) {
+			val .Field(index, ..) = body.exprs[field].kind else break
+			val .Struct(id, ..) = self.kind(body.exprs[at].ty) else break
+			// A field the module names, of a struct laid out as Wip lays one
+			// out: not one the compiler reads for it, as a pair's halves, nor
+			// one a reference could not point at.
+			val def = &self.program.structs[id]
+			if def.packed ||
+				def.isUnion ||
+				def.isOpaque ||
+				def.isEnv ||
+				!self.fieldVisible(id, index as i64) {
+				break
+			}
+
+			val fieldTy = body.exprs[field].ty
+			if self.hasError(fieldTy) || self.kind(fieldTy) is .Ref(..) | .Fn(..) then
+				break
+
+			steps.push(index)
+			exprs.push(field)
+			at = field
+		}
+		return if steps.isEmpty() then .None else PartUse(read:, steps:, exprs:)
 	}
 
 	/// The locals that closures made in `body` captured as the `&var`
@@ -1276,9 +1565,10 @@ extend Lowerer {
 	/// A closure written inside one that writes what the one around it
 	/// captured makes that one write it too; an owned one's copy is its own.
 	var fn noteCaptureWritten(place: ExprId) = {
-		val .Some(start) = self.capturedUnder(place) else return
+		val .Some((start, read)) = self.capturedUnder(place) else return
 		var level = self.outer.len()
 		self.state.captures[start].written = true
+		self.state.captures[start].writtenAt.push(read)
 		if self.state.captureKind is .Some(.Owned(..)) then
 			return
 
@@ -1308,8 +1598,9 @@ extend Lowerer {
 	/// for a call, or of an owned one that writes. A place is part of what a
 	/// binding refers into, `n` of `.Some(n)` or `x` of `for x in a`, and of
 	/// what a call lends it from, `v` of `v[0]` or of `v.at(0)`: writing it
-	/// writes that.
-	fn capturedUnder(place: ExprId): Option<i64> = {
+	/// writes that. With it, the read of the environment's field the place
+	/// is reached through.
+	fn capturedUnder(place: ExprId): Option<(i64, ExprId)> = {
 		val .Some(kind) = self.state.captureKind else return .None
 		if kind !is .Lent(..) | .Owned(writes: true) then
 			return .None
@@ -1325,8 +1616,8 @@ extend Lowerer {
 					if self.state.body.exprs[base].kind is .Deref(inner) &&
 						self.state.body.exprs[inner].kind is .Local(local) &&
 						local == env {
-						val at = index as i64 - kind.firstField() as i64
-						return if at >= 0 then at else .None
+						val capture = index as i64 - kind.firstField() as i64
+						return if capture >= 0 then (capture, at) else .None
 					}
 					at = base
 				}

@@ -2,10 +2,14 @@
 // into, the work it spreads across the machine's processors, and how a
 // program it ran is reported.
 
+import std::digest
 import std::fs
 import std::future
+import std::hex
 import std::io
+import std::libc
 import std::path
+import std::process
 import std::process::{Command, Exit}
 import std::sync::{Atomic, Mutex}
 
@@ -113,7 +117,21 @@ pub fn said(ran: &Ran): String = indented("\(ran.stdout)\(ran.stderr)")
 /// machine has processors, each taking the next index as it finishes one,
 /// so that a slow item holds up nothing else. What each found wrong, in the
 /// order of the indexes.
-pub fn across(count: i64, work: &(index: i64) => Option<String>): Vec<String> = {
+pub fn across(count: i64, work: &(index: i64) => Option<String>): Vec<String> = acrossFinding(
+	count,
+	(index) => {
+		var found: Vec<(i64, String)> = Vec()
+		if work(index) is .Some(why) then
+			found.push((index, why.clone()))
+
+		return found
+	},
+)
+
+/// `work` done as `across` does it, for work that checks several items at
+/// once: what it found wrong, each with the place of the item it is of,
+/// and all of it in the order of those places.
+pub fn acrossFinding(count: i64, work: &(index: i64) => Vec<(i64, String)>): Vec<String> = {
 	val next = Atomic::of(0 as i64)
 	val found: Mutex<Vec<(i64, String)>> = Mutex::of(Vec())
 	var threads: Vec<i64> = [
@@ -126,8 +144,12 @@ pub fn across(count: i64, work: &(index: i64) => Option<String>): Vec<String> = 
 			if index >= count then
 				break
 
-			if work(index) is .Some(why) then
-				found.lock((all) => all.push((index, why.clone())))
+			val wrong = work(index)
+			if !wrong.isEmpty() then
+				found.lock((all) => {
+					for (at, why) in wrong do
+						all.push((at, why.clone()))
+				})
 		}
 	})
 	val failed = found.lock((all) => {
@@ -203,3 +225,91 @@ pub fn onPath(tool: str): bool = {
 
 	return false
 }
+
+/// A directory of `target` a check builds in, `within`, and the lock this
+/// run holds on it. A part's debug information names the directory it was
+/// built in, so a program is found in the cache only where it is built
+/// where it was before: the directory is the same on every run of the gate
+/// that checks one `wip`, `within` in `$WIP_TARGET_DIR`, or in `target`
+/// where that is not set, and emptied first. A Linux guest that runs in the
+/// same checkout has a target of its own. A run that checks another `wip`,
+/// the sanitized compiler beside the stages, has another, and a second run
+/// of the same `wip` at once finds the first holding it and builds in its
+/// own directory, as a run does where the directory cannot be made; the
+/// check, `check`, says so. The check lets go of the lock when it is done.
+pub fn keptDir(gate: &Gate, check: str, within: str): (String, Option<String>) = {
+	val target = io::env("WIP_TARGET_DIR").unwrapOr("target")
+	val parent = path::join(if target.isEmpty() then "target" else target.toStr(), within)
+	val digest = digest::sha256(&gate.program)
+	val named = hex::encode(&digest[0..6])
+	val base = path::join(parent, named)
+	val lock = "\(base).lock"
+	if fs::makeDirs(parent).isErr() then
+		return (gate.work.path.clone(), .None)
+
+	if !claimed(lock) {
+		val elsewhere = gate.work.path.clone()
+		io::eprintln("\(check): `\(lock)` says another run builds in `\(base)`")
+		io::eprintln("\(check): this one builds in `\(elsewhere)`")
+		return (elsewhere, .None)
+	}
+	fs::removeAll(base)
+	if fs::makeDirs(base).isErr() {
+		fs::removeFile(lock)
+		return (gate.work.path.clone(), .None)
+	}
+	return (fs::realPath(base).unwrapOr(base), lock)
+}
+
+/// Whether this run holds the lock `lock` now: a file it made, which names
+/// it by its process's number, or one a run that was ended before it let
+/// go of left behind, taken over. Where two runs find the same one left,
+/// the one that makes the claim beside it takes it over, and the other
+/// finds it held.
+fn claimed(lock: str): bool = {
+	val mine = "\(process::id())"
+	match fs::File::createNew(lock) {
+		.Ok(file) => {
+			var holding = file
+			if holding.write(&mine).isOk() then
+				return true
+
+			fs::removeFile(lock)
+			return false
+		}
+		.Err(.AlreadyExists) => {}
+		.Err(..) => return false
+	}
+	// One being written yet names no one, and is held.
+	val holder = fs::readFile(lock).unwrapOr(String())
+	val .Ok(id) = holder.toInt() else return false
+	if running(id) then
+		return false
+
+	// A claim is held while one file is read and another written: one older
+	// than a minute was left by a run ended while it held it, and goes.
+	val claim = "\(lock).claim"
+	if fs::meta(&claim) is .Ok(meta) && std::time::now() - meta.modified > LEFT_CLAIM then
+		fs::removeFile(&claim)
+
+	if fs::File::createNew(&claim).isErr() then
+		return false
+
+	val left = fs::readFile(lock).unwrapOr(String()) == holder
+	val taken = left && fs::replaceFile(lock, &mine).isOk()
+	fs::removeFile(&claim)
+	return taken
+}
+
+/// How many seconds old a claim on a lock is taken for one left behind.
+val LEFT_CLAIM: i64 = 60
+
+/// Whether the process numbered `id` is running: whether it can be sent a
+/// signal, or is another user's.
+@target(family = "unix")
+fn running(id: i64): bool = libc::kill(id as c_int, 0) == 0 || libc::errno() != ESRCH
+
+/// No such process: what `kill` sets `errno` to for a process that is not
+/// there, the same on Linux and on Apple's systems.
+@target(family = "unix")
+val ESRCH: c_int = 3

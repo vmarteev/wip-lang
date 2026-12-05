@@ -13,9 +13,17 @@
 // where the gate was started. A program built runs with its standard input
 // reading nothing, so that a case that reads does not wait on a terminal,
 // and reports any `own` value it never freed.
+//
+// Where every case is checked, the simple `ok` cases are built several to
+// a program, `batches`, and each is built alone only where its program
+// does anything but what its cases' snapshots say.
 
+import std::fs
+import std::io
+import std::path
 import std::process::{Command}
-import check::{Checked, Gate, across, directories, indented, listed, report, run}
+import batches
+import check::{Checked, Gate, acrossFinding, directories, indented, keptDir, listed, report, run}
 import snapshot
 
 val CASES = "tests/cases"
@@ -38,22 +46,121 @@ pub fn check(gate: &Gate): Checked = {
 				yield case
 		}
 	}]
-	val failed = across(
-		names.len(),
-		(index) => {
+	val (root, held) =
+		if gate.only.isEmpty() then keptDir(&gate, "cases", "batches/cases") else (String(), .None)
+	val programs = if root.isEmpty() then Vec() else batches::written(&names, root)
+	val alone = batches::alone(names.len(), &programs)
+	val failed = acrossFinding(
+		programs.len() + alone.len(),
+		(item) => {
+			if item < programs.len() then
+				return batch(&gate, &programs[item])
+
+			val index = alone[item - programs.len()]
 			val name = names[index].toStr()
-			return if name.startsWith("ok/") then ok(&gate, name) else err(&gate, name)
+			val why = if name.startsWith("ok/") then ok(&gate, name) else err(&gate, name)
+			var found: Vec<(i64, String)> = Vec()
+			if why is .Some(why) then
+				found.push((index, why.clone()))
+
+			return found
 		},
 	)
+	if held is .Some(lock) then
+		fs::removeFile(lock)
+
 	return Checked::of(names.len(), failed)
 }
 
 /// A case that must compile: its syntax, and what it prints, built both
 /// ways.
 fn ok(gate: &Gate, name: str): Option<String> = {
-	val dir = "\(CASES)/\(name)"
 	var found: Vec<String> = Vec()
+	if parsed(&gate, name, &var found) is .Some(failed) then
+		return failed
 
+	runs(&gate, name, &var found)
+	return failure(name, &found)
+}
+
+/// The cases of a program of simple cases: each one's syntax, and the
+/// program, built both ways and run, which must print what its cases'
+/// snapshots say, the release build what the debug build prints. Where it
+/// does not, each case is built and run alone, as `ok` does, and where
+/// each then does what it should, what the program did is said, since a
+/// case that is built alone every time is one that should be.
+fn batch(gate: &Gate, program: &batches::Program): Vec<(i64, String)> = {
+	var found: Vec<Vec<String>> = Vec()
+	var unparsed: Vec<Option<String>> = Vec()
+	for (_, name) in program.cases {
+		var mine: Vec<String> = Vec()
+		unparsed.push(parsed(&gate, name, &var mine))
+		found.push(mine)
+	}
+	val otherwise = batchRuns(&gate, &program)
+	var failed: Vec<(i64, String)> = Vec()
+	for i in 0..program.cases.len() {
+		val (index, name) = program.cases[i]
+		if unparsed[i] is .Some(why) {
+			failed.push((index, why.clone()))
+			continue
+		}
+		if otherwise.isSome() then
+			runs(&gate, name, &var found[i])
+
+		if failure(name, &found[i]) is .Some(why) then
+			failed.push((index, why))
+	}
+	if otherwise is .Some(why) && failed.isEmpty() then
+		io::println("cases: \(program.cases[0].1) and the rest of its program were built alone: \(why)")
+
+	return failed
+}
+
+/// Where a program of simple cases, built both ways and run, does not do
+/// what its cases' snapshots say, or its release build what its debug
+/// build does: how; and nothing where it does.
+fn batchRuns(gate: &Gate, program: &batches::Program): Option<String> = {
+	val main = path::join(program.dir, "main.wip")
+	var printed = String()
+	for build in [Build::Debug, Build::Release] {
+		val exe = path::join(
+			program.dir,
+			if build == .Release then "program-release" else "program",
+		)
+		val built = match build {
+			.Debug => gate.wip(program.dir, ["build", main.toStr(), "-o", exe.toStr()])
+			.Release => gate.wip(program.dir, [
+				"build",
+				"--release",
+				main.toStr(),
+				"-o",
+				exe.toStr(),
+			])
+		}
+		if !built.exit.success() then
+			return .Some("`wip build\(build.flag())` failed\(indented(built.stderr))")
+
+		val ran = run(Command::of(exe).env("WIP_CHECK_LEAKS", "1").directory(CASES))
+		if build == .Debug {
+			if batches::printedOtherwise(&program, &ran) is .Some(why) then
+				return why
+
+			printed = ran.stdout.clone()
+		} else if !ran.exit.success() || !ran.stderr.isEmpty() then
+			return .Some("the release build ends otherwise\n\(report(&ran))")
+		else if ran.stdout != withoutTrace(printed) then
+			return .Some("the release build prints something else\n\(snapshot::difference(withoutTrace(printed), ran.stdout))")
+	}
+	return .None
+}
+
+/// Its syntax: every file of its own module parsed, and the trees compared
+/// with `syntax.snap`, where they differ said in `found`. Where a file does
+/// not parse, nothing else of the case is checked, and what failed is
+/// answered.
+fn parsed(gate: &Gate, name: str, found: &var Vec<String>): Option<String> = {
+	val dir = "\(CASES)/\(name)"
 	var tree = String()
 	for file in moduleFiles(dir) {
 		val path = "\(name)/\(file)"
@@ -67,6 +174,13 @@ fn ok(gate: &Gate, name: str): Option<String> = {
 	if snapshot::compare("\(dir)/syntax.snap", tree, gate.writes) is .Some(why) then
 		found.push("syntax.snap\n\(why)")
 
+	return .None
+}
+
+/// What it prints, built both ways: where it differs from `run.snap`, or
+/// the release build from the debug build, said in `found`.
+fn runs(gate: &Gate, name: str, found: &var Vec<String>) = {
+	val dir = "\(CASES)/\(name)"
 	val program = gate.work.join(name.replace("/", "-"))
 	var printed = String()
 	for build in [Build::Debug, Build::Release] {
@@ -93,7 +207,6 @@ fn ok(gate: &Gate, name: str): Option<String> = {
 				found.push("the release build prints something else\n\(snapshot::difference(expected, ran))")
 		}
 	}
-	return failure(name, &found)
 }
 
 /// What a debug build printed, but for the trace of an error, which only a

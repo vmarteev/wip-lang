@@ -98,8 +98,15 @@ fn main() = {
     val chosen: Option<i64> = 2
     val i = 2
     assert(chosen == i)
+    // Lent to the comparison, not moved into a `.Some`.
+    val drink: Option<String> = "tea"
+    val tea = String::of("tea")
+    assert(drink == tea && tea.len() == 3)
 }
 ```
+
+Compared so, the value is not moved: a variable that owns memory is lent
+to the comparison, as each side of `==` is, and is there after it.
 
 A wrapper written where the type expected says it is warned of (E0469),
 with the fix that writes the value alone, however it is written:
@@ -132,9 +139,79 @@ fn main() = {
 }
 ```
 
-A value is wrapped where it is of the success's type exactly, and once: an
-`Option<i64>` where an `Option<Option<i64>>` is expected is its `.Some`, and
-an `i64` there is refused. In generic code the type is matched first, so
+A `.Name` where an `Option` or a `Result` is expected is the wrapper's own
+variant where it has one, and a variant of the type it holds only where it
+has not. Where that type has a variant of the name too, as a `Radius` may
+have a `None` for a square corner, the wrapper's is taken, and warned of
+(E0492): the same `.None` where a `Radius` alone is expected is the
+`Radius`'s, so a reader cannot tell the two apart without the types. The warning offers both spellings,
+the wrapper's in full, `Option::None`, and the other's, `Radius::None`,
+which `.Some(.None)` says too, and makes neither, since only the writer
+knows which was meant. It is given where the other variant would take what
+is written: `.Err(text)` where a `Result<Outcome, String>` is expected and
+`Outcome` has an `Err` of a `String`, and not `.Ok(.Err(text))` where
+`Outcome`'s `Ok` holds nothing. A pattern names the variants of the value it
+takes apart, so `.None` there is the `Option`'s and is not warned of:
+
+```wip,run
+enum Radius {
+    None
+    Small
+}
+
+struct Style {
+    radius: Option<Radius>
+}
+
+fn corner(style: Style): i64 = match style.radius {
+    .None => 4
+    .Some(.None) => 0
+    .Some(.Small) => 2
+}
+
+fn main() = {
+    // Warned of: the `Option`'s `None`, the theme's corner.
+    assert(corner(Style(radius: .None)) == 4)
+    // Each says which.
+    assert(corner(Style(radius: Option::None)) == 4)
+    assert(corner(Style(radius: Radius::None)) == 0)
+    assert(corner(Style(radius: .Some(.None))) == 0)
+}
+```
+
+A value that is not of the success's type is first made one, as it would be
+where that type alone is expected: text is copied into a `String`, a named
+function is made a closure, and an integer is widened. What is lent for a
+call is not, since the wrapper would hold the loan past it:
+
+```wip,run
+enum Action {
+    Dragged(text: Option<String>)
+}
+
+fn digits(text: str): Option<i64> = if text.isEmpty() then .None else text.len()
+
+fn filtered(
+    text: str,
+    filter: Option<own<(text: str) => Option<i64>>> = .None,
+): Option<i64> = match filter {
+    .Some(keep) => keep(text)
+    .None => .None
+}
+
+fn main() = {
+    val action = Action::Dragged(text: "Tea")
+    assert(action is .Dragged(text: .Some(text)) && text == "Tea")
+    assert(filtered("1234", filter: digits) == 4)
+    val byte: u8 = 7
+    val count: Option<i64> = byte
+    assert(count == 7)
+}
+```
+
+A value is wrapped once: an `Option<i64>` where an `Option<Option<i64>>` is
+expected is its `.Some`, and an `i64` there is refused, as a literal is
+where an `Option<Option<String>>` is. In generic code the type is matched first, so
 `f(opt)` of an `f<T>(x: Option<T>)` takes `T` from `opt`, and `f(5)` takes
 `T` as `i64` and wraps it. A value of a `Result`'s error type is never its
 `.Err`, even where the two types are one; there a value is the `.Ok`, and a

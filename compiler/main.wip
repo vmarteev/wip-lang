@@ -2,7 +2,7 @@
 // each takes.
 
 import std::args::{Arguments}
-import std::collections::{Set}
+import std::collections::{Map, Set}
 import std::fs
 import std::future
 import std::io
@@ -26,6 +26,7 @@ import lang::{
 	Emit,
 	FoundClang,
 	Loaded,
+	Sources,
 	Os,
 	Profile,
 	Shipping,
@@ -1023,7 +1024,8 @@ fn rerunWhereAsked(
 /// a change to one of its files waited for before it is tried again. The
 /// files the build before read are watched from before a build starts, so
 /// that a change made while it runs is not missed, and those it read once
-/// it has; it says it waits once they are watched.
+/// it has; it says it waits once they are watched. A change is told from
+/// what each held when it was watched, a file what the build read.
 fn rebuilt(
 	path: str,
 	given: &BuildOptions,
@@ -1042,7 +1044,8 @@ fn rebuilt(
 			.Ok(found) => {
 				var loaded = found
 				loaded.define(&given.defines)
-				watched = ownFiles(&loaded)
+				watched = loaded.ownFiles.clone()
+				waiting.read(&loaded.sources, &watched)
 				if forTarget(&given, &loaded) is .Some(targeted) {
 					// The `clang` the first build found, asked once.
 					val options = BuildOptions(
@@ -1123,22 +1126,43 @@ val MOST_WAITED_ON = 1000
 fn mayHoldModules(name: str): bool =
 	!name.startsWith(".") && name != "target" && !name.endsWith(".dSYM") && !name.endsWith(".app")
 
-/// The files of the program's own packages, not the library's: what a
-/// change to is waited for.
-fn ownFiles(loaded: &Loaded): Vec<String> = [
-	for (name, _, _) in loaded.sources.entries() {
-		if loaded.packages.any((package) => path::isWithin(&name, &package.dir)) ||
-			path::isWithin(&name, &loaded.root) {
-			yield name.clone()
-		}
-	}
-]
-
 /// The files a failed build waits on, watched: nothing where the system
 /// cannot watch them, and then a second is waited instead.
 struct Waiting {
 	watcher: Option<Watcher>
 	watching: bool = false
+	/// What each path watched held when it was watched.
+	held: Map<String, Held> = Map()
+}
+
+/// What a path watched held, which a change is told from: news of one may
+/// come of what changed nothing, or late, as Windows tells of a write once
+/// its cache is written out, after a failed build has begun to wait.
+@derive(Eq)
+enum Held {
+	/// Nothing there, or what is neither a file nor a directory.
+	Nothing
+	/// A file's text.
+	Text(text: String)
+	/// A directory's names that may be a module or a file of one, sorted.
+	Names(names: Vec<String>)
+}
+
+/// What `path` holds now.
+fn heldAt(path: str): Held = {
+	val .Ok(meta) = fs::meta(path) else return .Nothing
+	if !meta.isDirectory() {
+		val .Ok(text) = fs::readFile(path) else return .Nothing
+		return .Text(text)
+	}
+	val .Ok(entries) = fs::readDir(path) else return .Nothing
+	var names: Vec<String> = [
+		for entry in entries do
+			if mayHoldModules(&entry.name) then
+				yield entry.name.clone()
+	]
+	names.sort()
+	return .Names(names)
 }
 
 extend Waiting {
@@ -1149,17 +1173,33 @@ extend Waiting {
 		return waiting
 	}
 
-	/// `files` watched too.
+	/// `files` watched too, each held as it is now where it is not yet.
 	var fn add(files: &[String]) = {
 		val .Some(watcher) = self.watcher else return
-		for file in files do
+		for file in files {
 			if watcher.watch(file).isOk() then
 				self.watching = true
+
+			if !self.held.contains(&file) then
+				self.held.put(file.clone(), heldAt(file))
+		}
 	}
 
+	/// Each of `files` not yet held held as the build read it, in `sources`,
+	/// so that a change made once it was read is one.
+	var fn read(sources: &Sources, files: &[String]) = {
+		for (name, text, _) in sources.entries() do
+			if files.contains(&name) && !self.held.contains(&name) then
+				self.held.put(name.clone(), Held::Text(text.clone()))
+	}
+
+	/// Whether a path watched holds other than it did.
+	fn changed(): bool = self.held.items().any((entry) => heldAt(&entry.key) != entry.value)
+
 	/// Until one of the files changes, or changed since it was watched, and
-	/// a moment more, as an editor's save is several changes; a second,
-	/// where the system cannot watch them.
+	/// a moment more, as an editor's save is several changes: news of a
+	/// change where nothing holds other than it did is waited past. A
+	/// second, where the system cannot watch them.
 	var fn wait() = {
 		// Nothing watched would be waited on for ever.
 		val .Some(watcher) = self.watcher else return time::sleep(Duration::seconds(1))
@@ -1171,13 +1211,17 @@ extend Waiting {
 			return time::sleep(Duration::seconds(1))
 
 		var events: Vec<Event> = Vec()
-		while watcher.changed().isEmpty() {
-			events.clear()
-			if queue.wait(.None, &var events).isErr() then
-				return time::sleep(Duration::seconds(1))
+		while true {
+			while watcher.changed().isEmpty() {
+				events.clear()
+				if queue.wait(.None, &var events).isErr() then
+					return time::sleep(Duration::seconds(1))
+			}
+			time::sleep(Duration::millis(100))
+			watcher.changed()
+			if self.changed() then
+				return
 		}
-		time::sleep(Duration::millis(100))
-		watcher.changed()
 	}
 }
 

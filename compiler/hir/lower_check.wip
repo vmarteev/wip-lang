@@ -7,6 +7,7 @@ import syntax::{
 	INTEGER_OUT_OF_RANGE,
 	MISMATCHED_TYPES,
 	NEEDLESS_STRING_OF,
+	NEEDLESS_TO_STRING,
 	NEEDLESS_VEC_OF,
 	NEEDLESS_WRAPPER,
 	OWNED_DYN_VIEW,
@@ -244,7 +245,7 @@ extend Lowerer {
 				self.needlessWrapper(id)
 
 			if self.state.writtenConversions.get(&id) is .Some(kept) then
-				self.needlessConversion(id, kept)
+				self.needlessConversion(id, kept, expected)
 
 			return id
 		}
@@ -257,8 +258,12 @@ extend Lowerer {
 
 		// A value where an `Option` or a `Result` of it is expected is its
 		// `.Some` or its `.Ok`.
-		if self.wrapped(id, expected) is .Some(wrapped) then
+		if self.wrapped(id, expected) is .Some(wrapped) {
+			if self.state.writtenConversions.get(&id) is .Some(kept) then
+				self.needlessConversion(id, kept, expected)
+
 			return wrapped
+		}
 
 		if self.constantAs(id, expected) is .Some(converted) then
 			return converted
@@ -422,17 +427,69 @@ extend Lowerer {
 	}
 
 	/// A value where an `Option` or a `Result` of its type is expected: its
-	/// `.Some` or its `.Ok`. The value is of the success's type exactly, and
-	/// is wrapped once: an `Option<i64>` where an `Option<Option<i64>>` is
-	/// expected is its `.Some`, and an `i64` there is refused. A value of a
-	/// `Result`'s error type is never its `.Err`, which is written.
+	/// `.Some` or its `.Ok`. The value is of the success's type, or is made
+	/// one as it would be where that type is expected: an integer widened,
+	/// text copied into a `String`, a named function made a closure. It is
+	/// wrapped once: an
+	/// `Option<i64>` where an `Option<Option<i64>>` is expected is its
+	/// `.Some`, and an `i64` there is refused. A value of a `Result`'s error
+	/// type is never its `.Err`, which is written.
 	var fn wrapped(id: ExprId, expected: Ty): Option<ExprId> = {
 		val (enumId, inner) = self.success(expected)?
-		if self.tyOf(id) != inner then
-			return .None
-
+		val value = if self.tyOf(id) == inner then id else self.madeSuccess(id, inner)?
 		val span = self.state.body.exprs[id].span
-		return self.alloc(.Variant(id: enumId, variant: 0, args: [id], order: [0]), expected, span)
+		return self.alloc(
+			.Variant(id: enumId, variant: 0, args: [value], order: [0]),
+			expected,
+			span,
+		)
+	}
+
+	/// What `id` is made where the success `inner` is expected, as it would
+	/// be made where `inner` alone is: an integer widened, text copied into
+	/// a `String`, a named function made a closure. Each makes a value of
+	/// its own, which the wrapper holds; not what is lent for a call, which
+	/// the wrapper would hold past it.
+	var fn madeSuccess(id: ExprId, inner: Ty): Option<ExprId> = {
+		var made = self.widened(id, inner)
+		if made.isNone() then
+			made = self.textCopied(id, inner)
+
+		if made.isNone() then
+			made = self.fnAsClosure(id, inner)
+
+		self.state.converted.add(made?)
+		return made
+	}
+
+	/// Marks a string literal's `toString()` made where a `String`, or an
+	/// `Option` or a `Result` of one, was expected before it was checked:
+	/// the literal alone, which `conversion` warns of where the call is
+	/// taken as that type, or wrapped in it. Not an interpolation's,
+	/// nor in a waiting local's value, checked again against a type that is
+	/// partly its own.
+	var fn markWrittenToString(
+		made: ExprId,
+		receiver: ast::ExprId,
+		name: ast::Name,
+		args: &[ast::ExprId],
+		hint: Option<Ty>,
+	) = {
+		val .Some(hinted) = hint else return
+		// Where an `Option<String>` is expected, the literal alone is made a
+		// `String` and wrapped.
+		val expected = self.successOr(hinted)
+		if !args.isEmpty() ||
+			self.text(name.sym) != "toString" ||
+			self.inDerived() ||
+			self.state.rechecking > 0 ||
+			!self.program.isString(expected) ||
+			self.tyOf(made) != expected {
+			return
+		}
+
+		if self.ast.exprs[receiver].kind is .Str(..) then
+			self.state.writtenConversions.put(made, self.ast.exprs[receiver].span)
 	}
 
 	/// E0469: `.Some(value)` or `.Ok(value)` taken where its type was
@@ -518,36 +575,46 @@ extend Lowerer {
 		self.state.writtenConversions.put(made, self.ast.exprs[written].span)
 	}
 
-	/// E0483 and E0484: `String::of(text)` or `Vec::of([…])` taken where its
-	/// type was expected, which would be the same written as the text or
-	/// the list alone, at `kept`.
-	var fn needlessConversion(id: ExprId, kept: Span) = {
+	/// E0483, E0484 and E0491: `String::of(text)`, `Vec::of([...])` or a
+	/// literal's `toString()` taken where its type was expected, which would
+	/// be the same written as the text, the list or the literal alone, at
+	/// `kept`, where `expected` was: the call's type, or a wrapper of it.
+	var fn needlessConversion(id: ExprId, kept: Span, expected: Ty) = {
 		self.state.writtenConversions.remove(&id)
 		self.state.saidConversions.add(id)
 		val .Call(callee, ..) = self.state.body.exprs[id].kind else return
 		val span = self.state.body.exprs[id].span
-		val ty = self.tyOf(id)
-		val text = self.program.preludeItems.function(.StringOf) == callee
-		val (code, call, note, fix) =
-			if text then
-				(
-					NEEDLESS_STRING_OF,
-					"String::of",
-					"text where a `String` is expected is copied into one, as `String::of` copies it",
-					"write the text alone",
-				)
-			else (
+		val known = &self.program.preludeItems
+		val (code, call, note, fix) = when {
+			known.function(.StringOf) == callee => (
+				NEEDLESS_STRING_OF,
+				"String::of",
+				"text where a `String` is expected is copied into one, as `String::of` copies it",
+				"write the text alone",
+			)
+			known.function(.VecOf) == callee => (
 				NEEDLESS_VEC_OF,
 				"Vec::of",
 				"a list where a `Vec` is expected is one, its elements on the heap, as `Vec::of` puts them",
 				"write the list alone",
 			)
+			else => (
+				NEEDLESS_TO_STRING,
+				"toString()",
+				"a literal where a `String` is expected is one, copied as `toString()` copies it",
+				"write the literal alone",
+			)
+		}
+		// The words taken away: the call before what it keeps, or the method
+		// after it.
+		val said =
+			if kept.lo > span.lo then Span::new(span.lo, kept.lo) else Span::new(kept.hi, span.hi)
 		self.report(
 			Diagnostic::warning(
 				code,
 				"`\(call)` is said by the type expected",
-				Span::new(span.lo, kept.lo),
-				"\(self.tyName(ty)) expected here",
+				said,
+				"\(self.tyName(expected)) expected here",
 			).withNote(note).withFix(fix, [
 				Edit::replace(Span::new(span.lo, kept.lo), ""),
 				Edit::replace(Span::new(kept.hi, span.hi), ""),

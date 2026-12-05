@@ -102,8 +102,10 @@ extend Lowerer {
 
 				// A method of the receiver's type; otherwise a field of function
 				// type, checked below.
-				if self.methodCall(base, name, used) is .Some(call) then
+				if self.methodCall(base, name, used) is .Some(call) {
+					self.markWrittenToString(call, base, name, &args, hint)
 					return call
+				}
 			}
 			// `panic(message)` does not return.
 			.Name(sym) if self.lookup(sym).isNone() &&
@@ -460,6 +462,9 @@ extend Lowerer {
 		if self.program.fns[callee].isVariadic then
 			return self.variadicCall(callee, item)
 
+		// Its parameters' defaults, which a call in a field's default may need
+		// before their turn.
+		self.ensureParamDefaults(callee)
 		val args = item.args.unwrap()
 		val hint = item.hint
 		val span = item.span
@@ -587,10 +592,21 @@ extend Lowerer {
 		var typeList = TyList::empty()
 		if !generics.isEmpty() {
 			val sliced = self.arraysAsSlices(&generics, &var inference.tys)
-			val written =
-				if item.methodTypeArgs || item.receiver.isSome() then
-					".\(name)<\(elided(generics.len() - self.typeParamsBefore(callee)))>(…)"
-				else "\(name)<\(elided(generics.len()))>(…)"
+			val before = self.typeParamsBefore(callee)
+			val written = match self.program.ownerOfFn(callee) {
+				_ if item.methodTypeArgs || item.receiver.isSome() =>
+					".\(name)<\(elided(generics.len() - before))>(...)"
+				// A type's function writes its own after its name, and its
+				// type's after the type's.
+				.Some(owner) if self.program.fns[callee].interfaceId.isNone() => {
+					val typeName = self.program.ownerName(owner, self.interner)
+					if generics.len() > before then
+						"\(typeName)::\(name)<\(elided(generics.len() - before))>(...)"
+					else
+						"\(typeName)<\(elided(before))>::\(name)(...)"
+				}
+				_ => "\(name)<\(elided(generics.len()))>(...)"
+			}
 			if item.wanted is .Some(wanted) then
 				self.settleWanted(self.program.fns[callee].ret, wanted, &var inference.tys)
 
@@ -1609,7 +1625,8 @@ extend Lowerer {
 	/// The type arguments a call writes. After a generic type's name, as
 	/// `Pair<i64>::decode(…)`, as many as the type takes are the type's, those
 	/// it leaves out its defaults, `Arena<Node>::decode(…)`, and the method's
-	/// own are inferred, as they are where none are written.
+	/// own are inferred, as they are where none are written. After the
+	/// function's name, `Keymap::readFor<Action>(...)`, they are its own.
 	var fn callTypeArgs(
 		callee: FnId,
 		name: Symbol,
@@ -1617,15 +1634,51 @@ extend Lowerer {
 		item: &ItemUse,
 	): Vec<Option<Ty>> = {
 		val ownerCount = self.typeParamsBefore(callee)
-		// After a method's name, `x.m<T>(…)`, they are the method's own, which
-		// come after its type's or its interface's.
-		if item.methodTypeArgs {
+		// After a method's name, `x.m<T>(...)`, or a type's function's,
+		// `Type::f<T>(...)`, they are the function's own, which come after its
+		// type's or its interface's: those are the receiver's, or inferred.
+		val afterTheFunction: Option<i64> = match item.typeArgs {
+			.Some(written) if item.methodTypeArgs => written.after
+			.Some(written) if written.after == item.nameSegment + 1 => written.after
+			_ => .None
+		}
+		if afterTheFunction is .Some(after) {
 			val first = ownerCount
+			// A generic type's function with none of its own: what was written
+			// were meant for the type.
+			if !item.methodTypeArgs &&
+				first == generics.len() &&
+				first > 0 &&
+				item.typeArgs is .Some(written) &&
+				self.program.ownerOfFn(callee) is .Some(owner) {
+				for arg in written.args do
+					self.resolveTy(arg)
+
+				val typeName = self.program.ownerName(owner, self.interner)
+				self.report(
+					Diagnostic::error(
+						TYPE_ARGUMENT_COUNT,
+						"`\(self.text(name))` takes no type arguments of its own",
+						written.span,
+						"not the function's",
+					).withHelp("the type's are written after its name: `\(typeName)<\(elided(first))>::\(self.text(name))(...)`"),
+				)
+				return [
+					for _ in generics do
+						yield ERROR
+				]
+			}
 			var given: Vec<Option<Ty>> = [
 				for _ in 0..first do
 					yield .None
 			]
-			val written = self.explicitTypeArgs(name, &generics[first..], first, item.typeArgs, 0)
+			val written = self.explicitTypeArgs(
+				name,
+				&generics[first..],
+				first,
+				item.typeArgs,
+				after,
+			)
 			given.pushAll(&written)
 			return given
 		}
@@ -1792,9 +1845,11 @@ extend Lowerer {
 		if item.ownerTy is .Some(ownerTy) then
 			self.ownerTypeArgs(id, &generics, ownerTy, &var inference)
 
-		// Where a closure is wanted, lent or owned, the function it would be
-		// lent as is what says the types.
-		if item.hint is .Some(hint) {
+		// Where a closure is wanted, lent or owned, or an `Option` or a
+		// `Result` of one, the function it would be lent as is what says the
+		// types.
+		if item.hint is .Some(written) {
+			val hint = self.successOr(written)
 			val wanted = match self.kind(hint) {
 				.Ref(inner, ..) | .Own(inner) if self.kind(inner) is .Fn(..) => inner
 				_ => hint
@@ -1925,7 +1980,7 @@ extend Lowerer {
 fn elided(count: i64): String = {
 	val parts: Vec<str> = [
 		for _ in 0..count do
-			yield "…"
+			yield "..."
 	]
 	return parts.join(", ")
 }
