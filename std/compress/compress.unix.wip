@@ -20,6 +20,7 @@ extern "C" {
 	fn inflateInit2_(stream: ptr<ZStream>, windowBits: c_int, version: cstring, size: c_int): c_int
 	@symbol("inflate")
 	fn zInflate(stream: ptr<ZStream>, flush: c_int): c_int
+	fn inflateReset(stream: ptr<ZStream>): c_int
 	fn inflateEnd(stream: ptr<ZStream>): c_int
 	fn deflateInit2_(
 		stream: ptr<ZStream>,
@@ -107,14 +108,25 @@ extend CompressError: Text {
 	}
 }
 
-/// How much is undone or compressed at a time, into room of the call's own.
+/// How much is undone or compressed at a time, into the room an inflater
+/// or a deflater keeps, made once with it: a call given a few bytes at a
+/// time makes no room of its own each time.
 val PIECE: i64 = 65536
 
+/// The most bytes zlib takes at a time, a count it keeps in 32 bits: more
+/// are handed to it in turn.
+val MOST_AT_ONCE: i64 = 4294967295
+
 /// Undoes compressed bytes that come in pieces: each given, and what it
-/// makes appended to a `Vec<u8>`.
+/// makes appended to a `Vec<u8>`. gzip's are a series of members, as files
+/// joined end to end and some writers make them, each undone in turn.
 pub struct Inflater {
 	stream: ptr<ZStream>
+	room: own<[u8]>
 	ended: bool = false
+	/// Whether the format is gzip's, whose stream may have another member
+	/// after the end of one.
+	members: bool = false
 }
 
 extend Inflater: Destroy {
@@ -133,28 +145,45 @@ extend Inflater {
 			libc::free(stream as ptr<u8>)
 			return .Err(if got == Z_MEM_ERROR then .Memory else .Corrupt("zlib refused to begin"))
 		}
-		return Inflater(stream:)
+		return Inflater(stream:, room: own [0 as u8; PIECE], members: format is .Gzip)
 	}
 
 	/// `input` undone, after what was given before, and appended to
 	/// `output`; how many of its bytes were the stream's — fewer than all
-	/// where the stream ended within them.
+	/// where the stream ended within them. In gzip's, bytes after a member
+	/// that begin as one does, `1F 8B`, are the next member.
 	pub var fn give(input: &[u8], output: &var Vec<u8>): Result<i64, CompressError> = {
-		if self.ended then
-			return 0
+		if self.ended {
+			if !self.members || !beginsMember(&input) then
+				return 0
 
-		var room = [0 as u8; PIECE]
-		self.stream.nextIn = c::pointerTo<u8>(&input)
-		self.stream.availIn = input.len() as u32
+			inflateReset(self.stream)
+			self.ended = false
+		}
+		// How many bytes are handed to zlib so far.
+		var fed = 0
+		self.stream.availIn = 0
 		while true {
-			self.stream.nextOut = addressOf<u8>(&var room[0]) as ptr<u8>
+			if self.stream.availIn == 0 && fed < input.len() {
+				val piece = (input.len() - fed).min(MOST_AT_ONCE)
+				self.stream.nextIn = c::pointerTo<u8>(&input[fed..fed + piece])
+				self.stream.availIn = piece as u32
+				fed += piece
+			}
+			self.stream.nextOut = addressOf<u8>(&var self.room[0]) as ptr<u8>
 			self.stream.availOut = PIECE as u32
 			val got = zInflate(self.stream, Z_NO_FLUSH)
 			val made = PIECE - self.stream.availOut as i64
-			output.pushAll(&room[0..made])
+			output.pushAll(&self.room[0..made])
 			if got == Z_STREAM_END {
 				self.ended = true
-				break
+				val used = fed - self.stream.availIn as i64
+				if !self.members || !beginsMember(&input[used..input.len()]) then
+					break
+
+				inflateReset(self.stream)
+				self.ended = false
+				continue
 			}
 			if got == Z_BUF_ERROR then
 				break
@@ -162,20 +191,26 @@ extend Inflater {
 			if got != Z_OK then
 				return .Err(failedWith(self.stream, got))
 
-			if self.stream.availIn == 0 && made < PIECE then
+			if self.stream.availIn == 0 && fed == input.len() && made < PIECE then
 				break
 		}
-		return input.len() - self.stream.availIn as i64
+		return fed - self.stream.availIn as i64
 	}
 
-	/// Whether the compressed stream's end has come.
+	/// Whether the compressed stream's end has come: in gzip's, the end of a
+	/// member, after which another may still be given.
 	pub fn ended(): bool = self.ended
 }
+
+/// Whether `bytes` begin as a gzip member does, as far as they go.
+fn beginsMember(bytes: &[u8]): bool =
+	!bytes.isEmpty() && bytes[0] == 0x1F && (bytes.len() == 1 || bytes[1] == 0x8B)
 
 /// Compresses bytes that come in pieces: each given, what it makes
 /// appended to a `Vec<u8>`, then finished.
 pub struct Deflater {
 	stream: ptr<ZStream>
+	room: own<[u8]>
 }
 
 extend Deflater: Destroy {
@@ -204,7 +239,7 @@ extend Deflater {
 			libc::free(stream as ptr<u8>)
 			return .Err(if got == Z_MEM_ERROR then .Memory else .Corrupt("zlib refused to begin"))
 		}
-		return Deflater(stream:)
+		return Deflater(stream:, room: own [0 as u8; PIECE])
 	}
 
 	/// `input`, compressed after what was given before, what it makes
@@ -222,24 +257,36 @@ extend Deflater {
 		return deflater.run(&nothing, &var output, Z_FINISH)
 	}
 
+	/// `input` handed to zlib, `MOST_AT_ONCE` at a time, and then `flush`
+	/// asked for.
 	var fn run(input: &[u8], output: &var Vec<u8>, flush: c_int): Result<void, CompressError> = {
-		var room = [0 as u8; PIECE]
-		self.stream.nextIn = c::pointerTo<u8>(&input)
-		self.stream.availIn = input.len() as u32
+		var fed = 0
+		self.stream.availIn = 0
 		while true {
-			self.stream.nextOut = addressOf<u8>(&var room[0]) as ptr<u8>
+			if self.stream.availIn == 0 && fed < input.len() {
+				val piece = (input.len() - fed).min(MOST_AT_ONCE)
+				self.stream.nextIn = c::pointerTo<u8>(&input[fed..fed + piece])
+				self.stream.availIn = piece as u32
+				fed += piece
+			}
+			self.stream.nextOut = addressOf<u8>(&var self.room[0]) as ptr<u8>
 			self.stream.availOut = PIECE as u32
-			val got = zDeflate(self.stream, flush)
+			val asked = if fed == input.len() then flush else Z_NO_FLUSH
+			val got = zDeflate(self.stream, asked)
 			val made = PIECE - self.stream.availOut as i64
-			output.pushAll(&room[0..made])
+			output.pushAll(&self.room[0..made])
 			if got == Z_STREAM_END then
 				break
 
 			if got != Z_OK && got != Z_BUF_ERROR then
 				return .Err(failedWith(self.stream, got))
 
-			if flush == Z_NO_FLUSH && self.stream.availIn == 0 && made < PIECE then
+			if asked == Z_NO_FLUSH &&
+				self.stream.availIn == 0 &&
+				fed == input.len() &&
+				made < PIECE {
 				break
+			}
 		}
 	}
 }
@@ -254,7 +301,8 @@ fn compressed(bytes: &[u8], format: Format): Vec<u8> = {
 	return out
 }
 
-/// `bytes` undone from `format`, which must be all of one stream.
+/// `bytes` undone from `format`, which must be all of one stream: in gzip's,
+/// of one member or more.
 fn undone(bytes: &[u8], format: Format): Result<Vec<u8>, CompressError> = {
 	var inflater = Inflater::of(format)?
 	var out: Vec<u8> = Vec()
@@ -271,7 +319,7 @@ fn undone(bytes: &[u8], format: Format): Result<Vec<u8>, CompressError> = {
 /// `bytes`, gzip's way: what a `.gz` file holds.
 pub fn gzip(bytes: &[u8]): Vec<u8> = compressed(&bytes, .Gzip)
 
-/// A `.gz` file's bytes undone.
+/// A `.gz` file's bytes undone, each of its members in turn.
 pub fn gunzip(bytes: &[u8]): Result<Vec<u8>, CompressError> = undone(&bytes, .Gzip)
 
 /// `bytes`, zlib's way.
@@ -312,6 +360,3 @@ fn failedWith(stream: ptr<ZStream>, code: c_int): CompressError = {
 
 	return .Corrupt(stream.message.toStr())
 }
-
-@intrinsic
-fn addressOf<T>(value: &var T): ptr<void>

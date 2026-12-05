@@ -1,7 +1,7 @@
 // Sizes, alignments and field offsets, computed once per program and shared
 // by every backend. Struct layouts are C-like.
 
-import std::collections::{Map}
+import std::collections::{Map, Set}
 
 /// The size and alignment of a type, in bytes.
 @derive(Eq)
@@ -22,7 +22,23 @@ struct StructLayout {
 pub struct Layouts {
 	structs: Map<Ty, StructLayout> = Map()
 	enums: Map<Ty, EnumLayout> = Map()
+	/// Whether a type laid out since this was last cleared is larger than a
+	/// value may be, 4 GiB: its size is then `OVERSIZED`, which keeps what
+	/// is worked out of it from overflowing, and what asked is told.
+	pub var oversized: bool = false
+	/// The structs and enums laid out larger than that, so that one asked
+	/// for again, from what is kept, marks the layouts as it did the first
+	/// time.
+	tooLarge: Set<Ty> = Set()
 }
+
+/// The most a value may be, in bytes: a size is 32 bits.
+val MOST_BYTES: u128 = 0xFFFF_FFFF
+
+/// The size a type larger than that is laid out as, so that what is
+/// worked out of it does not overflow: a multiple of every alignment, and
+/// twice of it still a 32-bit size.
+val OVERSIZED: u32 = 0x4000_0000
 
 /// Where an enum records which variant it holds.
 @derive(Eq, Clone)
@@ -87,9 +103,38 @@ extend Layout {
 extend Layouts {
 	pub static fn new(): Layouts = Layouts()
 
+	/// Fields one after another from `start`, each at the next offset its
+	/// alignment allows: their offsets, and where the last ends.
+	var fn sequential(fields: &[Layout], start: u32): (Vec<u32>, u128) = {
+		var end = start as u128
+		var offsets: Vec<u32> = Vec()
+		for f in fields {
+			val offset = widerMultiple(end, f.align)
+			end = offset + f.size as u128
+			offsets.push(self.capped(offset))
+		}
+		return (offsets, end)
+	}
+
+	/// A size worked out wider than a layout keeps it: itself where it fits,
+	/// and otherwise `OVERSIZED`, with the layouts marked.
+	var fn capped(size: u128): u32 = {
+		if size <= MOST_BYTES then
+			return size as u32
+
+		self.oversized = true
+		return OVERSIZED
+	}
+
 	pub var fn structLayout(program: &Program, ty: Ty): Layout = {
-		if self.structs.get(&ty) is .Some(s) then
+		if self.structs.get(&ty) is .Some(s) {
+			if self.tooLarge.contains(&ty) then
+				self.oversized = true
+
 			return s.layout
+		}
+		val marked = self.oversized
+		self.oversized = false
 
 		// A union's fields are all at 0, over the same bytes, and it is as
 		// large as the largest of them. `@packed` puts each field right after
@@ -109,7 +154,7 @@ extend Layouts {
 			for f in def.fields do
 				fieldAligns.push(f.align)
 		}
-		var size: u32 = 0
+		var size: u128 = 0
 		var align: u32 = 1
 		var offsets: Vec<u32> = Vec()
 		val fieldTys = program.fieldTys(ty)
@@ -121,17 +166,18 @@ extend Layouts {
 
 			if union {
 				offsets.push(0)
-				size = size.max(field.size)
+				size = size.max(field.size as u128)
 			} else {
-				size = nextMultiple(size, fieldAlign)
-				offsets.push(size)
-				size += field.size
+				size = widerMultiple(size, fieldAlign)
+				offsets.push(self.capped(size))
+				size += field.size as u128
 			}
 			align = align.max(fieldAlign)
 		}
 		align = align.max(raised)
-		val layout = Layout(size: nextMultiple(size, align), align:)
+		val layout = Layout(size: self.capped(widerMultiple(size, align)), align:)
 		self.structs.put(ty, StructLayout(layout:, offsets:))
+		self.kept(ty, marked)
 		return layout
 	}
 
@@ -170,11 +216,7 @@ extend Layouts {
 		.Struct(..) => self.structLayout(&program, ty)
 		.Array(elem, len) => {
 			val element = self.of(&program, elem)
-			val size = element.stride() * len
-			if size > 0xFFFF_FFFF then
-				panic("arrays larger than 4 GiB are not supported")
-
-			Layout(size: size as u32, align: element.align)
+			Layout(size: self.capped(element.stride() as u128 * len as u128), align: element.align)
 		}
 		.Enum(..) => self.enumLayout(&program, ty)
 		.Param(..) | .Assoc(..) => panic("only instances of generic items are laid out")
@@ -200,8 +242,14 @@ extend Layouts {
 	/// bytes, or no tag at all where values the one variant with fields
 	/// never holds can stand for the others.
 	pub var fn enumLayout(program: &Program, ty: Ty): Layout = {
-		if self.enums.get(&ty) is .Some(e) then
+		if self.enums.get(&ty) is .Some(e) {
+			if self.tooLarge.contains(&ty) then
+				self.oversized = true
+
 			return e.layout
+		}
+		val marked = self.oversized
+		self.oversized = false
 
 		val variants = program.variantFieldTys(ty)
 		var fields: Vec<Vec<Layout>> = [for variant in variants {
@@ -211,7 +259,7 @@ extend Layouts {
 		val niche = self.nicheOf(&program, &variants)
 		val enumLayout = match niche {
 			.Some((payload, bytes)) => {
-				val (offsets, end) = sequential(&fields[payload], 0)
+				val (offsets, end) = self.sequential(&fields[payload], 0)
 				var align: u32 = 1
 				for f in fields[payload] do
 					align = align.max(f.align)
@@ -225,7 +273,7 @@ extend Layouts {
 					all.push(if i == payload then offsets.clone() else Vec())
 				}
 				EnumLayout(
-					layout: Layout(size: nextMultiple(end, align), align:),
+					layout: Layout(size: self.capped(widerMultiple(end, align)), align:),
 					tag: .Niche(
 						payload: payload as u32,
 						offset: bytes.offset,
@@ -245,16 +293,16 @@ extend Layouts {
 						payloadAlign = payloadAlign.max(f.align)
 				}
 				val start = nextMultiple(tagSize, payloadAlign)
-				var size = tagSize
+				var size = tagSize as u128
 				var offsets: Vec<Vec<u32>> = Vec()
 				for variant in fields {
-					val (variantOffsets, end) = sequential(&variant, start)
+					val (variantOffsets, end) = self.sequential(&variant, start)
 					size = size.max(end)
 					offsets.push(variantOffsets)
 				}
 				val align = tagSize.max(payloadAlign)
 				EnumLayout(
-					layout: Layout(size: nextMultiple(size, align), align:),
+					layout: Layout(size: self.capped(widerMultiple(size, align)), align:),
 					tag: .Byte(tagSize),
 					offsets:,
 				)
@@ -262,7 +310,18 @@ extend Layouts {
 		}
 		val layout = enumLayout.layout
 		self.enums.put(ty, enumLayout)
+		self.kept(ty, marked)
 		return layout
+	}
+
+	/// After `ty` is laid out and kept: remembers whether it, or what is
+	/// in it, was too large, and marks the layouts again where they were
+	/// marked before it.
+	var fn kept(ty: Ty, marked: bool) = {
+		if self.oversized then
+			self.tooLarge.add(ty)
+
+		self.oversized = self.oversized || marked
 	}
 
 	/// Of an enum whose one variant carries fields and the rest nothing, the
@@ -292,7 +351,7 @@ extend Layouts {
 			for f in fields do
 				yield self.of(&program, f)
 		]
-		val (offsets, _) = sequential(&widths, 0)
+		val (offsets, _) = self.sequential(&widths, 0)
 		val empties = (variants.len() - 1) as u64
 		val owning: Vec<i64> = [
 			for (i, f) in fields.indexed() do
@@ -361,14 +420,14 @@ extend Layouts {
 				if variants >= all then
 					return .None
 
-				Option::Some(NicheBytes(offset: 0, size:, first: variants, count: all - variants))
+				NicheBytes(offset: 0, size:, first: variants, count: all - variants)
 			}
 			.Niche(offset, size, first, count, empties, ..) => {
 				val used = empties.len() as u64
 				if count <= used then
 					return .None
 
-				Option::Some(NicheBytes(offset:, size:, first: first + used, count: count - used))
+				NicheBytes(offset:, size:, first: first + used, count: count - used)
 			}
 		}
 		.Array(elem, len) if len > 0 => self.nicheIn(&program, elem)
@@ -383,6 +442,9 @@ extend Layouts {
 	) {
 		.Own(inner) => match program.types.kind(inner) {
 			.Slice(..) | .Dyn(..) => .None
+			// An owned closure's code, never null; its environment is, where
+			// it captured nothing.
+			.Fn(..) => NicheBytes::pointer(8)
 			_ => NicheBytes::pointer(0)
 		}
 		.Struct(id, ..) => {
@@ -408,6 +470,44 @@ extend Layouts {
 		_ => .None
 	}
 
+	/// Bytes every value of `ty` writes, where it has some, as their offset
+	/// and their size: what a build that checks moves reads, before it drops
+	/// a value, to see whether a move left poison there. A value's first
+	/// bytes are not always written: an enum's payload is not where it holds
+	/// an empty variant, by its tag or in a niche, and padding never is. A
+	/// scalar's are, up to a word; an enum's tag and its niche are; a
+	/// struct's are those of its field whose are widest, the first of them;
+	/// a union's are its own, which are zeroed before a field is written;
+	/// and an array's are its first element's.
+	pub var fn writtenBytes(
+		program: &Program,
+		ty: Ty,
+	): Option<(u32, u32)> = match program.types.kind(ty) {
+		.Struct(id, ..) if !program.structs[id].isUnion => {
+			var best: Option<(u32, u32)> = .None
+			for (i, f) in program.fieldTys(ty).indexed() {
+				val .Some((at, size)) = self.writtenBytes(&program, f) else continue
+				if best is .Some((_, known)) && known >= size then
+					continue
+
+				best = (self.fieldOffset(&program, ty, i as u32) + at, size)
+			}
+			best
+		}
+		.Enum(..) => match self.enumTag(&program, ty) {
+			.Byte(size) => (0, size)
+			.Niche(offset, size, ..) => (offset, size)
+		}
+		.Array(elem, len) => if len > 0 then self.writtenBytes(&program, elem) else .None
+		_ => {
+			val size = self.of(&program, ty).size
+			if size == 0 then
+				.None
+			else
+				(0, size.min(8))
+		}
+	}
+
 	pub var fn enumTag(program: &Program, ty: Ty): Tag = {
 		self.enumLayout(&program, ty)
 		return match self.enums.get(&ty) {
@@ -425,21 +525,12 @@ extend Layouts {
 	}
 }
 
-/// Offsets for fields laid out one after another from `start`, each at the
-/// next multiple of its alignment, and where the last one ends.
-fn sequential(fields: &[Layout], start: u32): (Vec<u32>, u32) = {
-	var end = start
-	var offsets: Vec<u32> = Vec()
-	for f in fields {
-		val offset = nextMultiple(end, f.align)
-		end = offset + f.size
-		offsets.push(offset)
-	}
-	return (offsets, end)
-}
-
 /// The smallest multiple of `align` that is `n` or more.
 pub fn nextMultiple(n: u32, align: u32): u32 = if n % align == 0 then n else n + (align - n % align)
+
+/// The same, of a size worked out wider than a layout keeps it.
+fn widerMultiple(n: u128, align: u32): u128 =
+	if n % align as u128 == 0 then n else n + (align as u128 - n % align as u128)
 
 /// Whether values of type `ty` live in memory and are passed by address:
 /// structs, enums, arrays, `str`, slices, references to slices and buffers.

@@ -33,6 +33,16 @@
 /// a thousand copies long, and more would be a program no one meant.
 val MOST_REPEATS: i64 = 1000
 
+/// The most instructions a pattern may compile to. Repetitions nested in
+/// one another multiply, `(?:(?:a{1000}){1000}){1000}` a billion, which no
+/// one means and no memory holds.
+pub val MOST_INSTRUCTIONS: i64 = 200000
+
+/// How deeply groups and repetitions may be nested. Each level is a call
+/// as the pattern is read and compiled, and a pattern nested deeper is
+/// refused rather than running out of stack.
+pub val MOST_NESTED: i64 = 250
+
 /// What was wrong with a pattern, and where.
 @derive(Eq)
 pub struct RegexError {
@@ -60,6 +70,10 @@ pub enum Problem {
 	BackwardsRange
 	/// A group of a kind this does not have: named ones, flags.
 	UnknownGroup
+	/// A pattern that compiles to more than `MOST_INSTRUCTIONS`.
+	TooLarge
+	/// Groups and repetitions nested deeper than `MOST_NESTED`.
+	TooDeep
 }
 
 extend Problem {
@@ -73,6 +87,8 @@ extend Problem {
 		.BadEscape => "a `\\` escapes nothing it knows"
 		.BackwardsRange => "a range ends before it starts"
 		.UnknownGroup => "a group of a kind there is not: only (…) and (?:…)"
+		.TooLarge => "the pattern makes a program of more than 200000 instructions"
+		.TooDeep => "groups and repetitions are nested more than 250 deep"
 	}
 }
 
@@ -352,6 +368,12 @@ enum Node {
 struct Building {
 	sets: Vec<CharSet>
 	groups: i64
+	/// How many groups are open where the parse is.
+	open: i64 = 0
+	/// What the node just parsed compiles to: how many instructions, and
+	/// how deeply it is nested.
+	size: i64 = 0
+	depth: i64 = 0
 }
 
 /// A thread of the automaton: where it is in the program, and what its
@@ -423,6 +445,7 @@ extend Regex {
 		// Which list each instruction was last added to, so that a thread
 		// is on a list once, whatever the ways it arrived there.
 		var seen: Vec<i64> = .filled(self.program.len(), -1)
+		var pending: Vec<Thread> = Vec()
 		var list = 0
 		var matched: Option<Vec<i64>> = .None
 		var at = from
@@ -430,7 +453,15 @@ extend Regex {
 			// A thread starting here, while nothing has matched further
 			// to the left.
 			if matched.isNone() then
-				self.add(&var current, &var seen, list, 0, Vec::filled(slots, -1), at, text)
+				self.add(
+					&var current,
+					&var seen,
+					&var pending,
+					list,
+					Thread(pc: 0, spans: Vec::filled(slots, -1)),
+					at,
+					text,
+				)
 
 			if current.isEmpty() then
 				break
@@ -455,9 +486,9 @@ extend Regex {
 					self.add(
 						&var next,
 						&var seen,
+						&var pending,
 						list,
-						pc + 1,
-						current[i].spans.clone(),
+						Thread(pc: pc + 1, spans: current[i].spans.clone()),
 						at + width,
 						text,
 					)
@@ -520,38 +551,43 @@ extend Regex {
 	/// A thread at `pc`, with what it has seen, on `list`: where `pc` moves
 	/// without reading a character — a jump, a split, a saved position, an
 	/// assertion — it is followed there instead, in the order the pattern
-	/// prefers.
+	/// prefers. Those still to follow wait on `pending`, the first on top,
+	/// not in calls, which a long run of splits would nest past the stack.
 	fn add(
 		list: &var Vec<Thread>,
 		seen: &var Vec<i64>,
+		pending: &var Vec<Thread>,
 		id: i64,
-		pc: i64,
-		spans: Vec<i64>,
+		start: Thread,
 		at: i64,
 		text: str,
 	) = {
-		if seen[pc] == id then
-			return
+		pending.push(start)
+		while pending.pop() is .Some(thread) {
+			val pc = thread.pc
+			if seen[pc] == id then
+				continue
 
-		seen[pc] = id
-		match self.program[pc] {
-			.Jump(to) => self.add(&var list, &var seen, id, to, spans, at, text)
-			.Split(first, second) => {
-				self.add(&var list, &var seen, id, first, spans.clone(), at, text)
-				self.add(&var list, &var seen, id, second, spans, at, text)
+			seen[pc] = id
+			match self.program[pc] {
+				.Jump(to) => pending.push(Thread(pc: to, spans: thread.spans))
+				.Split(first, second) => {
+					pending.push(Thread(pc: second, spans: thread.spans.clone()))
+					pending.push(Thread(pc: first, spans: thread.spans))
+				}
+				.Save(slot) => {
+					var saved = thread.spans
+					saved[slot] = at
+					pending.push(Thread(pc: pc + 1, spans: saved))
+				}
+				.AtStart => {
+					if at == 0 then pending.push(Thread(pc: pc + 1, spans: thread.spans))
+				}
+				.AtEnd => {
+					if at == text.len() then pending.push(Thread(pc: pc + 1, spans: thread.spans))
+				}
+				_ => list.push(thread)
 			}
-			.Save(slot) => {
-				var saved = spans
-				saved[slot] = at
-				self.add(&var list, &var seen, id, pc + 1, saved, at, text)
-			}
-			.AtStart => {
-				if at == 0 then self.add(&var list, &var seen, id, pc + 1, spans, at, text)
-			}
-			.AtEnd => {
-				if at == text.len() then self.add(&var list, &var seen, id, pc + 1, spans, at, text)
-			}
-			_ => list.push(Thread(pc:, spans:))
 		}
 	}
 }
@@ -600,34 +636,59 @@ fn expand(out: &var String, replacement: str, text: str, found: &Found) = {
 fn parseEither(pattern: str, at: &var i64, building: &var Building): Result<Node, RegexError> = {
 	var options: Vec<Node> = Vec()
 	options.push(parseSequence(pattern, &var at, &var building)?)
+	var size = building.size
+	var depth = building.depth
 	while pattern.get(at) == b'|' {
 		at += 1
+		val start = at
 		options.push(parseSequence(pattern, &var at, &var building)?)
+		// A split before each option but the last, and a jump after it.
+		size += building.size + 2
+		depth = depth.max(building.depth)
+		if size > MOST_INSTRUCTIONS then
+			return .Err(RegexError(at: start, problem: .TooLarge))
 	}
+	building.size = size
 	if options.len() == 1 then
 		return options.pop().unwrap()
 
+	building.depth = depth + 1
 	return .Either(options)
 }
 
 fn parseSequence(pattern: str, at: &var i64, building: &var Building): Result<Node, RegexError> = {
 	var parts: Vec<Node> = Vec()
+	var size = 0
+	var depth = 0
 	while at < pattern.len() && pattern[at] != b'|' && pattern[at] != b')' {
+		val start = at
 		val atom = parseAtom(pattern, &var at, &var building)?
-		parts.push(parseRepeats(pattern, &var at, atom)?)
+		parts.push(parseRepeats(pattern, &var at, atom, &var building)?)
+		size += building.size
+		depth = depth.max(building.depth)
+		if size > MOST_INSTRUCTIONS then
+			return .Err(RegexError(at: start, problem: .TooLarge))
 	}
+	building.size = size
+	building.depth = depth
 	if parts.isEmpty() then
 		return .Empty
 
 	if parts.len() == 1 then
 		return parts.pop().unwrap()
 
+	building.depth = depth + 1
 	return .Sequence(parts)
 }
 
 /// Each `*`, `+`, `?` or `{…}` after an atom, and a `?` after it that asks
 /// for as few as can be.
-fn parseRepeats(pattern: str, at: &var i64, atom: Node): Result<Node, RegexError> = {
+fn parseRepeats(
+	pattern: str,
+	at: &var i64,
+	atom: Node,
+	building: &var Building,
+): Result<Node, RegexError> = {
 	var node = atom
 	while at < pattern.len() {
 		val here = at
@@ -654,6 +715,17 @@ fn parseRepeats(pattern: str, at: &var i64, atom: Node): Result<Node, RegexError
 		}
 		if node is .Empty || node is .Start || node is .End then
 			return .Err(RegexError(at: here, problem: .NothingToRepeat))
+
+		// As `emitRepeat` writes it: the least copies, and then a loop of
+		// one more, or a split and a copy for each of the rest.
+		val inner = building.size
+		building.size = least * inner + if most < 0 then inner + 2 else (most - least) * (inner + 1)
+		building.depth += 1
+		if building.size > MOST_INSTRUCTIONS then
+			return .Err(RegexError(at: here, problem: .TooLarge))
+
+		if building.depth > MOST_NESTED then
+			return .Err(RegexError(at: here, problem: .TooDeep))
 
 		node = .Repeat(inner: own (node), least:, most:, greedy:)
 	}
@@ -688,7 +760,10 @@ fn parseCount(pattern: str, at: &var i64): Result<(i64, i64), RegexError> = {
 	return (least, most)
 }
 
+/// An atom, and what it compiles to in `building`.
 fn parseAtom(pattern: str, at: &var i64, building: &var Building): Result<Node, RegexError> = {
+	building.size = 1
+	building.depth = 1
 	val start = at
 	val (c, width) = pattern.charAt(at)
 	at += width
@@ -715,11 +790,23 @@ fn parseAtom(pattern: str, at: &var i64, building: &var Building): Result<Node, 
 			building.groups += 1
 			capture = building.groups
 		}
+		building.open += 1
+		if building.open > MOST_NESTED then
+			return .Err(RegexError(at: start, problem: .TooDeep))
+
 		val inner = parseEither(pattern, &var at, &var building)?
 		if at >= pattern.len() || pattern[at] != b')' then
 			return .Err(RegexError(at: start, problem: .UnclosedGroup))
 
 		at += 1
+		building.open -= 1
+		building.depth += 1
+		if building.depth > MOST_NESTED then
+			return .Err(RegexError(at: start, problem: .TooDeep))
+
+		if capture > 0 then
+			building.size += 2
+
 		return .Group(capture:, inner: own (inner))
 	}
 	if c is '*' | '+' | '?' | '{' then

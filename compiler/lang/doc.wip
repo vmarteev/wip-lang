@@ -32,6 +32,9 @@ import syntax::{
 /// then the standard library's.
 pub struct Docs {
 	pub modules: Vec<Module>
+	/// The program's package's name, which a path may begin with to name
+	/// the package's root, as in its own code.
+	pub named: Option<String> = .None
 }
 
 /// Whose a module is, which says where the index lists it.
@@ -123,11 +126,15 @@ extend Module {
 /// no entry.
 pub fn read(entry: Option<str>, threads: i64): Result<Docs, String> = {
 	var modules: Vec<Module> = Vec()
+	var named: Option<String> = .None
 	if entry is .Some(entry) {
 		var timings = Timings()
 		val loaded = loadMode(entry, .Program, &var timings, threads)?
 		for module in programModules(&loaded) do
 			modules.push(module)
+
+		if !loaded.packages.isEmpty() then
+			named = loaded.packages[0].name.clone()
 	}
 	val home = findHome()?
 	for path in stdModules(home) {
@@ -139,7 +146,7 @@ pub fn read(entry: Option<str>, threads: i64): Result<Docs, String> = {
 		]
 		modules.push(readModule(path, .Std, &files))
 	}
-	return Docs(modules:)
+	return Docs(modules:, named:)
 }
 
 /// The program's modules and its dependencies', from what was loaded: the
@@ -173,7 +180,9 @@ fn readModule(path: str, group: Group, files: &[(String, String)]): Module = {
 	var docFiles: Vec<DocFile> = Vec()
 	var extensions: Vec<(i64, Extension)> = Vec()
 	for (name, text) in files {
-		val (file, extended) = readFile(name, text)
+		// The program's own package's documentation shows what it keeps to
+		// itself as well, which another package's and the library's do not.
+		val (file, extended) = readFile(name, text, group is .Program)
 		val at = docFiles.len()
 		docFiles.push(file)
 		for extension in move extended do
@@ -269,11 +278,11 @@ struct Extension {
 
 /// One file read on its own: its paragraph, its items, and its `extend`
 /// blocks, which the module gives to their types.
-fn readFile(name: str, text: str): (DocFile, Vec<Extension>) = {
+fn readFile(name: str, text: str, ownPackage: bool): (DocFile, Vec<Extension>) = {
 	var interner = Interner::new()
 	val lexed = lex(text, &var interner)
 	val parsed = parse(text, &lexed)
-	val reader = Reader(text:, ast: &parsed.ast, interner: &interner)
+	val reader = Reader(text:, ast: &parsed.ast, interner: &interner, ownPackage:)
 	var items: Vec<DocItem> = Vec()
 	var extensions: Vec<Extension> = Vec()
 	for item in parsed.ast.items {
@@ -346,9 +355,15 @@ view struct Reader {
 	text: str
 	ast: &Ast
 	interner: &Interner
+	/// Whether it is the program's own package's, whose `package` items are
+	/// shown with its `pub` ones.
+	ownPackage: bool
 }
 
 extend Reader {
+	/// Whether what says `pub` or `package` is shown.
+	fn shows(isPub: bool, isPackage: bool): bool = isPub || (self.ownPackage && isPackage)
+
 	fn name(name: Name): String = self.interner.resolve(name.sym)
 
 	fn source(lo: u32, hi: u32): str = self.text[lo..hi]
@@ -384,7 +399,7 @@ extend Reader {
 	}
 
 	fn item(item: &AstItem): Vec<DocItem> = match item {
-		.Fn(f) if f.isPub => [
+		.Fn(f) if self.shows(f.isPub, f.isPackage) => [
 			DocItem(
 				kind: .Function,
 				name: self.name(f.sig.name),
@@ -392,10 +407,10 @@ extend Reader {
 				doc: self.doc(f.span.lo),
 			),
 		]
-		.Struct(s) if s.isPub => [self.structItem(&s, .Struct)]
-		.Enum(e) if e.isPub => [self.enumItem(&e)]
-		.Interface(i) if i.isPub => [self.interfaceItem(&i)]
-		.Val(v) if v.isPub => {
+		.Struct(s) if self.shows(s.isPub, s.isPackage) => [self.structItem(&s, .Struct)]
+		.Enum(e) if self.shows(e.isPub, e.isPackage) => [self.enumItem(&e)]
+		.Interface(i) if self.shows(i.isPub, i.isPackage) => [self.interfaceItem(&i)]
+		.Val(v) if self.shows(v.isPub, v.isPackage) => {
 			val decl = match v.ty {
 				.Some(ty) =>
 					"val \(self.name(v.name)): \(self.source(self.ast.types[ty].span.lo, self.ast.types[ty].span.hi))"
@@ -410,7 +425,7 @@ extend Reader {
 				),
 			]
 		}
-		.Type(t) if t.isPub => [
+		.Type(t) if self.shows(t.isPub, t.isPackage) => [
 			DocItem(
 				kind: .Alias,
 				name: self.name(t.name),
@@ -458,7 +473,7 @@ extend Reader {
 	/// then its exported methods.
 	fn methods(methods: &[FnDecl], consts: &[ValDecl]): Vec<Member> = {
 		var out: Vec<Member> = [for c in consts {
-			if !c.isPub then
+			if !self.shows(c.isPub, c.isPackage) then
 				continue
 
 			val hi = match c.ty {
@@ -475,7 +490,7 @@ extend Reader {
 			)
 		}]
 		for m in methods do
-			if m.isPub then
+			if self.shows(m.isPub, m.isPackage) then
 				out.push(Member(
 					name: self.name(m.sig.name),
 					decl: self.fnDecl(&m),
@@ -511,7 +526,7 @@ extend Reader {
 		val lo = Reader::start(&s.annotations, s.span)
 		val members: Vec<Member> = [
 			for f in s.fields do
-				if f.isPub || s.isExtern then
+				if self.shows(f.isPub, f.isPackage) || s.isExtern then
 					yield Member(
 						name: self.name(f.name),
 						decl: Reader::line(self.source(f.span.lo, f.span.hi)),
@@ -584,7 +599,7 @@ extend Reader {
 	/// A C block's `pub` types, functions, variables and structs.
 	fn externItems(block: &ExternBlock): Vec<DocItem> = {
 		var items: Vec<DocItem> = [for t in block.types {
-			if !t.isPub then
+			if !self.shows(t.isPub, t.isPackage) then
 				continue
 
 			val lo = Reader::start(&t.annotations, t.name.span)
@@ -596,11 +611,11 @@ extend Reader {
 			)
 		}]
 		for s in block.structs do
-			if s.isPub then
+			if self.shows(s.isPub, s.isPackage) then
 				items.push(self.structItem(&s, .C))
 
 		for f in block.fns {
-			if !f.isPub then
+			if !self.shows(f.isPub, f.isPackage) then
 				continue
 
 			val lo = Reader::start(&f.annotations, f.sig.span)
@@ -612,7 +627,7 @@ extend Reader {
 			))
 		}
 		for g in block.globals {
-			if !g.isPub then
+			if !self.shows(g.isPub, g.isPackage) then
 				continue
 
 			val lo = Reader::start(&g.annotations, g.span)
@@ -655,6 +670,9 @@ extend Reader {
 
 	fn extension(block: &ExtendBlock): Extension = {
 		val target = match block.sliceOf {
+			// An array's methods are its own, apart from its slice's.
+			.Some(elem) if block.arrayLength is .Some(length) =>
+				"[\(self.name(elem)); \(self.name(length))]"
 			.Some(elem) => "[\(self.name(elem))]"
 			.None if block.boxed.isSome() => "own<\(self.name(block.path[0]))>"
 			.None =>

@@ -34,22 +34,22 @@ import std::libc::{abort, atexit, exitAtOnce, fflush, fprintf, free, getenv, mal
 fn atomicAdd(at: ptr<i64>, amount: i64): i64
 
 @intrinsic
-fn atomicLoad(at: ptr<i64>): i64
+package fn atomicLoad(at: ptr<i64>): i64
 
 @intrinsic
-fn atomicStore(at: ptr<i64>, value: i64)
+package fn atomicStore(at: ptr<i64>, value: i64)
 
 @intrinsic
 fn atomicCompareSwap(at: ptr<i64>, expected: i64, value: i64): bool
 
 @intrinsic
-fn offsetBytes(pointer: ptr<u8>, bytes: i64): ptr<u8>
+package fn offsetBytes(pointer: ptr<u8>, bytes: i64): ptr<u8>
 
 @intrinsic
 fn runtimeWords(): ptr<i64>
 
 @intrinsic
-fn threadWords(): ptr<i64>
+package fn threadWords(): ptr<i64>
 
 /// The thread's word that holds the ledger of the allocator its
 /// allocations come from, or 0 for the heap.
@@ -59,7 +59,8 @@ val CURRENT: i64 = 0
 /// laid out as `std::mem`'s `Ledger` is: where the allocator is, the two
 /// functions it allocates and frees with, how many of its allocations are
 /// alive, and, in a debug build, the first and last of the list of those
-/// with the calls that made them.
+/// with the calls that made them, and a lock on the list, which a value
+/// freed on another thread changes while this one adds to it.
 extern "C" {
 	struct AllocatorLedger {
 		state: ptr<void>
@@ -69,6 +70,7 @@ extern "C" {
 		keepsCalls: i64
 		firstMade: ptr<u8>
 		lastMade: ptr<u8>
+		listed: i64
 	}
 }
 
@@ -108,9 +110,12 @@ val HEADER: i64 = 16
 fn word(which: i64): ptr<i64> = offsetBytes(runtimeWords() as ptr<u8>, which * 8) as ptr<i64>
 
 /// Every allocation and every free, printed as it happens; allocations are
-/// counted from here, if they were not already.
+/// counted from here, if they were not already. Whether the leak check is
+/// asked for is decided first, as the first allocation would, so that a
+/// program that traces is still checked for leaks.
 @export("C")
 fn wip_trace_allocs() = {
+	counted()
 	atomicStore(word(COUNTING), COUNTED)
 	atomicStore(word(TRACING), 1)
 }
@@ -228,6 +233,18 @@ fn allocateFrom(ledger: &var AllocatorLedger, at: ptr<void>, wanted: i64): ptr<u
 /// The count of a ledger's allocations alive.
 fn liveOf(ledger: ptr<void>): ptr<i64> = offsetBytes(ledger as ptr<u8>, 24) as ptr<i64>
 
+/// Waits for the ledger's list to be this thread's alone, and takes it.
+fn lockList(ledger: &var AllocatorLedger) = {
+	val lock = addressOf(&var ledger.listed) as ptr<i64>
+	while !atomicCompareSwap(lock, 0, 1) {}
+}
+
+/// Gives the ledger's list back.
+fn unlockList(ledger: &var AllocatorLedger) = atomicStore(
+	addressOf(&var ledger.listed) as ptr<i64>,
+	0,
+)
+
 /// Notes the calls that made the traced allocation `block`, and links it
 /// last in its ledger's list of those alive.
 fn noteMade(ledger: &var AllocatorLedger, block: ptr<u8>) = {
@@ -238,22 +255,25 @@ fn noteMade(ledger: &var AllocatorLedger, block: ptr<u8>) = {
 	// `fromLedger` and `wip_alloc`, which a debug build does not inline.
 	val first = RUNTIME_FRAMES.min(frames.len())
 	val kept = (frames.len() - first).min(KEPT_CALLS)
-	trace[0] = ledger.lastMade as i64
-	trace[1] = 0
 	trace[2] = kept
 	for i in 0..kept do
 		trace[3 + i] = frames[first + i]
 
+	lockList(&var ledger)
+	trace[0] = ledger.lastMade as i64
+	trace[1] = 0
 	if ledger.lastMade.isNull then
 		ledger.firstMade = block
 	else
 		(ledger.lastMade as ptr<i64>)[1] = block as i64
 
 	ledger.lastMade = block
+	unlockList(&var ledger)
 }
 
 /// Unlinks the traced allocation `block` from its ledger's list.
 fn forgetMade(ledger: &var AllocatorLedger, block: ptr<u8>) = {
+	lockList(&var ledger)
 	val trace = block as ptr<i64>
 	val before = trace[0] as ptr<u8>
 	val after = trace[1] as ptr<u8>
@@ -266,6 +286,8 @@ fn forgetMade(ledger: &var AllocatorLedger, block: ptr<u8>) = {
 		ledger.lastMade = before
 	else
 		(after as ptr<i64>)[0] = before as i64
+
+	unlockList(&var ledger)
 }
 
 /// Prints where the first allocations still alive in the ledger at `at`
@@ -279,6 +301,7 @@ fn wip_allocator_report(at: ptr<void>, live: i64) = reportMade(
 
 fn reportMade(ledger: &var AllocatorLedger, live: i64) = {
 	fflush(stdout())
+	lockList(&var ledger)
 	var block = ledger.firstMade
 	var shown = 0
 	while !block.isNull && shown < 3 {
@@ -301,6 +324,7 @@ fn reportMade(ledger: &var AllocatorLedger, live: i64) = {
 		block = trace[1] as ptr<u8>
 		shown += 1
 	}
+	unlockList(&var ledger)
 }
 
 /// From an allocator, memory aligned beyond what `wip_alloc` gives: a block

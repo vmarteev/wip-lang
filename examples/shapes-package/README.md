@@ -15,8 +15,8 @@ What it shows:
   build file and nothing is fetched: the directories are the build.
 - **A dependency's name begins a path,** as `std` does: `import
   geometry::{Shape, largest}`.
-- **`internal/`:** `libs/geometry/internal/measure` is `geometry`'s own. Its
-  modules import it; the program cannot.
+- **`package`:** `libs/geometry/measure`'s `PI` and `rounded` are
+  `geometry`'s own: its modules use them, and the program cannot.
 - **`package::NAME` and `package::VERSION`,** constants of the package
   the code is written in, so `geometry::version()` answers `0.2.0`.
 - **`@derive(Eq, Text)`** on an enum, which compares and prints it field

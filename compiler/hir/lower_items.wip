@@ -122,6 +122,7 @@ extend Lowerer {
 							name: name.sym,
 							module: self.current as u32,
 							isPub: declared.isPub,
+							isPackage: declared.isPackage,
 							span: name.span,
 						))
 						when {
@@ -166,6 +167,7 @@ extend Lowerer {
 						methods: Vec(),
 						module: self.current as u32,
 						isPub: e.isPub,
+						isPackage: e.isPackage,
 						isView: e.isView,
 						span: e.name.span,
 					))
@@ -188,29 +190,37 @@ extend Lowerer {
 
 	/// The paths an annotation names, each of which must be inside the
 	/// module: where a file is on this machine is the command line's
-	/// business, not a module's.
-	var fn modulePaths(written: &[(Symbol, Span)], what: str): Vec<(String, Span)> = {
+	/// business, not a module's. `names` is what each names, a file or a
+	/// directory.
+	var fn modulePaths(written: &[(Symbol, Span)], what: str, names: str): Vec<(String, Span)> = {
 		var paths: Vec<(String, Span)> = Vec()
 		for (text, span) in written {
 			val path = String::of(self.text(text))
-			var outside =
+			val absolute =
 				path.startsWith("/") ||
 				path.startsWith("\\") ||
 				(path.len() >= 2 && path.toStr()[1] == b':')
+			var outside = absolute
 			for piece in path.toStr().split("/") {
 				for part in piece.split("\\") do
 					if part == ".." then
 						outside = true
 			}
 			if outside {
-				self.report(
-					Diagnostic::error(
-						ANNOTATION,
-						"`\(path)` is not in the module",
-						span,
-						"a path that leaves it",
-					).withNote("`\(what)` names a file of the module, so that a module carries its own C"),
-				)
+				var diagnostic = Diagnostic::error(
+					ANNOTATION,
+					"`\(path)` is not in the module",
+					span,
+					if absolute then "an absolute path" else "a path that leaves it",
+				).withNote("`\(what)` names \(names) of the module, so that a module carries its own C")
+				// A directory of headers somewhere on this machine is the
+				// command line's to name.
+				if absolute && what == "@include" then
+					diagnostic = diagnostic.withHelp(
+						"a directory elsewhere on this machine is given on the command line, with `-I`",
+					)
+
+				self.report(diagnostic)
 				continue
 			}
 			paths.push((path, span))
@@ -421,15 +431,24 @@ extend Lowerer {
 			generator: .None,
 			module: self.current as u32,
 			isPub: s.isPub,
+			isPackage: s.isPackage,
 			span: s.name.span,
 		))
 		// The structs of the prelude's that the compiler makes values of, each
 		// for what `KnownStruct` says.
-		if self.prelude == self.current &&
-			KnownStruct::fromName(self.text(s.name.sym)) is .Some(known) {
+		if KnownStruct::fromName(self.text(s.name.sym)) is .Some(known) &&
+			self.declaresKnown(known) {
 			self.program.preludeItems.setStructure(known, id)
 		}
+
 		return (s.name, .Struct(id))
+	}
+
+	/// Whether this module declares the struct `known` is: the prelude
+	/// declares them all, but `Shared`, which `std::shared` does.
+	fn declaresKnown(known: KnownStruct): bool = match known {
+		.Shared => self.modules[self.current].path == "std::shared"
+		_ => self.prelude == self.current
 	}
 
 	/// The names this file's type aliases declare. The bodies wait until
@@ -486,6 +505,7 @@ extend Lowerer {
 				ty: .None,
 				generics:,
 				isPub: alias.isPub,
+				isPackage: alias.isPackage,
 				span: name.span,
 			))
 		}
@@ -606,7 +626,7 @@ extend Lowerer {
 	/// one the current file sees.
 	var fn aliasTypeOf(module: i64, sym: Symbol, args: &[ast::TypeId], span: Span): Option<Ty> = {
 		val alias = self.modules[module].aliases.get(&sym)?.clone()
-		if self.moduleOf(module) != self.current && !alias.isPub then
+		if !self.visible(module, alias.isPub, alias.isPackage) then
 			self.privateItem(module, "type alias", ast::Name(sym:, span:))
 
 		// Resolved here if nothing has asked for it before.
@@ -621,7 +641,15 @@ extend Lowerer {
 		if alias.generics.isEmpty() then
 			return body
 
-		val tys: Vec<Ty> = args.map((arg) => self.typeArg(arg))
+		// Each argument is a length where its parameter takes one, and a type
+		// where it takes a type, as a struct's are.
+		val tys: Vec<Ty> = [
+			for i in 0..args.len() do
+				yield self.typeArgFor(args[i], &alias.generics[i])
+		]
+		if tys.any((t) => self.hasError(t)) then
+			return ERROR
+
 		return self.program.types.subst(body, &tys)
 	}
 
@@ -651,6 +679,29 @@ extend Lowerer {
 		for (decl, id) in interfaces {
 			var defs = self.program.interfaces[id].generics.clone()
 			self.constrain(&decl.generics, &var defs)
+			self.program.interfaces[id].generics = defs
+		}
+	}
+
+	/// Gives the parameters of this file's structs, enums and interfaces
+	/// that pin a decided type what its header promises, once every
+	/// interface's header is read.
+	var fn pinDeclared(
+		types: &[(Declared, TypeDef)],
+		interfaces: &[(&ast::InterfaceDecl, InterfaceId)],
+	) = {
+		for (_, def) in types {
+			var defs = self.typeGenerics(def)
+			self.pinnedBounds(self.typeParams.len(), &var defs)
+			match def {
+				.Struct(id) => self.program.structs[id].generics = defs
+				.Enum(id) => self.program.enums[id].generics = defs
+				.Builtin(..) => {}
+			}
+		}
+		for (_, id) in interfaces {
+			var defs = self.program.interfaces[id].generics.clone()
+			self.pinnedBounds(self.typeParams.len(), &var defs)
 			self.program.interfaces[id].generics = defs
 		}
 	}
@@ -719,12 +770,20 @@ extend Lowerer {
 					ty = ERROR
 				}
 				// A default that names no parameter is one type, checked against
-				// what the parameter asks here; one that names some is checked
-				// where a use gives them.
+				// what the parameter asks here; one that names some, or whose
+				// parameter's constraint names another, is checked where a use
+				// gives them.
 				if !self.program.types.isGeneric(ty) {
-					val declared = self.typeGenerics(def)[index].clone()
+					val generics = self.typeGenerics(def)
+					val declared = generics[index].clone()
 					self.checkCopy(ty, &declared, span)
-					self.checkConstraints(ty, &declared, span)
+					var namesOther = false
+					for other in 0..generics.len() do
+						if other != index && self.constraintNames(&declared, other as u32) then
+							namesOther = true
+
+					if !namesOther then
+						self.checkConstraints(ty, &declared, span)
 				}
 				match def {
 					.Struct(id) => self.program.structs[id].generics[index].default = .Ty(ty)
@@ -845,6 +904,7 @@ extend Lowerer {
 					// `pub` exports a field; an `extern struct` is C's layout, and
 					// C hides nothing.
 					isPub: f.isPub || exported,
+					isPackage: f.isPackage,
 					// C writes what it lays out, and a variant's fields are the
 					// enum's.
 					isVar: f.isVar || exported,
@@ -960,17 +1020,21 @@ extend Lowerer {
 	/// The defaults of these functions' parameters, once every function is
 	/// declared: each with the function's type parameters in scope, since one
 	/// that is code is generic as the function is.
-	var fn checkParamDefaults(defaults: &[(FnId, i64, ast::ExprId)]) = {
-		for (id, index, value) in defaults {
+	var fn checkParamDefaults(defaults: &[(FnId, i64, ast::ExprId, Option<Ty>)]) = {
+		for (id, index, value, selfTy) in defaults {
 			val ty = self.program.fns[id].params[index].ty
 			if self.hasError(ty) then
 				continue
 
+			// A default is read as the signature is, with the function's type
+			// parameters, and a method's `Self`, in scope.
 			self.typeParams = self.program.fns[id].generics.clone()
+			self.selfTy = selfTy
 			val default = self.defaultOf(value, ty)
 			self.program.fns[id].params[index].default = default
 		}
 		self.typeParams.clear()
+		self.selfTy = .None
 	}
 
 	/// The defaults of `def`'s fields, checked now where they are not yet: in
@@ -1083,17 +1147,81 @@ extend Lowerer {
 	}
 
 	/// Whether a field may be named here: the module that declares the
-	/// struct sees all of them, another only what is `pub`.
+	/// struct sees all of them, its package's modules what is `package`, and
+	/// everyone what is `pub`.
 	fn fieldVisible(id: StructId, index: i64): bool = {
 		val def = &self.program.structs[id]
-		return def.module == self.current || def.fields[index].isPub
+		if def.module as i64 == self.current then
+			return true
+
+		val field = &def.fields[index]
+		return self.visible(def.module as i64, field.isPub, field.isPackage)
 	}
 
 	/// Whether a field may be written here: the module that declares the
-	/// struct writes all of them, another only what is `pub var`.
+	/// struct writes all of them; another what says `var`, at the level it
+	/// says it: everyone for `pub var`, the package for `package var` and
+	/// `pub package var`.
 	fn fieldSettable(id: StructId, index: i64): bool = {
 		val def = &self.program.structs[id]
-		return def.module == self.current || def.fields[index].isVar
+		if def.module as i64 == self.current then
+			return true
+
+		val field = &def.fields[index]
+		if !field.isVar then
+			return false
+
+		return if field.isPackage then self.inPackage(def.module as i64) else field.isPub
+	}
+
+	/// Whether a literal here may build the struct: its own module builds
+	/// it always, and another where every field of it is one that module
+	/// sees, since nothing is hidden there that the fields must agree with.
+	/// What may be built may still be read-only after.
+	fn buildable(id: StructId): bool = {
+		val def = &self.program.structs[id]
+		if def.module as i64 == self.current then
+			return true
+
+		for index in 0..def.fields.len() do
+			if !self.fieldVisible(id, index) then
+				return false
+
+		return true
+	}
+
+	/// Whether a literal here may set a field: what may be written, or any
+	/// field of a struct it may build.
+	fn fieldBuildable(id: StructId, index: i64): bool =
+		self.fieldSettable(id, index) || self.buildable(id)
+
+	/// Reports a field that another module may read and set in a literal of
+	/// none, since the struct has a field it does not see.
+	var fn builtByItsModule(id: StructId, index: i64, at: Span, what: str) = {
+		val typeName = String::of(self.text(self.program.structs[id].name))
+		val field = String::of(self.text(self.program.structs[id].fields[index].name))
+		var hidden = String()
+		var whose = String::of("the module's alone")
+		for (i, f) in self.program.structs[id].fields.indexed() {
+			if hidden.isEmpty() && !self.fieldVisible(id, i) {
+				hidden = self.text(f.name)
+				if f.isPackage then
+					whose = self.packageOwn(self.program.structs[id].module as i64)
+			}
+		}
+		val declared = self.program.structs[id].fields[index].span
+		self.report(
+			Diagnostic::error(
+				PRIVATE_ITEM,
+				"`\(typeName)` is built by its own module: `\(field)` is \(what), and `\(hidden)` is \(whose)",
+				at,
+				what,
+			).withSecondary(declared, "declared here")
+				.withHelp("make it with a function of the type's module")
+				.withNote(
+					"a struct with a field another module does not see is built where that field is; one whose every field is `pub` is built anywhere",
+				),
+		)
 	}
 
 	/// Reports a field that another module may read and not write.
@@ -1101,6 +1229,37 @@ extend Lowerer {
 		val typeName = String::of(self.text(self.program.structs[id].name))
 		val field = String::of(self.text(self.program.structs[id].fields[index].name))
 		val declared = self.program.structs[id].fields[index].span
+		// Shared with the package to read, and written by its module.
+		if self.program.structs[id].fields[index].isPackage &&
+			!self.program.structs[id].fields[index].isVar {
+			self.report(
+				Diagnostic::error(
+					PRIVATE_ITEM,
+					"`\(field)` of `\(typeName)` is read here, not written",
+					at,
+					what,
+				).withSecondary(
+					declared,
+					"declared `package`, which shares the reading with its package",
+				).withHelp("write `package var \(field): ...` where it is declared, or ask the type to change it"),
+			)
+			return
+		}
+		// Written by its package, and read here, outside it.
+		if self.program.structs[id].fields[index].isVar {
+			val module = self.program.structs[id].module as i64
+			self.report(
+				Diagnostic::error(
+					PRIVATE_ITEM,
+					"`\(field)` of `\(typeName)` is read here, and written by its package",
+					at,
+					what,
+				).withSecondary(declared, "declared `package var`, which keeps the writing to \(self.packageOwn(module))").withHelp(
+					"ask the type to change it",
+				),
+			)
+			return
+		}
 		self.report(
 			Diagnostic::error(
 				PRIVATE_ITEM,
@@ -1120,6 +1279,22 @@ extend Lowerer {
 		val typeName = String::of(self.text(self.program.structs[id].name))
 		val field = String::of(self.text(self.program.structs[id].fields[index].name))
 		val declared = self.program.structs[id].fields[index].span
+		if self.program.structs[id].fields[index].isPackage {
+			val module = self.program.structs[id].module as i64
+			self.report(
+				Diagnostic::error(
+					PRIVATE_ITEM,
+					"`\(field)` of `\(typeName)` is \(self.packageOwn(module))",
+					at,
+					"not `pub`",
+				).withSecondary(declared, "declared `package`")
+					.withHelp("write `pub \(field): ...` where it is declared, or reach it through a method")
+					.withNote(
+						"a `package` field is read by the modules of its package, and by no other package's",
+					),
+			)
+			return
+		}
 		self.report(
 			Diagnostic::error(
 				PRIVATE_ITEM,
@@ -1145,14 +1320,24 @@ extend Lowerer {
 		match self.modules[module].types.get(&name.sym) {
 			.Some((.Builtin(..), _)) => return ERROR
 			.Some((.Struct(s), _)) => {
-				if !self.visible(module, self.program.structs[s].isPub) then
+				if !self.visible(
+					module,
+					self.program.structs[s].isPub,
+					self.program.structs[s].isPackage,
+				) {
 					self.privateItem(module, "struct", name)
+				}
 
 				return self.appliedType(.Struct(s), &args, span, pointee)
 			}
 			.Some((.Enum(e), _)) => {
-				if !self.visible(module, self.program.enums[e].isPub) then
+				if !self.visible(
+					module,
+					self.program.enums[e].isPub,
+					self.program.enums[e].isPackage,
+				) {
 					self.privateItem(module, "enum", name)
+				}
 
 				return self.appliedType(.Enum(e), &args, span, pointee)
 			}
@@ -1169,8 +1354,13 @@ extend Lowerer {
 			.None => .None
 		}
 		if opaque is .Some(id) {
-			if !self.visible(module, self.program.opaques[id].isPub) then
+			if !self.visible(
+				module,
+				self.program.opaques[id].isPub,
+				self.program.opaques[id].isPackage,
+			) {
 				self.privateItem(module, "C type", name)
+			}
 
 			if !args.isEmpty() {
 				for arg in args do
@@ -1221,7 +1411,14 @@ extend Lowerer {
 		for item in file.items {
 			match item {
 				.Fn(f) => {
-					val id = self.declareFn(&f.sig, &f.annotations, false, f.isPub, .None)
+					val id = self.declareFn(
+						&f.sig,
+						&f.annotations,
+						false,
+						f.isPub,
+						f.isPackage,
+						.None,
+					)
 					// An `@intrinsic` has no body to check: the compiler writes
 					// it.
 					if f.body is .Some(body) then
@@ -1258,34 +1455,22 @@ extend Lowerer {
 						if !self.program.frameworks.contains(&name) then
 							self.program.frameworks.push(name)
 					}
-					for (dir, span) in annotations.include {
-						val path = String::of(self.text(dir))
-						// Where the module is on this machine is the command
-						// line's to say.
-						if path.startsWith("/") ||
-							path.startsWith("\\") ||
-							(path.len() >= 2 && path.toStr()[1] == b':') {
-							self.report(
-								Diagnostic::error(
-									ANNOTATION,
-									"`\(path)` is not a directory in the module",
-									span,
-									"an absolute path",
-								).withNote(
-									"`@include` names a directory relative to the module's own; where something is on this machine is given with `-I`",
-								),
-							)
-						} else {
-							val entry = (self.current, path)
-							if !self.program.cIncludes.contains(&entry) then
-								self.program.cIncludes.push(entry)
-						}
+					// Where the module is on this machine is the command line's to
+					// say, with `-I`.
+					for (path, _) in self.modulePaths(
+						&annotations.include,
+						"@include",
+						"a directory",
+					) {
+						val entry = (self.current, path)
+						if !self.program.cIncludes.contains(&entry) then
+							self.program.cIncludes.push(entry)
 					}
 					// `@source("src/rcore.c")`: a C file of the module, below
 					// its own directory, compiled with the program;
 					// `@prefix("build.h")` is put before each of the module's C
 					// files.
-					for (path, _) in self.modulePaths(&annotations.source, "@source") {
+					for (path, _) in self.modulePaths(&annotations.source, "@source", "a file") {
 						val entry = (
 							self.current,
 							path,
@@ -1299,7 +1484,7 @@ extend Lowerer {
 					if annotations.prefix is .Some(prefix) then
 						prefixes.push(prefix)
 
-					for (path, _) in self.modulePaths(&prefixes, "@prefix") {
+					for (path, _) in self.modulePaths(&prefixes, "@prefix", "a file") {
 						val entry = (self.current, path)
 						if !self.program.cPrefix.contains(&entry) then
 							self.program.cPrefix.push(entry)
@@ -1323,6 +1508,7 @@ extend Lowerer {
 							&declared.annotations,
 							true,
 							declared.isPub,
+							declared.isPackage,
 							.None,
 						)
 						self.noSignatureAsserts(&declared.sig, "a C function's")
@@ -1446,7 +1632,7 @@ extend Lowerer {
 		methods: &[ast::FnDecl],
 		bodies: &var Vec<BodyWork>,
 		overloaded: bool,
-		visible: Option<bool>,
+		visible: Option<(bool, bool)>,
 	) = {
 		for method in methods {
 			val .Some((receiver, keyword)) = method.receiver else panic("a method has a receiver")
@@ -1469,11 +1655,13 @@ extend Lowerer {
 					overloaded:,
 					lent: receiver == .Lend && half == .Var,
 				)
+				val (isPub, isPackage) = visible.unwrapOr((method.isPub, method.isPackage))
 				val id = self.declareFn(
 					&method.sig,
 					&method.annotations,
 					false,
-					visible.unwrapOr(method.isPub),
+					isPub,
+					isPackage,
 					member,
 				)
 				val both = receiver != .Lend || self.lentBothWays(id, half, &method)
@@ -1868,9 +2056,11 @@ extend Lowerer {
 		val span = self.ast.types[declared.ty].span
 		var ty = self.resolveTy(declared.ty)
 		// C hands over a copy of what it holds, so the type must be one that
-		// travels: a scalar, a `cstring` or a pointer.
-		if !self.cCompatible(ty, false) || self.kind(ty) is .Str {
-			if !self.isPoisoned(ty) then
+		// travels as a value C answers: a scalar, a `cstring` or a pointer. A
+		// reference, a slice or a `str` would be one of Wip's, which C cannot
+		// hold, and no value is `never`.
+		if !self.cCompatible(ty, true) || self.kind(ty) is .Never {
+			if !self.hasError(ty) then
 				self.report(
 					Diagnostic::error(
 						NOT_C_COMPATIBLE,
@@ -1930,6 +2120,7 @@ extend Lowerer {
 			setter:,
 			module: self.current as u32,
 			isPub: declared.isPub,
+			isPackage: declared.isPackage,
 			span: name.span,
 		))
 		self.program.fns[getter].accesses = .Global(id)
@@ -1988,6 +2179,7 @@ extend Lowerer {
 		written: &[ast::Annotation],
 		isExtern: bool,
 		isPub: bool,
+		isPackage: bool,
 		member: Option<Member>,
 	): FnId = {
 		// A C declaration takes `@symbol`, a Wip function does not, and the
@@ -2001,10 +2193,11 @@ extend Lowerer {
 		// The signature is read with the function's type parameters, and a
 		// method's `Self`, in scope.
 		self.typeParams = generics.clone()
-		self.selfTy = match member {
+		val selfTy: Option<Ty> = match member {
 			.Some(m) => self.memberSelfTy(&m)
 			.None => .None
 		}
+		self.selfTy = selfTy
 		val pins = self.decidedPins(&generics)
 		self.program.types.setPins(pins)
 		val (params, deferred) = self.fnParams(&sig, &member, isExtern)
@@ -2083,12 +2276,13 @@ extend Lowerer {
 			compileTime: false,
 			module: self.current as u32,
 			isPub:,
+			isPackage:,
 			span: sig.span,
 		)
 		val id = self.program.fns.add(def)
 		self.checkTestShape(id, if annotations.test is .Some((_, at)) then at else .None)
 		for (index, value) in deferred do
-			self.paramDefaults.push((id, index, value))
+			self.paramDefaults.push((id, index, value, selfTy))
 
 		// `as Split` names the generator a function of the module answers; a
 		// method's would belong to its type, and a function that answers no
@@ -2346,7 +2540,7 @@ extend Lowerer {
 					lent = false
 					break
 				}
-				ty = self.program.fieldTy(owner, at as u32)
+				ty = self.fieldTyOf(owner, at as u32)
 				reached = "\(reached).\(self.text(field.sym))"
 				// A `str` points outside as a `&` does: its bytes are never what
 				// holds it.
@@ -2639,12 +2833,13 @@ extend Lowerer {
 				"blockInvoke" if path == "std::c" => .BlockInvoke
 				"runtimeWords" => .RuntimeWords
 				"threadWords" => .ThreadWords
-				"debugBuild" => .DebugBuild
 				// A value the optimiser cannot see through, for a comparison
 				// in constant time.
 				"opaque" if path == "std::secret" => .Opaque
 				// What a panic reads to say the calls that led to it.
 				"frameTables" => .FrameTables
+				// What a `Location`'s numbers name.
+				"locationNames" => .LocationNames
 				// A file's contents, read when the program is compiled.
 				"bytes" if path == "std::embed" => .EmbedBytes
 				"text" if path == "std::embed" => .EmbedText
@@ -2755,14 +2950,14 @@ extend Lowerer {
 							.Struct(structId) => {
 								// The methods of the prelude's that the compiler
 								// calls, each for what `KnownFn` says.
-								if self.prelude == self.current &&
-									KnownFn::named(
-										KnownStruct::fromName(
-											self.text(self.program.structs[structId].name),
-										),
-										self.text(sig.name.sym),
-									) is .Some(known) &&
-									known.owner().isSome() {
+								if KnownFn::named(
+									KnownStruct::fromName(
+										self.text(self.program.structs[structId].name),
+									),
+									self.text(sig.name.sym),
+								) is .Some(known) &&
+									known.owner() is .Some(declaring) &&
+									self.declaresKnown(declaring) {
 									self.program.preludeItems.setFunction(known, id)
 								}
 								self.program.structs[structId].methods.push(id)
@@ -3111,26 +3306,16 @@ extend Lowerer {
 			// An array is passed where it is, as C's `T x[N]` parameter is: the
 			// address of its first element.
 			.Array(..) | .ArrayOf(..) => self.cElement(inner)
-			.Dyn(..) => false
+			// A closure is Wip's own: a function and what it captured.
+			.Dyn(..) | .Fn(..) => false
 			_ => self.cCompatible(inner, false)
 		}
 		// A `str` goes to C as a pointer and a length, two arguments. A result
 		// cannot: C returns one value.
 		.Str => !isResult
 		// A C function pointer: what it points at must be a function C could
-		// have written, so its own types cross too. A `str` and a slice do
-		// not, since they would take two parameters of C's where the
-		// pointer's type says one. A struct by value does not either, nor a
-		// function pointer that may be null, which Wip holds as an `Option`:
-		// C passes either in registers, and a Wip function C calls through a
-		// pointer takes its address.
-		.Fn(params, ret) => {
-			for p in self.program.types.list(params).toVec() do
-				if self.kind(p) is .Str || self.passedByValue(p) || !self.cCompatible(p, false) then
-					return false
-
-			ret == UNIT || (!self.passedByValue(ret) && self.cCompatible(ret, true))
-		}
+		// have written, so its own types cross too, as C passes them.
+		.Fn(..) => self.cCallable(ty)
 		.Float(..) | .Bool | .Cstring | .Error => true
 		// A pointer that may be null, with `.None` as null: a C function
 		// pointer, which may be answered too; or a reference to one value,
@@ -3150,12 +3335,15 @@ extend Lowerer {
 		return self.program.modules[def.module] == "std::c" && self.text(def.name) == "Block"
 	}
 
-	/// What a `c::Block<F>` calls is `F`, as C calls a function: its
-	/// parameters and its result are what C passes in registers. A struct, a
-	/// `str`, a slice and a closure are passed by Wip at their address, and
-	/// a struct is answered there, which a block's caller does not do.
-	fn blockCallable(f: Ty): bool = {
-		val .Fn(params, ret) = self.kind(f) else return false
+	/// Whether C can call a function of the type `f`, through a pointer or
+	/// as a `c::Block<F>`'s `F`: its parameters and its result are what C
+	/// passes in registers. A `str` and a slice would take two of C's
+	/// parameters where the type says one. A struct, a closure and a
+	/// function pointer that may be null, which Wip holds as an `Option`, are
+	/// passed by Wip at their address, and a struct is answered there, which
+	/// C does not do.
+	fn cCallable(f: Ty): bool = {
+		val .Fn(params, ret, ..) = self.kind(f) else return false
 		val inRegister = (t: Ty, isResult: bool) =>
 			self.cCompatible(t, isResult) &&
 				!self.passedByValue(t) &&
@@ -3171,7 +3359,7 @@ extend Lowerer {
 
 	/// Refuses a `c::Block<F>` whose `F` is not a function C can call.
 	var fn checkBlockFunction(f: Ty, span: Span) = {
-		if self.program.types.isGeneric(f) || self.isPoisoned(f) || self.blockCallable(f) then
+		if self.program.types.isGeneric(f) || self.isPoisoned(f) || self.cCallable(f) then
 			return
 
 		if self.kind(f) !is .Fn(..) {

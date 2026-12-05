@@ -1,0 +1,192 @@
+// The cache, and which compiler a build is.
+
+import std::fs
+import std::path
+
+/// A compiler is told by what it holds: a copy at another path is the same
+/// one, and one put in its place with the same size and time is another.
+/// What it hashed to is remembered, and what is not a whole digest there is
+/// worked out again.
+@test
+fn aCompilerIsWhatItHolds() = {
+	val unique = Unique::new()
+	val .Ok(dir) = fs::TempDir::new() else panic("a temporary directory")
+	val cache = dir.join("cache")
+	val first = dir.join("wip")
+	assert(fs::writeFile(&first, "the first compiler").isOk())
+	val .Ok(made) = fs::meta(&first) else panic("it was just written")
+	assert(contentsOf(&first, &cache, &unique) == hexOf("the first compiler"))
+
+	// Copied with its time kept, as `cp -p` and `tar` keep it.
+	val copy = dir.join("elsewhere")
+	assert(fs::copy(&first, &copy).isOk())
+	assert(fs::setModified(&copy, made.modified, made.modifiedNanos).isOk())
+	assert(contentsOf(&copy, &cache, &unique) == hexOf("the first compiler"))
+
+	// Another of the same size, its time set to the first's, moved into its
+	// place.
+	val other = dir.join("other")
+	assert(fs::writeFile(&other, "the other compiler").isOk())
+	assert(fs::setModified(&other, made.modified, made.modifiedNanos).isOk())
+	assert(fs::rename(&other, &first).isOk())
+	assert(contentsOf(&first, &cache, &unique) == hexOf("the other compiler"))
+
+	// Remembered, and read whole or worked out again.
+	val .Ok(remembered) = fs::readDir(path::join(&cache, "compilers")) else panic("remembered")
+	assert(remembered.len() == 3)
+	for entry in remembered {
+		val at = path::join(path::join(&cache, "compilers"), &entry.name)
+		assert(fs::writeFile(&at, "0123").isOk())
+	}
+	assert(contentsOf(&first, &cache, &unique) == hexOf("the other compiler"))
+	assert(contentsOf(&copy, &cache, &unique) == hexOf("the first compiler"))
+}
+
+/// A file of `size` bytes at `name` under `cache`, last used `age` seconds
+/// before `now`.
+fn held(cache: str, name: str, size: i64, age: i64, now: i64) = {
+	val at = path::join(cache, name)
+	assert(fs::makeDirs(path::parent(at)).isOk())
+	var text = String()
+	for _ in 0..size do
+		text.push("x")
+
+	assert(fs::writeFile(&at, &text).isOk())
+	assert(fs::setModified(&at, now - age, 0).isOk())
+}
+
+/// Whether there is anything at `name` under `cache`.
+fn there(cache: str, name: str): bool = fs::exists(path::join(cache, name))
+
+val HOURS = 3600
+val DAYS = 24 * 3600
+
+/// A trim removes what no build used for a week, a tool whole, and leaves
+/// what is not the compiler's; then, while the cache is larger than its
+/// limit, what was used longest ago, sparing what was used in the last hour
+/// where it is asked to; and a directory it empties goes with it.
+@test
+fn theCacheIsTrimmedByAgeThenBySize() = {
+	val .Ok(dir) = fs::TempDir::new() else panic("a temporary directory")
+	val cache = dir.join("cache")
+	val now = std::time::now()
+	held(&cache, "llvm/old.o", 100, 8 * DAYS, now)
+	held(&cache, "llvm/a.o", 100, 3 * DAYS, now)
+	held(&cache, "llvm/b.o", 100, 2 * DAYS, now)
+	held(&cache, "llvm/c.o", 100, 2 * HOURS, now)
+	held(&cache, "llvm/d.o", 100, 600, now)
+	held(&cache, "generated/old/wip_shims.c", 100, 9 * DAYS, now)
+	// A tool is used by its newest file, which a run marks.
+	held(&cache, "tools/bindgen/kept/src/main.wip", 10, 10 * DAYS, now)
+	held(&cache, "tools/bindgen/kept/bindgen", 10, DAYS, now)
+	held(&cache, "tools/bindgen/old/src/main.wip", 10, 9 * DAYS, now)
+	held(&cache, "tools/bindgen/old/bindgen", 10, 8 * DAYS, now)
+	held(&cache, "mine.txt", 100, 30 * DAYS, now)
+
+	val aged = trim(&cache, .None, now, true)
+	assert(aged.freed == 220, "\(aged.freed) removed")
+	assert(aged.left == 420, "\(aged.left) left")
+	assert(!there(&cache, "llvm/old.o") && !there(&cache, "tools/bindgen/old"))
+	assert(!there(&cache, "generated/old"), "a directory emptied is removed")
+	assert(there(&cache, "generated"), "the compiler's own are kept")
+	assert(there(&cache, "tools/bindgen/kept/src/main.wip"), "a tool is kept whole")
+	assert(there(&cache, "mine.txt"), "what is not the compiler's is left")
+
+	val sized = trim(&cache, 350, now, false)
+	assert(sized.freed == 100 && sized.left == 320)
+	assert(!there(&cache, "llvm/a.o") && there(&cache, "llvm/b.o"))
+
+	// Sparing what was used in the last hour, which a build is likely to
+	// use again.
+	val spared = trim(&cache, 50, now, true)
+	assert(spared.freed == 220 && spared.left == 100)
+	assert(there(&cache, "llvm/d.o") && !there(&cache, "llvm/c.o"))
+	assert(!there(&cache, "tools/bindgen"), "and a directory left empty")
+
+	val all = trim(&cache, 50, now, false)
+	assert(all.freed == 100 && all.left == 0 && !there(&cache, "llvm/d.o"))
+	assert(there(&cache, "mine.txt"))
+}
+
+/// A file of the cache a build holds is its own: removing the cache's name,
+/// as a trim does, leaves the build's, with what the file held. One that is
+/// gone is not held.
+@test
+fn aFileHeldIsTheBuildsOwn() = {
+	val .Ok(dir) = fs::TempDir::new() else panic("a temporary directory")
+	val now = std::time::now()
+	held(&dir.path, "cache/llvm/kept.o", 5, 2 * HOURS, now)
+	val kept = dir.join("cache/llvm/kept.o")
+	val mine = dir.join("mine.o")
+	assert(hold(&kept, &mine))
+	assert(fs::removeFile(&kept).isOk())
+	assert(fs::readFile(&mine) == String::of("xxxxx"))
+	assert(!hold(&kept, dir.join("other.o")) && !there(&dir.path, "other.o"))
+
+	// Kept in the cache whole, from the build's own.
+	val unique = Unique::new()
+	assert(keepFile(&mine, &kept, &unique) && unique.keptAny())
+	assert(fs::readFile(&kept) == String::of("xxxxx"))
+	val .Ok(left) = fs::readDir(dir.join("cache/llvm")) else panic("the cache's directory")
+	assert(left.len() == 1, "nothing is left beside it")
+}
+
+/// A build trims the cache once an hour at most: the time of the last trim
+/// is the time of a file in it.
+@test
+fn aBuildTrimsTheCacheOnceAnHour() = {
+	val .Ok(dir) = fs::TempDir::new() else panic("a temporary directory")
+	val cache = dir.join("cache")
+	val now = std::time::now()
+	held(&cache, "llvm/old.o", 100, 8 * DAYS, now)
+	held(&cache, "trimmed", 0, 600, now)
+	trimHourly(&cache, .None)
+	assert(there(&cache, "llvm/old.o"), "trimmed ten minutes ago")
+	held(&cache, "trimmed", 0, 2 * HOURS, now)
+	trimHourly(&cache, .None)
+	assert(!there(&cache, "llvm/old.o"), "trimmed two hours ago")
+	val .Ok(stamp) = fs::meta(path::join(&cache, "trimmed")) else panic("the trim is marked")
+	assert(stamp.modified >= now)
+}
+
+/// A file read from the cache is marked used where its mark is more than an
+/// hour old, and left where it is newer: a cache used all day writes each
+/// mark once an hour.
+@test
+fn aFileReadIsMarkedUsedOnceAnHour() = {
+	val .Ok(dir) = fs::TempDir::new() else panic("a temporary directory")
+	val now = std::time::now()
+	held(&dir.path, "old.o", 1, 2 * HOURS, now)
+	held(&dir.path, "new.o", 1, 600, now)
+	markUsed(dir.join("old.o"))
+	markUsed(dir.join("new.o"))
+	assert(fs::meta(dir.join("old.o")) is .Ok(old) && old.modified >= now)
+	assert(fs::meta(dir.join("new.o")) is .Ok(new) && new.modified == now - 600)
+	markUsed(dir.join("gone.o"))
+}
+
+/// The limit is bytes, or a number with K, M or G, which are powers of
+/// 1024, or `none`; anything else is refused, naming it.
+@test
+fn aLimitIsReadOrRefused() = {
+	assert(limitOf("1048576") is .Ok(.Some(1048576)))
+	assert(limitOf("512K") is .Ok(.Some(524288)))
+	assert(limitOf("3M") is .Ok(.Some(3145728)))
+	assert(limitOf("10G") is .Ok(.Some(10737418240)))
+	assert(limitOf("none") is .Ok(.None))
+	for said in [
+		"",
+		"10GB",
+		"ten",
+		"-5",
+		"1.5G",
+		"G",
+		"10g",
+		"99999999999999999999G",
+		"9999999999G",
+	] {
+		val .Err(message) = limitOf(said) else panic("`\(said)` is refused")
+		assert(message.contains("WIP_CACHE_SIZE"), message)
+		assert(said.isEmpty() || message.contains(said), message)
+	}
+}

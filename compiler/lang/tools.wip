@@ -1,7 +1,9 @@
 // The tools written in Wip that `wip` carries and runs. Their source is in
 // the compiler's home, beside the library; the first time one is asked for
-// it is built into the cache, keyed by what it says and by the compiler that
-// builds it, and it is run from there after.
+// it is built into the cache, keyed by what it says, by the compiler that
+// builds it and by the library it is built with, and it is found there
+// after, and run from a directory of the run's own, where a trim at the
+// same time cannot take it.
 
 import std::digest::{Sha256}
 import std::fs
@@ -9,10 +11,10 @@ import std::path
 import std::process
 
 /// The binding generator, built by this compiler from its source in the
-/// home: where its executable is, or why it could not be built. Its tests
-/// are not built: they are run from the repository, by `wip test
-/// tools/bindgen/main.wip`.
-pub fn bindgen(color: bool, unique: &Unique, threads: i64): Result<String, String> = {
+/// home: where its executable is, in `ownDir`, a directory of the run's own,
+/// or why it could not be built. Its tests are not built: they are run from
+/// the repository, by `wip test tools/bindgen/main.wip`.
+pub fn bindgen(color: bool, unique: &Unique, threads: i64, ownDir: str): Result<String, String> = {
 	val home = findHome()?
 	val dir = path::join(home, "tools/bindgen")
 	var names = toolFiles(dir)
@@ -28,7 +30,7 @@ pub fn bindgen(color: bool, unique: &Unique, threads: i64): Result<String, Strin
 			.Err(error) => return .Err("cannot read `\(file)`: \(error)")
 		}
 	}
-	return built("bindgen", &files, color, &unique, threads)
+	return built("bindgen", &files, color, &unique, threads, ownDir)
 }
 
 /// The `.wip` files of a tool under `dir`, by their paths from its root, but
@@ -43,43 +45,92 @@ fn toolFiles(dir: str): Vec<String> = [
 	}
 ]
 
-/// The tool `name` of `files`, built into `<cache>/tools/<name>/<key>` the
-/// first time it is asked for, and found there after.
+/// Each file of the library at `dir` that a build may read, by its path
+/// from there, and its text, in the order of their paths: all but its tests.
+fn libraryFiles(dir: str): Result<Vec<(String, String)>, String> = {
+	val entries = match fs::walk(dir) {
+		.Ok(entries) => entries
+		.Err(error) => return .Err("cannot read the library in `\(dir)`: \(error)")
+	}
+	var names: Vec<String> = [
+		for entry in entries do
+			if !entry.isDirectory() && !entry.name.endsWith(".test.wip") then
+				yield entry.name.clone()
+	]
+	names.sort()
+	var files: Vec<(String, String)> = Vec()
+	for name in names {
+		val file = path::join(dir, name)
+		match fs::readFile(file) {
+			.Ok(text) => files.push((name.clone(), text))
+			.Err(error) => return .Err("cannot read `\(file)`: \(error)")
+		}
+	}
+	return files
+}
+
+/// The tool `name` of `files`, built and kept in `<cache>/tools/<name>/<key>`
+/// the first time it is asked for, and found there after: where it is in
+/// `ownDir`, a directory of the run's own, as `hold` makes it.
 fn built(
 	name: str,
 	files: &[(String, String)],
 	color: bool,
 	unique: &Unique,
 	threads: i64,
+	ownDir: str,
 ): Result<String, String> = {
 	var hasher = Sha256()
-	field(&var hasher, compilerIdentity())
+	field(&var hasher, compilerIdentity(&unique))
 	for (file, text) in files {
+		field(&var hasher, file.toStr())
+		field(&var hasher, text.toStr())
+	}
+	// The library is read from the home as the tool is built, and is not
+	// part of the compiler: another home, or a library changed, is another
+	// build.
+	val library = path::join(findHome()?, "std")
+	field(&var hasher, library.toStr())
+	for (file, text) in libraryFiles(library)? {
 		field(&var hasher, file.toStr())
 		field(&var hasher, text.toStr())
 	}
 	val tools = path::join(path::join(cacheDir(), "tools"), name)
 	val dir = path::join(tools, hex(hasher.finish()))
 	val exe = path::join(dir, name)
-	if isFile(exe) then
-		return exe
+	val mine = path::join(ownDir, name)
+	if hold(exe, mine) {
+		markUsed(exe)
+		return mine
+	}
+	// Built in the run's own directory, then kept whole.
+	val building = path::join(ownDir, "built")
+	buildInto(building, name, &files, color, &unique, threads)?
+	keepTool(building, dir, &unique)
+	return path::join(building, name)
+}
 
-	// Built beside where it goes and moved into place, so that two runs at
-	// once never find half of one.
+/// Keeps the tool built in `built` at `dir`, whole or not at all: put beside
+/// it, each file as `hold` makes it, and moved into place, so that two runs
+/// at once never find half of one. Where another run moved its own into
+/// place first, that one is kept.
+fn keepTool(built: str, dir: str, unique: &Unique) = {
 	val partial = "\(dir).partial\(process::id())"
 	fs::removeAll(partial)
-	if buildInto(partial, name, &files, color, &unique, threads) is .Err(message) {
-		fs::removeAll(partial)
-		return .Err(message)
+	for entry in fs::walk(built).unwrapOr(Vec()) {
+		val at = path::join(partial, entry.name)
+		val placed =
+			if entry.isDirectory() then fs::makeDirs(at).isOk()
+			else fs::makeDirs(path::parent(at)).isOk() && hold(path::join(built, entry.name), at)
+		if !placed {
+			fs::removeAll(partial)
+			return
+		}
 	}
-	// Where another run moved its own into place first, that one is kept.
-	if fs::rename(partial, dir).isErr() then
+	if fs::rename(partial, dir).isOk() then
+		unique.keep()
+	else
 		fs::removeAll(partial)
-
-	if isFile(exe) then
-		return exe
-
-	return .Err("cannot keep `wip \(name)` in `\(dir)`")
 }
 
 /// Writes `files` into `dir/src` and builds them into `dir/<name>`.
@@ -116,11 +167,11 @@ fn buildInto(
 }
 
 /// Which compiler this is, as far as what it builds depends on it: its
-/// version, and its executable, by where it is, how large it is and when it
-/// was written. A compiler built again is another compiler.
-fn compilerIdentity(): Vec<u8> = {
+/// version, and its executable's contents. A compiler built again the same
+/// is the same compiler.
+fn compilerIdentity(unique: &Unique): Vec<u8> = {
 	var id: Vec<u8> = Vec()
 	id.pushAll(described().toStr())
-	id.pushAll(thisCompiler())
+	id.pushAll(thisCompiler(&unique).toStr())
 	return id
 }

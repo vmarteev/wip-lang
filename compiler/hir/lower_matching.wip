@@ -677,6 +677,19 @@ extend Lowerer {
 		_ => false
 	}
 
+	/// Records `source` as the place each alias declared since local
+	/// `before` refers into, where none is recorded: a `for` binding refers
+	/// into the elements it walks, so writing through it writes them.
+	var fn aliasesInto(before: i64, source: ExprId) = {
+		for index in before..self.state.body.locals.len() {
+			val local: LocalId = Id::of(index)
+			if self.state.body.aliasBindings.contains(&local) &&
+				!self.state.body.aliases.contains(&local) {
+				self.state.body.aliases.put(local, source)
+			}
+		}
+	}
+
 	/// What a `for` binds to each element: a name, `_`, or a struct taken
 	/// apart. The bindings refer into the element, as a `match` binding of a
 	/// place does.
@@ -1001,7 +1014,7 @@ extend Lowerer {
 					self.literalPattern(scrutTy, I64, "a number", span)
 					return .None
 				}
-				Option::Some(self.intLiteral(negative, magnitude, scrutTy, span))
+				self.intLiteral(negative, magnitude, scrutTy, span)
 			}
 			.Char(c) =>
 				if self.literalPattern(scrutTy, CHAR, "a character", span).isNone() then .Some(c)
@@ -1070,7 +1083,10 @@ extend Lowerer {
 			.Some(found) => found == id
 			.None => false
 		}
-		return if ownConst || self.program.consts[id].isPub then id else .None
+		val konst = &self.program.consts[id]
+		return if ownConst || self.visible(konst.module as i64, konst.isPub, konst.isPackage) then
+			id
+		else .None
 	}
 
 	/// A constant in a pattern: the value the scrutinee must equal, as the
@@ -1269,9 +1285,7 @@ extend Lowerer {
 		// its child boxed. What it holds is the value's own, so what the
 		// pattern binds there is bound as a field's binding is. A buffer,
 		// `own<[T]>`, is matched as the slice it is.
-		if self.kind(scrutTy) is .Own(inner: held) &&
-			self.kind(held) !is .Slice(..) &&
-			self.testsAValue(&pattern) {
+		if self.kind(scrutTy) is .Own(inner: held) && self.testsAValue(&pattern) {
 			val tested = self.pattern(&pattern, held, binds)
 			if tested is .Error then
 				return .Error
@@ -1655,9 +1669,11 @@ extend Lowerer {
 		span: Span,
 		binds: Binds,
 	): Pattern = {
+		// An array whose length is a parameter may be any length, so it is
+		// matched as a slice is, its length tested.
 		val (elem, len) = match self.kind(scrutTy) {
 			.Array(elem, len) => (elem, .Some(len))
-			.Slice(elem) => (elem, .None)
+			.Slice(elem) | .ArrayOf(elem, ..) => (elem, .None)
 			_ => {
 				if !self.isPoisoned(scrutTy) then
 					self.notASlice(scrutTy, span)
@@ -1969,10 +1985,26 @@ extend Lowerer {
 				self.privateField(id, i, b.field.span)
 
 			bound[i] = b.field.span
+			// A binder that names its field, `x: px` or `x`, names it as a
+			// literal's label does; one that binds the only field under
+			// another name does not.
+			if !fields.byPosition && defs[i].name == b.field.sym then
+				self.program.names.push((b.field.span, .Field(id:, index: i as u32)))
+
 			val fieldTy = self.structFieldTy(scrutTy, i)
-			val fieldBinds = match elementBinds {
+			var fieldBinds = match elementBinds {
 				.Some(e) if i < e.len() => e[i]
 				_ => binds
+			}
+			// A field this module may read and not write is bound for
+			// reading, and refers into the field, so that a write through
+			// the binding is refused as a write of the field is.
+			if fieldBinds.alias == .Var && !self.fieldSettable(id, i) {
+				fieldBinds.alias = .Shared
+				fieldBinds.source = match fieldBinds.source {
+					.Some(place) => self.fieldPlace(place, i, fieldTy, b.field.span)
+					.None => .None
+				}
 			}
 			locals[i] = self.binder(&b, fieldTy, fieldBinds)
 			if !fields.byPosition then
@@ -1985,6 +2017,16 @@ extend Lowerer {
 			return .Error
 
 		return .Fields(locals)
+	}
+
+	/// The field at `index` of a matched place, which a binding of it
+	/// refers into: read through the references the place is reached by.
+	var fn fieldPlace(place: ExprId, index: i64, ty: Ty, span: Span): ExprId = {
+		var base = place
+		while self.kind(self.tyOf(base)) is .Ref(inner, ..) do
+			base = self.alloc(.Deref(base), inner, span)
+
+		return self.alloc(.Field(base:, index: index as u32), ty, span)
 	}
 
 	var fn variantPattern(
@@ -2023,6 +2065,18 @@ extend Lowerer {
 				).withFix("ignore them", [Edit::insert(span.hi, "(..)")]),
 			)
 			return .Error
+		}
+		// A path's step through a variant that holds nothing.
+		if defs.isEmpty() && self.ast.pathSteps.contains(&span) {
+			self.report(
+				Diagnostic::error(
+					INVALID_PATTERN,
+					"`\(path)` holds nothing, so a path has no place in it",
+					span,
+					"no field to go on to",
+				).withNote("a path goes through a variant to one of its fields"),
+			)
+			return self.bindersFailed(fields.binders)
 		}
 		if defs.isEmpty() {
 			val parens = Span::new(variant.span.hi, span.hi)
@@ -2161,15 +2215,20 @@ extend Lowerer {
 		// A type with more values than can be listed — text, or a number no arm
 		// narrows — is covered only by a `_` or a name.
 		if missing == "_" {
+			// An enum with no variants has none for an arm to name.
+			val note = if self.kind(self.underRefs(scrutTy)) is .Enum(id, ..) &&
+				self.program.enums[id].variants.isEmpty() {
+				"an enum with no variants has none for an arm to name, so a `match` on it ends with `_` or a name"
+			} else {
+				"a `match` on a value that is not an enum ends with `_` or a name: the values it does not list are the ones left"
+			}
 			self.report(
 				Diagnostic::error(
 					NON_EXHAUSTIVE_MATCH,
 					"non-exhaustive match on \(self.tyName(scrutTy))",
 					scrutSpan,
 					"needs a `_` arm",
-				).withNote(
-					"a `match` on a value that is not an enum ends with `_` or a name: the values it does not list are the ones left",
-				),
+				).withNote(note),
 			)
 			return
 		}
@@ -2257,11 +2316,36 @@ extend Lowerer {
 				_ => {}
 			}
 		}
+		// A closure that writes through a binding holds the binding's own
+		// `&var`, and writes through it.
+		for local in self.capturedToWrite(&self.state.body) {
+			if self.state.body.aliasBindings.contains(&local) {
+				written.add(local)
+				writtenThrough.add(local)
+			}
+		}
 		var copies: Set<LocalId> = Set()
 		for local in settling {
 			val (named, read) = usesOf(&uses, local)
 			if !written.contains(&local) && named == read then
 				copies.add(local)
+		}
+		// A binding that another refers into stays an alias while that one
+		// does: `match n.inner { .Some(p) => &p.chosen … }` refers into `n`,
+		// and a copy of `n` would end with its arm.
+		var settled = false
+		while !settled {
+			settled = true
+			for local in self.state.body.aliasBindings {
+				if copies.contains(&local) then
+					continue
+
+				val .Some(source) = self.state.body.aliases.get(&local) else continue
+				if self.bindingThrough(source) is .Some(outer) && copies.contains(&outer) {
+					copies.remove(&outer)
+					settled = false
+				}
+			}
 		}
 		// What stays an alias and is only read holds its place to its last
 		// use.
@@ -2322,10 +2406,11 @@ extend Lowerer {
 		self.state.matched.push(MatchedPlace(depth: self.state.scopes.len(), place:, id:, variant:))
 	}
 
-	/// Ends the innermost scope, and what was matched in it.
+	/// Ends the innermost scope, and what was matched in it: taken while the
+	/// scope is still there, so that what the scope around it matched stays.
 	var fn endScope() = {
-		self.state.scopes.pop()
 		self.takeMatched()
+		self.state.scopes.pop()
 	}
 
 	/// What was matched in the innermost scope, taken out while the scope

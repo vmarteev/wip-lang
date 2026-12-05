@@ -9,7 +9,9 @@ import syntax::{
 	CANNOT_REPEAT_OWN,
 	DROP_RULES,
 	Diagnostic,
+	NOT_A_TAIL_CALL,
 	Span,
+	Symbol,
 	TAIL_CALL_LEAVES_WORK
 }
 
@@ -71,6 +73,7 @@ extend Checker {
 				if body.tailCalls.contains(&id) then
 					self.checkTailCall(
 						expr.span,
+						&args,
 						"be a jump",
 						"a `@tailrec` function's call to itself reuses its frame",
 						&state,
@@ -78,6 +81,7 @@ extend Checker {
 				else if body.becomes.contains(&id) then
 					self.checkTailCall(
 						expr.span,
+						&args,
 						"take this frame",
 						"`become` gives this frame to the call",
 						&state,
@@ -133,12 +137,23 @@ extend Checker {
 			// is the type's own.
 			.DynRef(value, ..) => self.expr(value, .Value, &var state)
 			// What a closure captured is borrowed where it is made.
-			.Closure(env, ..) => self.expr(env, .Value, &var state)
+			.Closure(id: lambda, env) => {
+				self.expr(env, .Value, &var state)
+				self.checkClosureWrites(env)
+				self.storedByClosure(lambda, env, &var state)
+			}
 			// An owned closure lent for a call is read where it is lent, as
 			// any reference to it would be.
 			.LendPair(inner) => self.expr(inner, .Inspect, &var state)
 			// The address of a drop function: plain data.
 			.DropRef(..) => {}
+			// One that changes what it captured is lent `&var` for its call, as
+			// a `var fn`'s receiver is: checked as the call's first argument.
+			.CallClosure(callee, args, ..) if body.exprs[callee].kind is .Ref(..) => {
+				var lent = Vec::of([callee])
+				lent.pushAll(&args)
+				self.callArgs(&lent, &NO_ORDER, .None, &var state)
+			}
 			.CallClosure(callee, args, ..) => {
 				// A call reads the closure where it is: an owned one stays with
 				// its owner.
@@ -190,9 +205,13 @@ extend Checker {
 						element.projs.push(.Element)
 						var binders: Vec<(LocalId, Option<Path>)> = Vec()
 						bindingsOf(&arm.pattern, element, &var binders)
+						var bound: Vec<Path> = Vec()
 						for (local, place) in move binders {
 							match move place {
-								.Some(found) => self.aliases.put(local, found)
+								.Some(found) => {
+									bound.push(found.clone())
+									self.aliases.put(local, found)
+								}
 								.None => {}
 							}
 						}
@@ -202,6 +221,7 @@ extend Checker {
 							writes: false,
 							holder: .Loop,
 							heap: false,
+							bound:,
 						))
 					}
 					self.expr(arm.body, .Value, &var state)
@@ -226,9 +246,10 @@ extend Checker {
 					if arm.guard is .Some(guard) {
 						self.expr(guard, .Value, &var armState)
 						tried = armState.clone()
+						self.testsEnd(guard, body.exprs[guard].span, &var tried)
 					}
-					self.expr(arm.body, .Value, &var armState)
-					self.armEnds(&arm.pattern, arm.body, &var armState)
+					self.armBody(&arm.pattern, arm.guard, arm.body, &var armState)
+					self.armEnds(&arm.pattern, arm.guard, arm.body, &var armState)
 					self.borrows.truncate(mark)
 					val returns = self.ty(arm.body) == NEVER
 					if !returns then
@@ -257,9 +278,10 @@ extend Checker {
 					if arm.guard is .Some(guard) {
 						self.expr(guard, .Value, &var armState)
 						tried = armState.clone()
+						self.testsEnd(guard, body.exprs[guard].span, &var tried)
 					}
-					self.expr(arm.body, .Value, &var armState)
-					self.armEnds(&arm.pattern, arm.body, &var armState)
+					self.armBody(&arm.pattern, arm.guard, arm.body, &var armState)
+					self.armEnds(&arm.pattern, arm.guard, arm.body, &var armState)
 					self.borrows.truncate(mark)
 					val returns = self.ty(arm.body) == NEVER
 					if !returns then
@@ -269,10 +291,11 @@ extend Checker {
 					state = j.clone()
 			}
 			// A constant table is kept once and never written, and what is
-			// read from it is copied. A C pointer is plain data: it is copied,
-			// never dropped, and the move checker leaves it alone.
-			.Int(..) | .LengthOf(..) | .Float(..) | .Bool(..) | .Str(..) | .Table(..) | .Null
-			| .Zeroed | .FnRef(..) | .Here | .Error => {}
+			// read from it is copied; C's variable is kept by C. A C pointer is
+			// plain data: it is copied, never dropped, and the move checker
+			// leaves it alone.
+			.Int(..) | .LengthOf(..) | .Float(..) | .Bool(..) | .Str(..) | .Table(..)
+			| .CVariable(..) | .Null | .Zeroed | .FnRef(..) | .Here | .Error => {}
 			// A panic ends the program: nothing after it runs, and nothing is
 			// dropped. A note built for it is read there, and the place given.
 			.Panic(note, at, ..) => {
@@ -345,16 +368,34 @@ extend Checker {
 		}
 	}
 
-	/// What an arm's pattern bound as a value of its own is dropped where
-	/// the arm ends: the arm's value may not borrow it.
-	var fn armEnds(pattern: &Pattern, value: ExprId, state: &var State) = {
+	/// What an arm's pattern, or the `is` tests of its guard, bound as a
+	/// value of its own, which the arm drops where it ends.
+	fn armOwns(pattern: &Pattern, guard: Option<ExprId>): Vec<LocalId> = {
 		var locals: Vec<LocalId> = Vec()
 		pattern.locals(&var locals)
-		var owned: Vec<LocalId> = [
+		if guard is .Some(g) then
+			self.boundByTests(g, &var locals)
+
+		return [
 			for local in locals do
 				if !self.body.aliasBindings.contains(&local) then
 					yield local
 		]
+	}
+
+	/// The body of an arm, in a scope of what the arm owns, which a jump out
+	/// of it drops.
+	var fn armBody(pattern: &Pattern, guard: Option<ExprId>, value: ExprId, state: &var State) = {
+		self.scopes.push(self.armOwns(&pattern, guard))
+		self.expr(value, .Value, &var state)
+		self.scopes.pop()
+	}
+
+	/// What an arm's pattern, or the `is` tests of its guard, bound as a
+	/// value of its own is dropped where the arm ends: the arm's value may
+	/// not borrow it.
+	var fn armEnds(pattern: &Pattern, guard: Option<ExprId>, value: ExprId, state: &var State) = {
+		val owned = self.armOwns(&pattern, guard)
 		if self.ty(value) != NEVER then
 			self.checkBlockValue(value, &owned, "arm", &state)
 
@@ -425,10 +466,12 @@ extend Checker {
 		}
 		self.usePlace(place, .Assign, &var state)
 		// A `str` variable borrows what its new value borrows, and so does one
-		// holding a `&` reference; one assigned through a `&var` parameter
-		// goes to the caller. What is written through a `ptr` is C's, and
-		// not followed.
-		if self.borrowsAsView(self.ty(place)) && !self.throughPtr(place) {
+		// holding a `&` reference, and a view whose field or an array whose
+		// element is given a lent closure, which borrows what it captured;
+		// one assigned through a `&var` parameter goes to the caller. What is
+		// written through a `ptr` is C's, and not followed.
+		val placeTy = self.ty(place)
+		if (self.borrowsAsView(placeTy) || self.isLentClosure(placeTy)) && !self.throughPtr(place) {
 			match self.accessPath(place) {
 				.Some(path) => {
 					val whole = body.exprs[place].kind is .Local(..)
@@ -451,17 +494,22 @@ extend Checker {
 	/// jump back to the top, or a `become` — takes the frame, so what the
 	/// frame would have dropped or deferred at its exit never runs. Both are
 	/// errors here rather than silent leaks: drops are not reordered to make
-	/// a call fit. `can` says what the call does with the frame, and `why`
-	/// whose frame it is.
-	var fn checkTailCall(span: Span, can: str, why: str, state: &State) = {
+	/// a call fit. Nor may an argument borrow what is in the frame. `can`
+	/// says what the call does with the frame, and `why` whose frame it is.
+	var fn checkTailCall(span: Span, args: &[ExprId], can: str, why: str, state: &State) = {
+		if self.checkTailArgs(&args, can, why, &state) then
+			return
+
 		var live = self.body.params.clone()
 		for scope in self.scopes {
 			for local in scope do
 				live.push(local)
 		}
 		for local in live {
+			// An alias binding stands for part of a place, which it does not
+			// own.
 			val ty = self.body.locals[local].ty
-			if !self.owns(ty) then
+			if !self.owns(ty) || self.body.aliasBindings.contains(&local) then
 				continue
 
 			val path = Path(local:, projs: Vec())
@@ -469,6 +517,19 @@ extend Checker {
 			if state.conflict(&path) is .Some(at) {
 				if state.moved.keyAt(at) == path && state.moved.valueAt(at).definite then
 					continue
+			}
+			// What a `for` walks, held where no program names it.
+			if self.body.locals[local].name == Symbol::walked() {
+				val diagnostic = Diagnostic::error(
+					TAIL_CALL_LEAVES_WORK,
+					"what this `for` walks is still owned here, so this call cannot \(can)",
+					span,
+					"what the `for` walks would be freed after this call returns",
+				).withSecondary(self.body.locals[local].span, "the `for` walks this")
+					.withNote("\(why), so nothing of the frame may be left to drop")
+					.withHelp("leave the `for` with `break`, and make the call after it")
+				self.report(diagnostic)
+				return
 			}
 			val name = self.interner.resolve(self.body.locals[local].name)
 			val diagnostic = Diagnostic::error(
@@ -491,6 +552,67 @@ extend Checker {
 			).withNote("\(why), and a `defer` runs where the frame exits")
 			self.report(diagnostic)
 		}
+	}
+
+	/// Whether an argument of a tail call borrows what is in the frame the
+	/// call takes: a local, a parameter given by value, a temporary, or a
+	/// closure's environment made here, reached through a reference, a view
+	/// or a lent closure held in a local or bound by a `match`, which the
+	/// check of the call's own arguments does not see. Reports the first, if
+	/// there is one.
+	var fn checkTailArgs(args: &[ExprId], can: str, why: str, state: &State): bool = {
+		for arg in args {
+			val ty = self.ty(arg)
+			if !(self.borrowsAsView(ty) || self.isLentClosure(ty)) then
+				continue
+
+			val span = self.body.exprs[arg].span
+			val roots = self.strRoots(arg, &state)
+			if roots.temporary is .Some(temporary) {
+				val diagnostic = Diagnostic::error(
+					NOT_A_TAIL_CALL,
+					"this argument borrows a temporary, so this call cannot \(can)",
+					span,
+					"borrows what is in this frame",
+				).withSecondary(temporary, "a temporary of this frame")
+					.withNote("\(why), so what an argument borrows must outlive it")
+					.withHelp("pass the value itself, or a reference the function was given")
+				self.report(diagnostic)
+				return true
+			}
+			for root in roots.paths {
+				if root.isLent() || !root.isFrame() && self.isRefParam(root.local) then
+					continue
+
+				val diagnostic = if root.isFrame() {
+					Diagnostic::error(
+						NOT_A_TAIL_CALL,
+						"this argument holds a closure made in this frame, so this call cannot \(can)",
+						span,
+						"borrows what is in this frame",
+					)
+				} else {
+					val name = self.interner.resolve(self.body.locals[root.local].name)
+					Diagnostic::error(
+						NOT_A_TAIL_CALL,
+						"this argument borrows `\(name)`, so this call cannot \(can)",
+						span,
+						"borrows `\(name)`, which is in this frame",
+					).withSecondary(self.body.locals[root.local].span, "`\(name)` declared here")
+				}
+				val help =
+					if self.isLentClosure(ty) then
+						"pass a closure the function was given, or give the call what the closure reads"
+					else "pass the value itself, or a reference the function was given"
+				self.report(
+					diagnostic.withNote("\(why), so what an argument borrows must outlive it").withHelp(
+						help,
+					),
+				)
+				return true
+			}
+		}
+		return false
 	}
 
 	/// Evaluates the parts of a place that are not a path: the reference it
@@ -519,39 +641,43 @@ extend Checker {
 				for borrow in self.operandBorrows(base, &state) do
 					held.push(borrow.clone())
 			}
-			.Deref(pointer) => match body.exprs[pointer].kind {
-				.Call(callee, args, ..) => {
-					val from: Option<i64> = match self.program.fns[callee].projects {
-						.Some(.Param(index)) => .Some(index)
-						_ => .None
+			.Deref(pointer) if body.exprs[pointer].kind is .Call(..) | .CallValue(..)
+			| .CallClosure(..) => {
+				// A projection's arguments, or those of a function value that
+				// lends a place, and which of them the place is in.
+				val (args, from) = match body.exprs[pointer].kind {
+					.Call(callee, args, ..) => match self.program.fns[callee].projects {
+						.Some(.Param(index)) => (args.clone(), Option::Some(index as i64))
+						_ => (args.clone(), .None)
 					}
-					for (i, arg) in args.indexed() {
-						val writes = self.isVarRef(body.exprs[arg].ty)
-						match body.exprs[arg].kind {
-							.Ref(inner) if from == i => {
-								for borrow in self.operandBorrows(inner, &state) do
-									held.push(borrow.clone())
-							}
-							.Ref(inner) => match self.accessPath(inner) {
-								.Some(path) => held.push((path, body.exprs[arg].span, writes))
-								.None => {}
-							}
-							_ if self.borrowsAsView(body.exprs[arg].ty) => {
-								for path in self.lentRoots(
-									arg,
-									Lends::all(),
-									&state,
-								).paths.items() do
-									held.push((path.clone(), body.exprs[arg].span, false))
-							}
-							_ => {}
+					.CallValue(callee, args) | .CallClosure(callee, args, ..) => (
+						args.clone(),
+						self.program.types.lentParam(body.exprs[callee].ty),
+					)
+					_ => (Vec(), .None)
+				}
+				for (i, arg) in args.indexed() {
+					val writes = self.isVarRef(body.exprs[arg].ty)
+					match body.exprs[arg].kind {
+						.Ref(inner) if from == i => {
+							for borrow in self.operandBorrows(inner, &state) do
+								held.push(borrow.clone())
 						}
+						.Ref(inner) => match self.accessPath(inner) {
+							.Some(path) => held.push((path, body.exprs[arg].span, writes))
+							.None => {}
+						}
+						_ if self.borrowsAsView(body.exprs[arg].ty) => {
+							for path in self.lentRoots(arg, Lends::all(), &state).paths.items() do
+								held.push((path.clone(), body.exprs[arg].span, false))
+						}
+						_ => {}
 					}
 				}
-				_ => {
-					for borrow in self.operandBorrows(pointer, &state) do
-						held.push(borrow.clone())
-				}
+			}
+			.Deref(pointer) => {
+				for borrow in self.operandBorrows(pointer, &state) do
+					held.push(borrow.clone())
 			}
 			_ => {}
 		}
@@ -648,10 +774,10 @@ extend Checker {
 				match self.keptReferenceBehind(id) {
 					// An alias only read is stale itself, not its place.
 					.Some(reference) => match body.exprs[reference].kind {
-						.Local(local) if self.readPlaces.contains(&local) => Option::Some(Path(
+						.Local(local) if self.readPlaces.contains(&local) => Path(
 							local:,
 							projs: Vec(),
-						))
+						)
 						_ => self.accessPath(reference)
 					}
 					.None => Option::None
@@ -728,10 +854,15 @@ extend Checker {
 					self.report(diagnostic)
 					return
 				}
-				val message =
-					if lent then "cannot \(verb) what a projection lends"
-					else "cannot \(verb) `\(name)`, which is behind a reference"
+				// A constant that owns memory, which a use reads where it is kept.
+				val constant = body.exprs[reference].kind is .Table(..)
+				val message = when {
+					lent => "cannot \(verb) what a projection lends"
+					constant => "cannot \(verb) `\(name)`, a constant that owns memory"
+					else => "cannot \(verb) `\(name)`, which is behind a reference"
+				}
 				val label = when {
+					constant => "kept once, where the program reads it and nothing frees it"
 					element => "a `for` binding, which refers to an element"
 					heldReference => "a `match` binding of a reference the matched value held"
 					binding => "a `match` binding, which refers to part of the matched value"
@@ -758,6 +889,8 @@ extend Checker {
 							else "take `\(base)` by value, for `..` to take its fields from: a `move fn`'s `self`, or a parameter that owns it"
 						diagnostic = diagnostic.withHelp(help)
 					}
+					constant =>
+						diagnostic = diagnostic.withHelp("lend it, `&\(name)`, where a reference is taken, or clone it, `\(name).clone()`, where a value is")
 					kept || heldReference =>
 						diagnostic = diagnostic.withHelp(
 							"it lies behind a reference, which neither `move` nor `match move` takes from; copy it with `clone()`",
@@ -862,7 +995,7 @@ extend Checker {
 			}
 			return
 		}
-		var aliased = false
+		var bound: Vec<Path> = Vec()
 		for (local, path) in move binders {
 			if body.aliasBindings.contains(&local) {
 				match move path {
@@ -876,8 +1009,8 @@ extend Checker {
 							self.readPlaces.put(local, found)
 							state.stale.remove(&local)
 						} else {
+							bound.push(found.clone())
 							self.aliases.put(local, found)
-							aliased = true
 						}
 					}
 					.None => {}
@@ -887,7 +1020,7 @@ extend Checker {
 				state.reinit(&whole)
 			}
 		}
-		if aliased {
+		if !bound.isEmpty() {
 			match move scrutPath {
 				.Some(path) => self.borrows.push(Borrow(
 					path:,
@@ -895,6 +1028,7 @@ extend Checker {
 					writes: false,
 					holder:,
 					heap: false,
+					bound:,
 				))
 				.None => {}
 			}
@@ -903,6 +1037,27 @@ extend Checker {
 }
 
 extend Checker {
+	/// What the `is` tests of a condition bound as values of their own, of
+	/// a temporary tested, is dropped at `end`, where the block, the pass or
+	/// the arm they hold for ends: nothing may borrow it after.
+	var fn testsEnd(cond: ExprId, end: Span, state: &var State) = {
+		for local in self.ownedByTests(cond) {
+			val whole = Path(local:, projs: Vec())
+			self.changed(&whole, end, .Dropped, &var state)
+		}
+	}
+
+	/// What the `is` tests of a condition bound as values of their own.
+	fn ownedByTests(cond: ExprId): Vec<LocalId> = {
+		var bound: Vec<LocalId> = Vec()
+		self.boundByTests(cond, &var bound)
+		return [
+			for local in bound do
+				if !self.body.aliasBindings.contains(&local) then
+					yield local
+		]
+	}
+
 	/// The locals the `is` tests of a condition bind, through the `&&`s that
 	/// join them.
 	fn boundByTests(id: ExprId, out: &var Vec<LocalId>) = match self.body.exprs[id].kind {

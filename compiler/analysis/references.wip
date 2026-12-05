@@ -1,7 +1,7 @@
 // Reference arguments and `&var` parameters.
 
 import std::collections::{SortedSet}
-import hir::{ExprId, FnId, LocalId, Ty, evaluationOrder}
+import hir::{ExprId, FnId, GlobalId, LocalId, Ty, evaluationOrder}
 import syntax::{
 	CHANGED_WHILE_BORROWED,
 	CONFLICTING_REFERENCES,
@@ -20,6 +20,13 @@ fn partOf(path: &Path, matched: &Path): bool =
 fn intoPayload(path: &Path, matched: &Path): bool =
 	partOf(&path, &matched) &&
 	path.projs[matched.projs.len()] is .Payload(..) | .Element | .Elements
+
+/// A variable C owns, lent to a call, and whether it is lent `&var`.
+struct CLent {
+	variable: GlobalId
+	writes: bool
+	span: Span
+}
 
 /// How a reference argument is said in messages.
 fn referenceLabel(writes: bool): str = if writes then "a `&var` reference" else "a `&` reference"
@@ -58,8 +65,14 @@ extend Checker {
 		var changes: Vec<(Path, Span)> = Vec()
 		// The places lent when the call begins: each argument, and its place.
 		var lent: Vec<(ExprId, ExprId)> = Vec()
+		// The variables C owns lent to the call.
+		var cLent: Vec<CLent> = Vec()
 		val body = self.body
 		for arg in args {
+			// `&` of a variable C owns is its address.
+			if body.exprs[arg].kind is .CVariable(id: variable) then
+				self.lendCVariable(arg, variable, &var cLent)
+
 			if body.exprs[arg].kind is .Ref(place) {
 				if self.keptReferenceBehind(place).isNone() && self.place(place).isNone() {
 					// A reference to what is no place of its own — a
@@ -215,22 +228,50 @@ extend Checker {
 					.Some(p) => self.display(p)
 					.None => self.rootName(&path)
 				}
-				val message =
-					if writes then
-						"`\(name)` is passed as `&var` together with another reference to it"
-					else "`\(name)` is passed together with a `&var` reference to it"
-				val diagnostic = Diagnostic::error(
-					CONFLICTING_REFERENCES,
-					message,
-					span,
-					referenceLabel(writes),
-				).withSecondary(earlier, referenceLabel(earlierWrites)).withNote(
-					"while a function runs, a `&var` argument must be the only reference to its place",
-				)
-				self.report(diagnostic)
+				self.reportConflicting(name, writes, span, earlier, earlierWrites)
 			}
 			self.borrows.push(Borrow(path:, span:, writes:, holder: .Argument, heap: false))
 		}
+	}
+
+	/// Reports `name`, lent at `span`, `&var` where `writes` says, together
+	/// with another reference to it lent at `earlier` to the same call
+	/// (E0413).
+	var fn reportConflicting(
+		name: String,
+		writes: bool,
+		span: Span,
+		earlier: Span,
+		earlierWrites: bool,
+	) = {
+		val message =
+			if writes then "`\(name)` is passed as `&var` together with another reference to it"
+			else "`\(name)` is passed together with a `&var` reference to it"
+		val diagnostic = Diagnostic::error(
+			CONFLICTING_REFERENCES,
+			message,
+			span,
+			referenceLabel(writes),
+		).withSecondary(earlier, referenceLabel(earlierWrites)).withNote(
+			"while a function runs, a `&var` argument must be the only reference to its place",
+		)
+		self.report(diagnostic)
+	}
+
+	/// A variable C owns is a place of its own, which no call's end changes:
+	/// lent to a call by `arg`, its address, `&var` or not, it may not be lent `&var`
+	/// with another reference to it, as a local may not (E0413). A field of
+	/// it is read from a copy, and lent as a temporary is.
+	var fn lendCVariable(arg: ExprId, variable: GlobalId, cLent: &var Vec<CLent>) = {
+		val span = self.body.exprs[arg].span
+		val writes = self.isVarRef(self.body.exprs[arg].ty)
+		for other in cLent {
+			if other.variable == variable && (writes || other.writes) {
+				self.reportConflicting(self.display(arg), writes, span, other.span, other.writes)
+				break
+			}
+		}
+		cLent.push(CLent(variable:, writes:, span:))
 	}
 
 	/// What a closure written as the argument captured, each place with
@@ -275,7 +316,7 @@ extend Checker {
 		.Field(base, index) => match self.accessPath(base) {
 			.Some(var further) => {
 				further.projs.push(.Field(index))
-				Option::Some(further)
+				further
 			}
 			.None => .None
 		}
@@ -285,14 +326,15 @@ extend Checker {
 			if self.body.exprs[inner].kind is .Ref(x) then
 				return self.accessPath(x)
 
-			// What a projection lends is somewhere in its argument.
-			if self.body.exprs[inner].kind is .Call(..) then
+			// What a projection lends is somewhere in its argument, and so is
+			// what a function value that lends does.
+			if self.body.exprs[inner].kind is .Call(..) | .CallValue(..) | .CallClosure(..) then
 				return self.accessPath(inner)
 
 			match self.accessPath(inner) {
 				.Some(var further) => {
 					further.projs.push(.Deref)
-					Option::Some(further)
+					further
 				}
 				.None => .None
 			}
@@ -306,6 +348,12 @@ extend Checker {
 			// A projection of tables alone holds nothing.
 			.Some(.Param(base)) => if base < args.len() then self.accessPath(args[base]) else .None
 			_ => .None
+		}
+		.CallValue(callee, args) | .CallClosure(callee, args, ..) => match self.program.types.lentParam(
+			self.body.exprs[callee].ty,
+		) {
+			.Some(base) => if base < args.len() then self.accessPath(args[base]) else .None
+			.None => .None
 		}
 		_ => .None
 	}
@@ -356,29 +404,86 @@ extend Checker {
 		label: str,
 		end: i64,
 	) = {
-		// A change made through a binding is to the part of the place the
-		// binding refers to, which no other binding of its pattern does.
+		val .Some((borrowed, holder)) = self.borrowHolding(id, &path, end, false) else return
+		self.reportHeld(self.display(id), verb, how, span, label, borrowed, holder)
+	}
+
+	/// The first of the first `end` borrows that holds `path`, which `id`
+	/// changes, with where it was taken; only those of patterns and loops
+	/// where `bindings`.
+	fn borrowHolding(id: ExprId, path: &Path, end: i64, bindings: bool): Option<(Span, Holder)> = {
+		// A change made through a binding is to a part of the place the
+		// pattern matched, and may be made where it leaves whole what the
+		// pattern's bindings refer to: it is to one of them, or beside
+		// them. One that holds what a binding refers into would replace it.
 		val bound = self.throughBinding(id)
-		var found: Option<(Span, Holder)> = .None
 		for i in 0..end {
 			val b = &self.borrows[i]
 			val holds = match b.holder {
 				.Argument | .View | .Assign(..) | .Operand(..) =>
-					path.within(&b.path) || b.path.within(&path)
+					!bindings && (path.within(&b.path) || b.path.within(&path))
 				// Bindings may write into the payload they alias, and into the
 				// fields they refer to.
 				.Match | .Test | .Guard | .Loop =>
 					!intoPayload(&path, &b.path) &&
-						!(bound && partOf(&path, &b.path)) &&
+						!(bound &&
+							partOf(&path, &b.path) &&
+							!b.bound.items().any((place) => partOf(&place, &path))) &&
 						(path.within(&b.path) || b.path.within(&path))
 			}
-			if holds {
-				found = (b.span, b.holder)
-				break
-			}
+			if holds then
+				return (b.span, b.holder)
 		}
-		val .Some((borrowed, holder)) = found else return
-		val name = self.display(id)
+		return .None
+	}
+
+	/// A closure made here that writes what a `match`, an `is` test, a
+	/// guard or a `for` around it refers into could change it while their
+	/// bindings still refer to it, wherever the closure is called (E0414).
+	var fn checkClosureWrites(env: ExprId) = {
+		val body = self.body
+		val .Struct(fields, ..) = body.exprs[env].kind else return
+		for field in fields {
+			if !self.isVarRef(body.exprs[field].ty) then
+				continue
+
+			val written = match body.exprs[field].kind {
+				.Ref(place) => place
+				_ => field
+			}
+			val .Some(path) = self.accessPath(written) else continue
+			val .Some((borrowed, holder)) = self.borrowHolding(
+				written,
+				&path,
+				self.borrows.len(),
+				true,
+			) else {
+				continue
+			}
+			val name = self.display(written)
+			self.reportHeld(
+				name.clone(),
+				"write",
+				" in a closure",
+				body.exprs[field].span,
+				"a closure writes it here",
+				borrowed,
+				holder,
+			)
+		}
+	}
+
+	/// Reports doing `verb` to `name` at `span` while `holder`'s borrow,
+	/// taken at `borrowed`, holds it (E0414).
+	var fn reportHeld(
+		name: String,
+		verb: str,
+		how: str,
+		span: Span,
+		label: str,
+		borrowed: Span,
+		holder: Holder,
+	) = {
 		val diagnostic = match holder {
 			.Match => Diagnostic::error(
 				CHANGED_WHILE_BORROWED,

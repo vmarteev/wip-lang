@@ -1,6 +1,8 @@
 // Values written to JSON and read back: every shape a format sees, a field
 // the input lacks taking its default, a field the type lacks passed over, an
-// `Option` left out, and what decoding refuses, with the format's error.
+// `Option` left out, and what decoding refuses, with the format's error:
+// a tuple from a longer sequence, and in the binary format a length past
+// the bytes left, values nested too deeply and bytes after the value.
 
 import std::bytes
 import std::collections::{Map, Set}
@@ -129,6 +131,46 @@ fn aTreeOfOwnsReadsBack() = {
 }
 
 @test
+fn aNumberOfNoSignIsReadOnlyWhereItIsOne() = {
+	val largest = u64::MAX
+	assert(json::decode<u64>(json::encode(&largest)).unwrap() == largest)
+	assert(json::decode<u64>("1e19").unwrap() == 10000000000000000000)
+	assert(json::decode<u64>("1e30").isErr(), "too large is refused, not the largest")
+	assert(json::decode<u64>("2.5").isErr() && json::decode<u64>("-1").isErr())
+	val past: u64 = 10000000000000000000
+	val small: u64 = 7
+	var large: Map<u64, i64> = Map()
+	large.put(past, 1)
+	large.put(small, 2)
+	val read = json::decode<Map<u64, i64>>(json::encode(&large)).unwrap()
+	assert(read.get(&past) == .Some(&1) && read.get(&small) == .Some(&2))
+}
+
+@test
+fn aMapsKeysReadBackWhateverTheyAre() = {
+	var flags: Map<bool, i64> = Map()
+	flags.put(true, 1)
+	flags.put(false, 0)
+	val written = json::encode(&flags)
+	assert(written == "{\"true\":1,\"false\":0}")
+	val read = json::decode<Map<bool, i64>>(written).unwrap()
+	assert(read.get(true) == .Some(&1) && read.get(false) == .Some(&0))
+	assert(json::decode<Map<bool, i64>>("{\"yes\":1}").isErr())
+	var letters: Map<char, i64> = Map()
+	letters.put('a', 1)
+	assert(json::decode<Map<char, i64>>(json::encode(&letters)).unwrap().get('a') == .Some(&1))
+}
+
+@test
+fn aNameWrittenTwiceIsReadAsTheLastOne() = {
+	val text = "{\"name\": \"first\", \"bindings\": {}, \"scores\": [], \"name\": \"last\"}"
+	val read = json::decode<Settings>(text).unwrap()
+	val tree = json::parse(text).unwrap()
+	assert(read.name == "last", "decoding takes the last")
+	assert(tree.get("name").flatMap((name) => name.asText()) == "last", "as a lookup does")
+}
+
+@test
 fn aTreeOfJsonIsTheSameValue() = {
 	val tree = json::toJson(Key::Mouse(button: 2))
 	assert("\(tree)" == "{\"Mouse\":{\"button\":2}}")
@@ -242,4 +284,125 @@ fn aNameThatSaysItWasWhereNothingWasIsRefused() = {
 		bytes::decode<NewSave>(&wrong.items()) is .Err(error) &&
 			error.message.contains("a name says"),
 	)
+}
+
+/// `value` as the format writes a length: seven bits a byte, low first.
+fn pushVarint(out: &var Vec<u8>, value: u64) = {
+	var left = value
+	while left >= 0x80 {
+		out.push((left & 0x7F) as u8 | 0x80)
+		left = left >> 7
+	}
+	out.push(left as u8)
+}
+
+/// The format's byte, and a record of one field, `x`, whose value follows.
+fn recordOfX(): Vec<u8> = [12, 10, 1, 2, b'x']
+
+@derive(Encode, Decode)
+struct OfX {
+	x: i64
+}
+
+/// Whether `bytes` are refused as `OfX`, with an error that says `why`.
+fn refusedAsX(bytes: &[u8], why: str): bool =
+	bytes::decode<OfX>(&bytes) is .Err(error) && error.message.contains(why)
+
+@test
+fn aLengthPastTheBytesLeftIsRefused() = {
+	// A sequence of 2^62 - 1 texts, each of length -11, which would seek
+	// back to itself and never end.
+	var backwards = recordOfX()
+	backwards.push(8)
+	pushVarint(&var backwards, (1 << 62) - 1)
+	backwards.push(7)
+	pushVarint(&var backwards, -11 as% u64)
+	assert(refusedAsX(&backwards.items(), "a length longer than the bytes left"))
+	// A map of 2^62 entries, whose count of values would not fit.
+	var map = recordOfX()
+	map.push(9)
+	pushVarint(&var map, 1 << 62)
+	assert(refusedAsX(&map.items(), "a length longer than the bytes left"))
+	// A text a byte longer than what is left.
+	var text = recordOfX()
+	text.push(7)
+	text.push(3)
+	text.push(b'a')
+	text.push(b'b')
+	assert(refusedAsX(&text.items(), "a length longer than the bytes left"))
+	val read: Vec<u8> = [8, 9, 3, 2]
+	assert(bytes::decode<Vec<i64>>(&read.items()).isErr(), "a sequence read, not passed over")
+}
+
+@test
+fn valuesNestedTooDeeplyAreRefused() = {
+	// A field passed over that holds sequences nested a million deep.
+	var passed = recordOfX()
+	for _ in 0..1000000 {
+		passed.push(8)
+		passed.push(1)
+	}
+	passed.push(0)
+	assert(refusedAsX(&passed.items(), "values nested too deeply"))
+	// Values read, each in the one before, deeper than the format reads,
+	// and as deep as it reads.
+	assert(
+		bytes::decode<Nest>(&bytes::encode(nested(bytes::MOST_NESTED)).items()) is .Err(error) &&
+			error.message.contains("values nested too deeply"),
+	)
+	assert(bytes::decode<Nest>(&bytes::encode(nested(bytes::MOST_NESTED / 2 - 1)).items()).isOk())
+}
+
+/// A record and a sequence at each level.
+@derive(Encode, Decode)
+struct Nest {
+	inner: Vec<Nest>
+}
+
+/// A `Nest` of `depth` levels.
+fn nested(depth: i64): Nest = {
+	var made = Nest(inner: Vec())
+	for _ in 0..depth do
+		made = Nest(inner: [made])
+
+	return made
+}
+
+@test
+fn aTupleIsReadFromASequenceOfItsLengthAlone() = {
+	assert(json::decode<(i64, i64)>("[1, 2]") == .Ok((1, 2)))
+	assert(json::decode<(i64, i64)>("[1, 2, 3]").isErr())
+	assert(json::decode<Vec<(i64, i64)>>("[[1, 2, 3], [4, 5]]").isErr())
+	assert(json::decode<(i64, i64, i64)>("[1, 2, 3, 4]").isErr())
+	assert(json::decode<(i64, i64, i64, i64)>("[1, 2, 3, 4, 5]").isErr())
+	assert(json::decode<(i64, i64)>("[1]").isErr())
+	val triple = bytes::encode((1, 2, 3))
+	assert(
+		bytes::decode<(i64, i64)>(&triple.items()) is .Err(error) &&
+			error.message.contains("not a pair"),
+	)
+	assert(bytes::decode<(i64, i64, i64)>(&triple.items()) == .Ok((1, 2, 3)))
+	val four = bytes::encode((1, 2, 3, 4))
+	assert(bytes::decode<(i64, i64, i64)>(&four.items()).isErr())
+	val five = bytes::encode([1, 2, 3, 4, 5])
+	assert(bytes::decode<(i64, i64, i64, i64)>(&five.items()).isErr())
+	val pairs = bytes::encode([(1, 2, 3), (4, 5, 6)])
+	assert(
+		bytes::decode<Vec<(i64, i64)>>(&pairs.items()) is .Err(error) &&
+			error.message.contains("not a pair"),
+	)
+}
+
+@test
+fn bytesAfterTheValueAreRefused() = {
+	var written = bytes::encode(7)
+	assert(bytes::decode<i64>(&written.items()) == 7)
+	written.push(0)
+	assert(
+		bytes::decode<i64>(&written.items()) is .Err(error) &&
+			error.message.contains("bytes after the value"),
+	)
+	var record = bytes::encode(OfX(x: 1))
+	record.push(2)
+	assert(refusedAsX(&record.items(), "bytes after the value"))
 }

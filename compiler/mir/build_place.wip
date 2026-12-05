@@ -7,6 +7,7 @@ import hir::{
 	LocalId,
 	PTR_U8,
 	StructId,
+	Ty,
 	U64,
 	evaluationOrder,
 	isDynPointer,
@@ -106,7 +107,7 @@ extend Builder {
 				elements.project(.Index(local))
 			}
 			.Index(base, index) => {
-				val (elements, len) = self.elements(base)
+				val (elements, len) = self.elements(base, self.changesNothing(index))
 				val operand = self.scalar(index)
 				val local = self.localOf(operand, I64)
 				self.checkUnsigned(.Ge, .Copy(Place::of(local)), len, at)
@@ -149,7 +150,9 @@ extend Builder {
 			// `&xs[lo..hi]`: a new pointer and length, checked against the
 			// elements they are taken from.
 			.SubSlice(base, lo, hi) => {
-				val (elements, len) = self.elements(base)
+				val settled =
+					lo.all((e) => self.changesNothing(e)) && hi.all((e) => self.changesNothing(e))
+				val (elements, len) = self.elements(base, settled)
 				val low = match lo {
 					.Some(e) => self.scalar(e)
 					.None => Builder::int(0, I64)
@@ -269,6 +272,24 @@ extend Builder {
 				return
 			}
 		}
+		// A function value that lends a place is found now, with its
+		// arguments, and called where the place is used, as a projection is.
+		if hir.exprs[pointer].kind is .CallValue(callee, args) | .CallClosure(callee, args, ..) &&
+			self.program.types.lentParam(hir.exprs[callee].ty) is .Some(from) {
+			// A closure is called through its place, which is found now.
+			if hir.exprs[pointer].kind is .CallClosure(..) && self.isPlaceKind(callee) then
+				self.placeOperands(callee)
+			else
+				self.keepEarly(callee)
+
+			for (i, arg) in args.indexed() {
+				match hir.exprs[arg].kind {
+					.Ref(place) if i == from && self.isPlaceKind(place) => self.placeOperands(place)
+					_ => self.keepEarly(arg)
+				}
+			}
+			return
+		}
 		if self.isPlaceKind(pointer) then
 			self.placeOperands(pointer)
 		else
@@ -300,16 +321,48 @@ extend Builder {
 	}
 
 	/// The place of an array's or slice's elements, and how many there are.
-	var fn elements(base: ExprId): (Place, Operand) = match self.kind(self.ty(base)) {
+	/// `settled` says that nothing runs between the reading of the length and
+	/// that of the elements which could change where they are.
+	var fn elements(base: ExprId, settled: bool): (Place, Operand) = match self.kind(
+		self.ty(base),
+	) {
 		.Array(len, ..) => (self.projectionBase(base), Builder::int(len, I64))
 		// A slice is a pointer and a length, and a block of slots is a pointer
-		// and how many it has.
+		// and how many it has. The two are read together: where an index, a
+		// bound or a loop's body could give the place another slice, they are
+		// copied first, so that the elements read are those the length was
+		// checked against.
 		.Slice(..) | .Slots(..) | .Str => {
-			val slice = self.place(base)
+			val held = self.place(base)
+			val fresh =
+				held.projections.isEmpty() && self.locals[held.local.index as i64].kind is .Temp
+			val slice = if settled || fresh then held else {
+				val copy = Place::of(self.temp(self.placeType(&held)))
+				self.assign(copy.clone(), .Use(.Copy(held)))
+				copy
+			}
 			val len = self.value(I64, .Use(.Copy(slice.project(.Field(1)))))
 			(slice, len)
 		}
 		_ => panic("elements of something that is not an array or slice")
+	}
+
+	/// The type of a place of the body being built.
+	fn placeType(place: &Place): Ty = {
+		var ty = self.locals[place.local.index as i64].ty
+		for projection in place.projections do
+			ty = projectTy(self.program, ty, projection)
+
+		return ty
+	}
+
+	/// Whether working out `id` writes nothing: a number, a variable, or
+	/// arithmetic of them.
+	fn changesNothing(id: ExprId): bool = match self.hir.exprs[id].kind {
+		.Int(..) | .LengthOf(..) | .Local(..) => true
+		.Field(base, ..) => self.changesNothing(base)
+		.Binary(lhs, rhs, ..) => self.changesNothing(lhs) && self.changesNothing(rhs)
+		_ => false
 	}
 
 	/// Panics when `lhs op rhs` holds, comparing as unsigned numbers so that a
@@ -480,25 +533,14 @@ extend Builder {
 				self.assign(dest.project(.Field(0)), .Use(pointer))
 				self.assign(dest.project(.Field(1)), .Use(length))
 			}
-			// The place of a call: its file and its function, each text and
-			// its length, its line and its column, which the code generator
-			// knows.
+			// The place of a call: its line and its column, and the numbers
+			// of its file's name and its function's in the program's table of
+			// names, which the code generator knows.
 			.Here => {
-				val parts: [(LocationPart, Projection, Option<Projection>); 6] = [
-					(.File, .Field(0), .Field(0)),
-					(.FileLength, .Field(0), .Field(1)),
-					(.Line, .Field(1), .None),
-					(.Column, .Field(2), .None),
-					(.Function, .Field(3), .Field(0)),
-					(.FunctionLength, .Field(3), .Field(1)),
-				]
-				for (part, field, inner) in parts {
-					var at = dest.project(field)
-					if inner is .Some(projection) then
-						at = at.project(projection)
-
+				val parts: [LocationPart; 4] = [.Line, .Column, .File, .Function]
+				for (field, part) in parts.indexed() {
 					val located = Const::Located(at: expr.span, part:, function: self.fnId)
-					self.assign(at, .Use(.Const(located)))
+					self.assign(dest.project(.Field(field as u32)), .Use(.Const(located)))
 				}
 			}
 			// A `str` literal: a pointer to its bytes, which are also
@@ -538,7 +580,7 @@ extend Builder {
 			// A closure or a `dyn` method that answers an aggregate writes it
 			// where it goes, as any call does.
 			.CallClosure(callee, args, codeTy) if aggregate => {
-				val closure = self.place(callee)
+				val closure = self.closurePlace(callee)
 				val code = self.value(codeTy, .Use(.Copy(closure.project(.Field(1)))))
 				val captures = Operand::Copy(closure.project(.Field(0)))
 				self.closureCall(code, captures, &args, expr.ty, dest)
@@ -613,10 +655,16 @@ extend Builder {
 	}
 
 	/// `[elem; count]`: evaluates `elem` once, into the first element, then
-	/// copies it into the rest.
+	/// copies it into the rest. One whose every byte is zero is zeroed at
+	/// once, as one `memset`, which a debug build would otherwise do an
+	/// element at a time, and an optimised one makes of the loop.
 	var fn arrayRepeat(elem: ExprId, count: u64, dest: Place) = {
 		if count == 0 {
 			self.expr(elem)
+			return
+		}
+		if self.zeroBytes(elem) {
+			self.push(.Zero(dest))
 			return
 		}
 		val first = dest.project(.ConstIndex(0))
@@ -650,6 +698,21 @@ extend Builder {
 		self.assign(Place::of(i), .Use(next))
 		self.terminate(.Goto(header))
 		self.switchTo(exit)
+	}
+}
+
+extend Builder {
+	/// Whether `elem` is written as a value whose every byte is zero: a zero,
+	/// `false`, `null`, a conversion of one, or an array of them. Working it
+	/// out does nothing else.
+	fn zeroBytes(elem: ExprId): bool = match self.hir.exprs[elem].kind {
+		.Int(value) => value == 0
+		.Float(value) => value.toBits() == 0
+		.Bool(value) => !value
+		.Null | .Zeroed => true
+		.Cast(inner, ..) => self.zeroBytes(inner)
+		.ArrayRepeat(elem: inner, ..) => self.zeroBytes(inner)
+		_ => false
 	}
 }
 

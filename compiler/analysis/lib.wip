@@ -164,6 +164,9 @@ struct Suppose {
 	empties: Option<FnId> = .None
 	/// Hints are worked out, which a check that supposes does not do.
 	hints: bool = true
+	/// The body is a closure's, checked for what it stores of what it
+	/// captured in what else it captured, for the body that makes it.
+	stores: bool = false
 }
 
 /// What a check of a body found: its diagnostics, the places it uses as
@@ -173,6 +176,10 @@ struct BodyChecked {
 	diagnostics: Vec<Diagnostic>
 	given: Vec<ExprId>
 	answered: SortedSet<Path>
+	/// Where the check collects them, each capture a closure's body stores
+	/// in another, by their fields, and whether what is stored refers into
+	/// the first's place.
+	stored: Vec<(i64, i64, bool)>
 }
 
 /// `checkBody`, supposing what `suppose` says.
@@ -250,10 +257,12 @@ fn checkBodyWith(
 		id:,
 		suppose:,
 		answered: SortedSet(),
+		stored: Vec(),
+		storedBy: Map(),
 	)
 	var state = State()
 	if checker.emptying is .Some(receiver) {
-		checker.receiverHolds = checker.holders([receiver])
+		checker.receiverHolds = checker.holdersOf([receiver])
 		checker.startEmptying(&var state)
 	}
 	// Where `from` says what the result borrows, what each parameter
@@ -288,7 +297,12 @@ fn checkBodyWith(
 	for id in checker.given do
 		given.push(id)
 
-	return BodyChecked(diagnostics: checker.diagnostics, given:, answered: checker.answered)
+	return BodyChecked(
+		diagnostics: checker.diagnostics,
+		given:,
+		answered: checker.answered,
+		stored: checker.stored,
+	)
 }
 
 /// The expression that answers a function's result: the value of its
@@ -308,7 +322,7 @@ fn deeper(base: &Option<Path>, proj: Proj): Option<Path> = match base {
 	.Some(path) => {
 		var further = path.clone()
 		further.projs.push(proj)
-		Option::Some(further)
+		further
 	}
 	.None => .None
 }
@@ -445,6 +459,13 @@ enum Proj {
 	/// changes it, so it is never stale, and a result may hold it only where
 	/// `from` names the parameter.
 	Lent
+	/// The environment of a lent closure made in the body, which lies in
+	/// its frame until it returns: what holds the closure borrows it, and
+	/// may not leave the function. Only the lambda that makes it changes
+	/// it, made again on a later pass of a loop around it. `env` is the
+	/// expression that makes it; the path's local is one the closure
+	/// captured, for messages.
+	Frame(env: ExprId)
 }
 
 /// A tracked place: a local and a path of projections into it.
@@ -558,7 +579,8 @@ view struct Checker {
 	/// The loops around the current point, innermost last.
 	loopExits: Vec<LoopExits>
 	/// The locals declared in each enclosing block, innermost last: what a
-	/// `@tailrec` function's jump would leave undropped.
+	/// `@tailrec` function's jump would leave undropped, and what a `break`
+	/// or a `continue` drops.
 	scopes: Vec<Vec<LocalId>>
 	/// What each parameter may lend the function's result, by its signature
 	/// and the interface's it implements.
@@ -600,12 +622,19 @@ view struct Checker {
 	/// The receiver, where the method says `empties`; and the locals that
 	/// may hold what it holds.
 	emptying: Option<LocalId>
-	receiverHolds: Map<LocalId, Set<LocalId>>
+	receiverHolds: Map<LocalId, Set<Source>>
 	/// The function whose body this is, and what its check supposes.
 	id: FnId
 	suppose: Suppose
 	/// Where the check collects them, the parts of what the body answers.
 	answered: SortedSet<Path>
+	/// Where the check collects them, each capture a closure's body stores
+	/// in another, by their fields, and whether what is stored refers into
+	/// the first's place.
+	stored: Vec<(i64, i64, bool)>
+	/// What each lambda made here stores of its captures in its captures, by
+	/// their fields, once its body has been checked for it.
+	storedBy: Map<FnId, Vec<(i64, i64, bool)>>
 }
 
 /// A place that must stay as it is for a while: borrowed by a reference
@@ -623,6 +652,10 @@ struct Borrow {
 	/// the `Vec`. A generator that holds the place may be moved, and the
 	/// elements stay where they are.
 	heap: bool
+	/// The places its pattern's bindings refer to, where it is a pattern's
+	/// or a loop's: a write through a binding that holds one of them would
+	/// replace what the binding refers to.
+	bound: Vec<Path> = Vec()
 }
 
 /// What holds a `Borrow`.
@@ -658,6 +691,12 @@ struct LoopExits {
 	/// How many blocks were open when the loop started: a jump runs the
 	/// `defer`s of the blocks inside it.
 	deferred: i64
+	/// How many scopes were open when the loop started: a jump drops the
+	/// locals of the blocks inside it.
+	scopes: i64
+	/// The environments of the lambdas written in the loop, which each pass
+	/// makes again in the same place.
+	envs: Vec<ExprId>
 	breaks: Option<State>
 	continues: Option<State>
 }
@@ -693,7 +732,9 @@ extend Checker {
 		.Deref(inner) | .Ref(inner) | .Move(inner) => self.display(inner)
 		.Index(base, ..) | .SubSlice(base, ..) => "\(self.display(base))[…]"
 		.Call(callee, ..) => "\(self.interner.resolve(self.program.fns[callee].name))(…)"
+		.CallValue(callee, ..) | .CallClosure(callee, ..) => "\(self.display(callee))(…)"
 		.Table(id: c) => self.interner.resolve(self.program.consts[c].name)
+		.CVariable(id: g) => self.interner.resolve(self.program.globals[g].name)
 		_ => "this value"
 	}
 

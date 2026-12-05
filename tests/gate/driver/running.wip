@@ -2,8 +2,10 @@
 // arguments, what `main` may take and answer, what a program reads, and how
 // it ends — the same, built for debugging or for use.
 
+import std::fs
 import std::path
-import std::process::{Command, Exit}
+import std::process::{Command, Connected, Exit}
+import std::time::{Duration, Instant}
 import check::{Gate, Ran, read, run, said, wrong, write}
 
 /// `wip run main.wip`, typed in the file's own directory, compiles that
@@ -47,6 +49,54 @@ fn entryIsWip(gate: &Gate, root: str): Option<String> = {
 	val text = gate.wip(root, ["check", "notes.txt"])
 	if text.exit != .Code(2) || !text.stderr.contains("`notes.txt` is not a `.wip` file") then
 		return wrong("`wip check notes.txt`", &text)
+
+	return .None
+}
+
+/// Each command refuses an option it does not take, whatever comes before
+/// or after it, as its help lists what it takes: `fmt` a build's, `fix`
+/// `fmt`'s layout, and `test` a build's but `--emit objects` and `-o`. The
+/// help of `test` lists those two, and that of `build` where a package and
+/// an app are written.
+fn optionsTheCommandTakes(gate: &Gate, root: str): Option<String> = {
+	write(root, "main.wip", "fn main() = {}\n")
+	for (typed, said) in [
+		("fmt --release main.wip", "`--release` is an option of `mir`, `build`, `test` and `run`"),
+		("fmt -I nowhere main.wip", "`--include` is an option of `build`, `test` and `run`"),
+		("fmt --emit bogus main.wip", "`--emit` is an option of `build` and `test`"),
+		("fix --width 80 --check main.wip", "`--width` is an option of `fmt`"),
+		("fix --check --width 80 main.wip", "`--width` is an option of `fmt`"),
+		(
+			"test --no-debug-info --header h.h --emit objects main.wip",
+			"`--no-debug-info` is an option of `build`",
+		),
+		("test --emit objects --header h.h main.wip", "`--header` is an option of `build`"),
+		("test --emit program main.wip", "`test` takes `--emit objects`"),
+		("test -o runner main.wip", "`test` takes `--output` with `--emit objects`"),
+	] {
+		val arguments = typed.split(" ").toVec()
+		val refused = gate.wip(root, &arguments)
+		if refused.exit != .Code(2) || !refused.stderr.contains(said) then
+			return wrong("`wip \(typed)`", &refused)
+	}
+	val formatted = gate.wip(root, ["fmt", "--check", "--threads", "2", "main.wip"])
+	if !formatted.exit.success() then
+		return wrong("`wip fmt --check --threads 2 main.wip`", &formatted)
+
+	val tests = gate.wip(root, ["test", "--help"])
+	if !tests.stdout.contains("--emit objects") || !tests.stdout.contains("-o, --output <OUTPUT>") {
+		return wrong("`wip test --help`", &tests)
+	}
+
+	val builds = gate.wip(root, ["build", "--help"])
+	if !builds.stdout.contains("a package's name, in its root") ||
+		!builds.stdout.contains("`.app`") {
+		return wrong("`wip build --help`", &builds)
+	}
+
+	val unknown = gate.wip(root, ["bogus"])
+	if !unknown.stderr.contains("`fix [programs]`, `lsp` and `help [command]`") then
+		return wrong("`wip bogus`", &unknown)
 
 	return .None
 }
@@ -98,17 +148,57 @@ fn runPassesArguments(gate: &Gate, root: str): Option<String> = {
 	return .None
 }
 
-/// A program that `wip build` refuses, saying each of `says`.
+/// A program that `wip build` refuses, saying each of `says`, and that
+/// `wip check` refuses as well, as an editor shows it.
 fn refusedSaying(gate: &Gate, root: str, program: str, says: &[str]): Option<String> = {
 	write(root, "main.wip", program)
-	val built = gate.wip(root, ["build", "--color", "never", "main.wip"])
-	if built.exit.success() then
-		return wrong("it was built", &built)
+	for command in ["build", "check"] {
+		val ran = gate.wip(root, [command, "--color", "never", "main.wip"])
+		if ran.exit.success() then
+			return wrong("`wip \(command)` accepted it", &ran)
 
-	for text in says do
-		if !built.stderr.contains(text) then
-			return wrong("it does not say \"\(text)\"", &built)
+		for text in says do
+			if !ran.stderr.contains(text) then
+				return wrong("`wip \(command)` does not say \"\(text)\"", &ran)
+	}
+	return .None
+}
 
+/// `wip check` asks for no `main` of what has none, a library or a module
+/// checked alone.
+fn libraryWithoutMain(gate: &Gate, root: str): Option<String> = {
+	write(root, "shapes.wip", "pub fn area(width: i64, height: i64): i64 = width * height\n")
+	val checked = gate.wip(root, ["check", "--color", "never", "shapes.wip"])
+	if !checked.exit.success() then
+		return wrong("`wip check shapes.wip`", &checked)
+
+	return .None
+}
+
+/// A `main` exported to C is C's own, which a library may export: `wip
+/// check` and a library's build accept it, and a program's build refuses
+/// it, since the program's start is the compiler's `main`.
+fn exportedMain(gate: &Gate, root: str): Option<String> = {
+	write(
+		root,
+		"entry.wip",
+		"@export(\"C\")\npub fn main(argc: i32): i32 = argc + 1\n\n@export(\"C\")\npub fn twice(x: i64): i64 = x * 2\n",
+	)
+	val checked = gate.wip(root, ["check", "--color", "never", "entry.wip"])
+	if !checked.exit.success() then
+		return wrong("`wip check entry.wip`", &checked)
+
+	val library = gate.wip(root, ["build", "entry.wip", "--emit", "static", "-o", "libentry.a"])
+	if !library.exit.success() then
+		return wrong("`wip build entry.wip --emit static`", &library)
+
+	val program = gate.wip(root, ["build", "--color", "never", "entry.wip"])
+	if program.exit.success() ||
+		!program.stderr.contains(
+			"[E0318] Error: a `main` exported to C is not the program's entry point",
+		) {
+		return wrong("`wip build entry.wip`", &program)
+	}
 	return .None
 }
 
@@ -128,6 +218,15 @@ fn mainTextError(
 ): Option<String> = refusedSaying(&gate, root, "struct Boom {\n    code: i64\n}\n\nfn main(): Result<void, Boom> = .Err(Boom(code: 1))\n", [
 	"[E0318] Error: `main`'s error type, `Boom`, cannot be written as text",
 	"write `extend Boom: Text`",
+])
+
+/// An error type that is text only where what it holds is, as `Vec<T>` is,
+/// is refused where what it holds is not.
+fn mainConditionalTextError(
+	gate: &Gate,
+	root: str,
+): Option<String> = refusedSaying(&gate, root, "struct Boom {\n    code: i64\n}\n\nfn main(): Result<void, Vec<Vec<Boom>>> = .Err([[Boom(code: 1)]])\n", [
+	"[E0318] Error: `main`'s error type, `Vec<Vec<Boom>>`, cannot be written as text",
 ])
 
 /// A `Result` `main` gives back nothing or an exit code, and nothing else.
@@ -207,17 +306,24 @@ fn readsEnvironment(gate: &Gate, root: str): Option<String> = {
 	return .None
 }
 
-/// A negative length stops the program before anything is allocated.
+/// A negative length stops the program before anything is allocated: a
+/// panic that says so, in a debug build and a release one.
 fn negativeBuffer(gate: &Gate, root: str): Option<String> = {
 	write(
 		root,
 		"main.wip",
 		"fn length(): i64 = 1 - 3\n\nfn main(): i64 = {\n    val xs = own [0; length()]\n    xs.len()\n}\n",
 	)
-	val ran = gate.wip(root, ["run", "main.wip"])
-	if ran.exit.success() || !ran.stdout.isEmpty() then
-		return wrong("a buffer of length -2 was allocated", &ran)
-
+	for profile in [Vec::of(["run"]), ["run", "--release"]] {
+		var args = profile.clone()
+		args.push("main.wip")
+		val ran = gate.wip(root, &args)
+		if ran.exit != .Code(101) ||
+			!ran.stdout.isEmpty() ||
+			!ran.stderr.contains("panicked: a buffer cannot have length -2") {
+			return wrong("`wip \(args.join(" "))` of a buffer of length -2", &ran)
+		}
+	}
 	return .None
 }
 
@@ -247,7 +353,7 @@ fn bufferTooLarge(gate: &Gate, root: str): Option<String> = {
 /// Allocations are counted only where something asks: a trace started part
 /// way numbers from its start, and a block made before it is freed without
 /// a word; the leak check, asked for, still counts every allocation, and a
-/// program that leaks ends with status 70.
+/// program that leaks ends with status 70, traced or not.
 fn allocationsCounted(gate: &Gate, root: str): Option<String> = {
 	write(
 		root,
@@ -274,6 +380,36 @@ fn allocationsCounted(gate: &Gate, root: str): Option<String> = {
 	val unchecked = run(gate.command(root, ["run", "main.wip"]).unset("WIP_CHECK_LEAKS"))
 	if !unchecked.exit.success() then
 		return wrong("`wip run main.wip`, not checking leaks", &unchecked)
+
+	// A trace started before the first allocation leaves the leak check
+	// as it was asked for.
+	write(
+		root,
+		"main.wip",
+		"import std::libc\n\nextern \"C\" {\n    fn wip_trace_allocs()\n}\n\nfn main() = {\n    wip_trace_allocs()\n    val kept = own 1\n    libc::exit(0)\n}\n",
+	)
+	val both = run(gate.command(root, ["run", "main.wip"]).env("WIP_CHECK_LEAKS", "1"))
+	if both.exit != .Code(70) ||
+		both.stdout != "alloc #1\n" ||
+		!both.stderr.contains("1 allocation was never freed") {
+		return wrong("`wip run main.wip`, tracing and checking leaks", &both)
+	}
+	return .None
+}
+
+/// An arena reset with a value alive says, in a debug build, where the
+/// value was made, from the function that made it out: the frames of the
+/// runtime that allocated it are passed over, on every system alike.
+fn arenaReportStartsAtTheMaker(gate: &Gate, root: str): Option<String> = {
+	write(
+		root,
+		"main.wip",
+		"import std::mem::{Arena, using}\n\nfn makeOne(value: i64): own<i64> = own value\n\nfn main() = {\n    var arena = Arena::of(4096)\n    val kept = using(&var arena, () => makeOne(7))\n    arena.reset()\n}\n",
+	)
+	val ran = gate.wip(root, ["run", "main.wip"])
+	val first = "the first of the 1 still alive was made\n  in makeOne (main.wip:3)\n"
+	if ran.exit.success() || !ran.stderr.startsWith(first) then
+		return wrong("`wip run main.wip` of an arena reset with a value alive", &ran)
 
 	return .None
 }
@@ -420,5 +556,196 @@ fn refusedWithoutClang(gate: &Gate, root: str, arguments: &[str]): Option<String
 		!ran.stderr.contains("`, which WIP_CLANG names, is not a clang 15 or newer") {
 		return wrong("`wip \(arguments.join(" "))`", &ran)
 	}
+	return .None
+}
+
+/// `wip run` builds a program again and runs it once more where it ends
+/// asking to, with the same arguments, handing it what it kept: the first
+/// run replaces its own source and asks; the second, built from the new
+/// source, says what it was handed. The first run is handed nothing,
+/// though `wip run` was, as one a program started with `wip run` is.
+fn runsAgainWhereAsked(gate: &Gate, root: str): Option<String> = {
+	write(
+		root,
+		"main.wip",
+		"import std::fs\nimport std::io\nimport std::rerun\n\nfn main(args: &[cstring]) = {\n    io::println(\"first, \\(args.len()) arguments, offered \\(rerun::offered()), kept \\(rerun::kept().isSome())\")\n    fs::writeFile(\"main.wip\", fs::readFile(\"next.txt\").unwrap()).unwrap()\n    rerun::now(\"what the first kept\")\n}\n",
+	)
+	write(
+		root,
+		"next.txt",
+		"import std::io\nimport std::rerun\n\nfn main(args: &[cstring]): i64 = {\n    io::println(\"again, \\(args.len()) arguments, kept \\(rerun::kept().unwrapOr(String()))\")\n    return 3\n}\n",
+	)
+	write(root, "handed.txt", "what wip run was handed")
+	val ran = run(
+		gate.command(root, ["run", "main.wip", "one"]).env(
+			"WIP_RERUN_KEPT",
+			path::join(root, "handed.txt"),
+		),
+	)
+	if ran.exit != .Code(3) ||
+		ran.stdout !=
+			"first, 2 arguments, offered true, kept false\nagain, 2 arguments, kept what the first kept\n" {
+		return wrong("`wip run main.wip one`, which asks to be run again", &ran)
+	}
+	return .None
+}
+
+/// `wip run` that builds a program again, where its build fails, waits for
+/// a change to build it once more, and a module the program lacks is one:
+/// the first run writes a source that imports a module not there yet and
+/// asks to be run again; the module's directory is made while `wip run`
+/// waits, and its file a moment later, and the program built from them
+/// runs. A write meanwhile in what a build writes, `target`, does not try
+/// it again.
+///
+/// What `wip run` says is read as it says it, its errors with its output,
+/// so that each step is taken once it has said it waits, however long the
+/// machine takes to get there. Where it does not wait, or waits too long,
+/// the program is written again without the module, which any wait sees,
+/// so that no `wip run` is left waiting.
+fn waitsForAModuleItLacks(gate: &Gate, root: str): Option<String> = {
+	write(
+		root,
+		"main.wip",
+		"import std::fs\nimport std::rerun\n\nfn main() = {\n    fs::writeFile(\"main.wip\", fs::readFile(\"next.txt\").unwrap()).unwrap()\n    rerun::now(\"\")\n}\n",
+	)
+	write(root, "next.txt", "import extra\n\nfn main(): i64 = extra::three()\n")
+	fs::makeDirs(path::join(root, "target/debug")).unwrap()
+	val .Ok(var running) = errorsWithOutput(&gate, root, ["run", "main.wip"]).connect() else {
+		return .Some("`wip run main.wip` cannot be started")
+	}
+	var said = String()
+	val failed = waitsAndGoesOn(root, &var running, &var said).map((why) => why.toString())
+	if failed.isSome() then
+		write(root, "main.wip", "fn main() = {}\n")
+
+	// What is left of what it says, once it has been given what ends it,
+	// and how it ends.
+	if hears(&var running, &var said, .None, Duration::seconds(60)) != .Ended then
+		running.kill()
+
+	val ended = running.wait()
+	if failed is .Some(why) then
+		return .Some("`wip run main.wip` \(why):\n\(said)")
+
+	if ended != .Code(3) then
+		return .Some("`wip run main.wip`, given its module while it waited, \(ended):\n\(said)")
+
+	return .None
+}
+
+/// The steps of `waitsForAModuleItLacks`, each taken once `wip run` has
+/// said what comes before it, which `said` gathers: what went wrong, where
+/// anything did.
+fn waitsAndGoesOn(root: str, running: &var Connected, said: &var String): Option<str> = {
+	val waits = "waiting for a file of the program to change"
+	if hears(&var running, &var said, waits, Duration::seconds(120)) != .Said then
+		return "did not wait for a change once the program's source lacked its module"
+
+	if !said.contains("cannot find module") then
+		return "waited, though it found the module it lacked"
+
+	// A build tried again by news of a change the system gave late, which
+	// comes within a moment.
+	var heard = Heard::Said
+	while heard == .Said do
+		heard = hears(&var running, &var said, waits, Duration::seconds(2))
+
+	if heard == .Ended then
+		return "ended while it waited"
+
+	// What a build writes, in `target`, is not waited on: a write there
+	// would build it again, and fail again.
+	val before = said.len()
+	for i in 0..3 {
+		write(root, "target/debug/out.txt", "\(i)\n")
+		hears(&var running, &var said, waits, Duration::seconds(1))
+	}
+	if said.len() != before then
+		return "built the program again when a build's directory was written"
+
+	fs::makeDirs(path::join(root, "extra")).unwrap()
+	hears(&var running, &var said, waits, Duration::seconds(1))
+	write(root, "extra/extra.wip", "pub fn three(): i64 = 3\n")
+	if hears(&var running, &var said, .None, Duration::seconds(60)) != .Ended then
+		return "did not build again once the module it lacked was written"
+
+	return .None
+}
+
+/// What a program was heard to say, read as it says it.
+enum Heard {
+	/// A line that holds what was listened for.
+	Said
+	/// Its output ended.
+	Ended
+	/// Neither, in the time given.
+	Quiet
+}
+
+/// `wip` with `arguments`, run in `directory`, with its standard error
+/// written where its standard output is, by the system's shell, so that
+/// the two are read as one, in the order it wrote them.
+fn errorsWithOutput(gate: &Gate, directory: str, arguments: &[str]): Command = {
+	val words = arguments.join(" ")
+	if TARGET_OS == "windows" {
+		val script = path::join(directory, "errors-with-output.cmd")
+		fs::writeFile(&script, "@\"\(gate.program)\" \(words) 2>&1\r\n").unwrap()
+		return Command::of(script).directory(directory)
+	}
+	val script = "exec \"$0\" \(words) 2>&1"
+	return Command::of("sh").args(["-c", script.toStr(), gate.program.toStr()]).directory(directory)
+}
+
+/// What the program says within `within`: a line that holds `text`,
+/// where there is a text listened for, or the end of its output; each line
+/// it says gathered in `said`, those before it too.
+fn hears(running: &var Connected, said: &var String, text: Option<str>, within: Duration): Heard = {
+	val start = Instant::now()
+	var line = String()
+	var heard = Heard::Quiet
+	while start.elapsed() < within {
+		running.output().setTimeout(within - start.elapsed())
+		match running.output().readLine(&var line) {
+			.Ok(true) => {
+				said.push(&line)
+				said.push("\n")
+				if text is .Some(listened) && line.contains(listened) then
+					return .Said
+
+				line.clear()
+			}
+			.Err(.WouldBlock) => {}
+			.Ok(false) | .Err(..) => {
+				heard = .Ended
+				break
+			}
+		}
+	}
+	said.push(&line)
+	return heard
+}
+
+/// A program says whether its build is a debug one or a release one, by
+/// constants the compiler sets from `--release`, which a build cannot set
+/// otherwise; and a branch on one is a constant's.
+fn saysItsKindOfBuild(gate: &Gate, root: str): Option<String> = {
+	write(
+		root,
+		"main.wip",
+		"import std::io\n\nfn main() = {\n    io::println(\"debug \\(DEBUG_BUILD), release \\(RELEASE_BUILD)\")\n    if RELEASE_BUILD then io::println(\"optimised\") else io::println(\"for debugging\")\n}\n",
+	)
+	val debug = gate.wip(root, ["run", "main.wip"])
+	if !debug.exit.success() || debug.stdout != "debug true, release false\nfor debugging\n" then
+		return wrong("`wip run main.wip`", &debug)
+
+	val release = gate.wip(root, ["run", "--release", "main.wip"])
+	if !release.exit.success() || release.stdout != "debug false, release true\noptimised\n" then
+		return wrong("`wip run --release main.wip`", &release)
+
+	val forced = gate.wip(root, ["run", "--define", "DEBUG_BUILD=false", "main.wip"])
+	if forced.exit != .Code(2) || !forced.stderr.contains("is the compiler's to set") then
+		return wrong("`wip run --define DEBUG_BUILD=false main.wip`", &forced)
+
 	return .None
 }

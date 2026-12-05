@@ -2,8 +2,11 @@
 //
 // An argument is among a result's roots only where its type can hold what the
 // result refers to: a `&T` in the result refers to `T`, a `str` or a
-// `cstring` to a text's bytes, `u8`, and a C struct's `ptr<T>` field to `T`. A `cstring` parameter holds its bytes as
-// its own, so what C answers borrows none of what it is given. A reference
+// `cstring` to a text's bytes, `u8`, and a C struct's `ptr<T>` field to `T`. A `cstring` parameter of C's
+// holds its bytes as its own, so what C answers borrows none of what it is
+// given; one a function in Wip is given by value borrows them, as a `str`
+// does, since a C string the program made points into the text it was made
+// from, which the call does not end. A reference
 // argument whose pointee holds that as its own — through fields, variants,
 // elements, `own` and owned buffers — lends its place; an argument that
 // reaches it through a borrow lends what it borrows. A type parameter holds
@@ -25,12 +28,15 @@ struct Lends {
 	place: bool = false
 	/// What the argument borrows: a `str`'s bytes, a view's roots.
 	borrows: bool = false
+	/// What it lends may be a lent closure itself, which the result keeps,
+	/// and with it the closure's environment: the result can hold one.
+	closures: bool = false
 }
 
 extend Lends {
 	/// Both: what an argument lends whose parameter is not known, a function
 	/// value's, or one past a variadic function's parameters.
-	static fn all(): Lends = Lends(place: true, borrows: true)
+	static fn all(): Lends = Lends(place: true, borrows: true, closures: true)
 
 	/// Whether it lends nothing.
 	fn isNothing(): bool = !self.place && !self.borrows
@@ -65,6 +71,11 @@ struct Holds {
 view struct Signature {
 	program: &Program
 	generics: &[GenericParamDef]
+	/// A C string's bytes are borrowed, as a `str`'s are: the function is
+	/// written in Wip, and a C string it is given by value may point into a
+	/// text the caller owns. One it reaches through a reference lies where
+	/// that points, as `main`'s `args` do.
+	cBorrows: bool
 }
 
 /// Where a type is read from an interface's method, how the method's type
@@ -212,8 +223,10 @@ extend Signature {
 			// A C string's bytes are C's, and no owner of theirs is known, so
 			// what `toStr()` reads of one is taken to lie where the C string
 			// does: what is read from `main`'s `args: &[cstring]` borrows
-			// `args`, which a caller keeps while it is used.
-			.Cstring => self.holds(U8, borrowed, &noEnv, &var holds, &var seen)
+			// `args`, which a caller keeps while it is used. One a function
+			// in Wip is given by value may be made from a `String`, whose
+			// bytes it borrows.
+			.Cstring => self.holds(U8, borrowed || self.cBorrows, &noEnv, &var holds, &var seen)
 			.Ref(inner, ..) => self.holds(inner, true, &env, &var holds, &var seen)
 			.Struct(..) => {
 				for field in self.program.fieldTys(ty) do
@@ -237,7 +250,7 @@ extend Signature {
 			// A closure may hold anything it captured, but what it is passed
 			// to has of that only what calling it gives back; a `dyn` is a
 			// value of any type.
-			.Fn(params, ret) => { if self.givesBack(params, ret, &env) then holds.any = true }
+			.Fn(params, ret, ..) => { if self.givesBack(params, ret, &env) then holds.any = true }
 			.Dyn(..) => holds.any = true
 			_ => {}
 		}
@@ -333,7 +346,12 @@ extend Signature {
 		}
 		var holds = Holds()
 		var seen: Set<(Ty, bool, Env)> = Set()
-		self.holds(content, false, &noEnv, &var holds, &var seen)
+		val reading = Signature(
+			program: self.program,
+			generics: self.generics,
+			cBorrows: self.cBorrows && !isRef,
+		)
+		reading.holds(content, false, &noEnv, &var holds, &var seen)
 		if holds.any then
 			return Lends(place: isRef, borrows: true)
 
@@ -357,18 +375,23 @@ fn meets(targets: &Set<Ty>, held: &Set<Ty>): bool = {
 }
 
 /// What each of `params` lends to a value of type `to`, in a signature
-/// written with `generics`.
-fn lendsTo(program: &Program, generics: &[GenericParamDef], params: &[Ty], to: Ty): Vec<Lends> = {
+/// written with `generics`, of `def`.
+fn lendsTo(program: &Program, def: &FnDef, params: &[Ty], to: Ty): Vec<Lends> = {
 	val noEnv: Env = .None
-	val signature = Signature(program: &program, generics: &generics)
+	val signature = Signature(program: &program, generics: &def.generics, cBorrows: !def.isExtern)
 	var refers = Refers()
 	var seen: Set<(Ty, Env)> = Set()
 	signature.refers(to, &noEnv, &var refers, &var seen)
 	signature.throughFunctions(&params, &var refers)
+	// A value that may refer to anything, or that holds a type parameter's,
+	// may be a lent closure, or hold one.
+	val closures = refers.any || !refers.values.isEmpty()
 	var lends: Vec<Lends> = Vec()
-	for param in params do
-		lends.push(signature.lends(&refers, param))
-
+	for param in params {
+		var lent = signature.lends(&refers, param)
+		lent.closures = closures
+		lends.push(lent)
+	}
 	return lends
 }
 
@@ -433,7 +456,7 @@ extend Signature {
 			return
 
 		match self.program.types.kind(ty) {
-			.Fn(params, ret) => out.push((params, ret))
+			.Fn(params, ret, ..) => out.push((params, ret))
 			.Ref(inner: e, ..) | .Own(inner: e) => self.functionsIn(e, &var out, &var seen)
 			_ => {}
 		}
@@ -453,11 +476,25 @@ fn signatureLends(program: &Program, def: &FnDef): Vec<Lends> = {
 	for p in def.params do
 		params.push(p.ty)
 
-	var lends = lendsTo(&program, &def.generics, &params, def.ret)
+	var lends = lendsTo(&program, &def, &params, def.ret)
 	// A value's bytes lie where the value does, which its type, any `T`,
 	// does not say of `u8`.
 	if def.intrinsic is .Some(.ValueBytes) && !lends.isEmpty() then
 		lends[0] = Lends::all()
+
+	// A lambda is called only as a function value, whose call takes its
+	// result to borrow all of every argument, whatever the types say: so
+	// its result may point into any reference it is given, though never
+	// into what it captured, which no call is given.
+	if def.isLambda {
+		for (i, param) in def.params.indexed() {
+			val .Ref(inner, ..) = program.types.kind(param.ty) else continue
+			val env =
+				i == 0 && program.types.kind(inner) is .Struct(id, ..) && program.structs[id].isEnv
+			if !env then
+				lends[i] = Lends::all()
+		}
+	}
 
 	// `from` narrows it to what it names: a parameter named alone lends its
 	// place and what it borrows, one whose field is named what it borrows

@@ -177,7 +177,10 @@ code. Past the check, each change goes through three stages more:
   signature around it, its definition, its references, a rename and the
   fixes there, and of the whole file for its symbols, its hints and its
   layout. It must answer each — an error is an answer — and go on; a server
-  that ends or hangs is a finding, and another takes its place.
+  that ends or hangs is a finding, and another takes its place. A request
+  follows each file closed, so that a server that ends as it closes one is
+  that file's finding; and one that does not start, does not answer
+  `shutdown` or does not end after `exit` is ended, and is a finding too.
 
 A stage's finding is made smaller by trying that stage again, but the
 server's, which is kept as it was found: a line left out would move the
@@ -227,7 +230,10 @@ machine's. A constant that panics while the program is compiled is a case
 of its own: both calls must panic, in both builds, saying the same. A case
 the checker refuses — a shift by a constant past its width, a constant
 cast that does not fit — was the generator's mistake, and is counted by
-its code and left out.
+its code and left out. A check that crashes, or refuses with no error
+named, is a finding of its own, its round's program kept whole in
+`engines-SEED/`; a round the checker refuses every case of, or never
+stops refusing, compares nothing, and the run stops with status 2.
 
 A finding is kept once for each kind and type in
 `target/fuzz/findings/engines-SEED-CASE/`: the program of its case alone,

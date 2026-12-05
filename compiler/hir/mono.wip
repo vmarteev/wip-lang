@@ -9,11 +9,13 @@
 import std::collections::{Map, Set}
 import syntax::{
 	Diagnostic,
+	FN_VALUE_REF,
 	INSTANTIATION_DEPTH,
 	Interner,
 	NOT_PLAIN_BYTES,
 	OPAQUE_VALUE,
 	Span,
+	VALUE_TOO_LARGE,
 	Symbol
 }
 
@@ -55,16 +57,35 @@ struct Instances {
 	/// Where each instance was first called or named, for a message about
 	/// what it does with its type arguments.
 	origins: Map<FnId, Span> = Map()
+	/// The first generic function an instance more than `MAX_INSTANCE_DEPTH`
+	/// deep was asked of: an endless series, reported once the walk is done.
+	/// What the series makes on the way is asked too deep as well, and says
+	/// nothing more.
+	endless: Option<FnId> = .None
 }
 
 extend Instances {
 	/// The instance of `generic` for `args` in `module`, made where it is new,
-	/// and then walked in its turn.
-	var fn of(program: &var Program, generic: FnId, args: TyList, module: u32, depth: u32): FnId = {
+	/// and then walked in its turn: nothing where it would be more than
+	/// `MAX_INSTANCE_DEPTH` deep, whether a call, a drop, a table of methods
+	/// or a closure asks for it.
+	var fn of(
+		program: &var Program,
+		generic: FnId,
+		args: TyList,
+		module: u32,
+		depth: u32,
+	): Option<FnId> = {
 		val key = (generic, args, module)
 		if self.made.get(&key) is .Some(instance) then
 			return instance
 
+		if depth >= MAX_INSTANCE_DEPTH {
+			if self.endless.isNone() then
+				self.endless = generic
+
+			return .None
+		}
 		val instance = makeInstance(&var program, generic, args, module)
 		self.made.put(key, instance)
 		self.work.push((instance, depth + 1))
@@ -110,9 +131,15 @@ fn makeInstances(program: &var Program, interner: &Interner): Vec<Diagnostic> = 
 
 		val args = program.templateChecks[index].typeArgs
 		val module = program.templateChecks[index].module
-		program.templateChecks[index].refusal = instances.of(&var program, refusal, args, module, 0)
+		// The first instance made, so never too deep.
+		program.templateChecks[index].refusal = instances.of(
+			&var program,
+			refusal,
+			args,
+			module,
+			0,
+		).unwrap()
 	}
-	var reported: Set<FnId> = Set()
 	// The signature asserts made, by the generic's assert and its type
 	// arguments.
 	var asserted: Set<(FnId, TyList)> = Set()
@@ -127,7 +154,15 @@ fn makeInstances(program: &var Program, interner: &Interner): Vec<Diagnostic> = 
 	// The types whose bytes were asked for and are not all their values',
 	// reported once each; and the layouts that say where their gaps are.
 	var bytesReported: Set<Ty> = Set()
+	// The instances that take an owned closure's code out of it, reported
+	// once each.
+	var unboxedReported: Set<FnId> = Set()
 	var layouts = Layouts::new()
+	// Whether each type is larger than a value may be, worked out once; and
+	// those reported, once each.
+	var oversized: Map<Ty, bool> = Map()
+	var oversizedReported: Set<Ty> = Set()
+	var largeInstances: Vec<Diagnostic> = Vec()
 	// The types whose parts were walked for drops, in any body: a drop found
 	// in one was made then, so a type is walked once.
 	var walked: Set<Ty> = Set()
@@ -157,6 +192,27 @@ fn makeInstances(program: &var Program, interner: &Interner): Vec<Diagnostic> = 
 			&var opaqueHeld,
 			&var diagnostics,
 		)
+		// What an instance holds too large is said once the walk is done,
+		// unless the instances never end: then their types grow without end
+		// too, and say nothing more.
+		var tooLarge: Vec<Diagnostic> = Vec()
+		oversizedValues(
+			&var program,
+			id,
+			&body,
+			&args,
+			origin,
+			&interner,
+			&var layouts,
+			&var oversized,
+			&var oversizedReported,
+			&var tooLarge,
+		)
+		if args.isEmpty() then
+			diagnostics.append(tooLarge)
+		else
+			largeInstances.append(tooLarge)
+
 		// The tables of methods this body needs, with every method concrete.
 		// An owned `dyn`'s table is the same methods, with the drop of the
 		// `own` after them, which the drops below make.
@@ -209,7 +265,11 @@ fn makeInstances(program: &var Program, interner: &Interner): Vec<Diagnostic> = 
 					continue
 				}
 				val list = program.types.internList(&methodArgs)
-				concrete.push(instances.of(&var program, implementation, list, module, depth))
+				concrete.push(
+					instances.of(&var program, implementation, list, module, depth).unwrapOr(
+						implementation,
+					),
+				)
 			}
 			program.vtables.push(VTableDef(interfaceId:, ty:, methods: concrete))
 		}
@@ -229,8 +289,11 @@ fn makeInstances(program: &var Program, interner: &Interner): Vec<Diagnostic> = 
 			if kind is .Closure(id: code, env) {
 				if !program.fns[code].generics.isEmpty() && !args.isEmpty() {
 					val concrete = program.types.internList(&args)
-					val instance = instances.of(&var program, code, concrete, module, depth)
-					body.exprs[at].kind = .Closure(id: instance, env:)
+					if instances.of(&var program, code, concrete, module, depth) is .Some(
+						instance,
+					) {
+						body.exprs[at].kind = .Closure(id: instance, env:)
+					}
 				}
 				continue
 			}
@@ -277,8 +340,10 @@ fn makeInstances(program: &var Program, interner: &Interner): Vec<Diagnostic> = 
 				if refs > 0 then
 					readThrough.push((at, callee, refs))
 
-				if program.types.kind(tys[0]) is .Array(elem, ..) then
+				if program.types.kind(tys[0]) is .Array(elem, ..) &&
+					answeredBySlice(&program, tys[0], implementation) {
 					lentAsSlices.push((at, callee, elem))
+				}
 
 				callee = implementation
 				concrete = program.types.internList(&rest)
@@ -289,26 +354,20 @@ fn makeInstances(program: &var Program, interner: &Interner): Vec<Diagnostic> = 
 			}
 			val key = (callee, concrete, module)
 			var instance: FnId = callee
-			when {
-				instances.made.get(&key) is .Some(found) => instance = found
-				depth >= MAX_INSTANCE_DEPTH => {
-					if reported.add(callee) {
-						val generic = &program.fns[callee]
-						val name = interner.resolve(generic.name)
-						diagnostics.push(
-							Diagnostic::error(
-								INSTANTIATION_DEPTH,
-								"the instances of `\(name)` never end",
-								generic.nameSpan,
-								"each instance calls a larger one",
-							).withNote("instances made from instances more than \(MAX_INSTANCE_DEPTH) deep are taken to be an endless series"),
-						)
+			match instances.made.get(&key) {
+				.Some(found) => instance = found
+				.None => {
+					val .Some(made) = instances.of(
+						&var program,
+						callee,
+						concrete,
+						module,
+						depth,
+					) else {
+						body.exprs[at].kind = withCallee(kind, callee, typeArgs)
+						continue
 					}
-					body.exprs[at].kind = withCallee(kind, callee, typeArgs)
-					continue
-				}
-				else => {
-					instance = instances.of(&var program, callee, concrete, module, depth)
+					instance = made
 					// What an instance makes is made where it was.
 					val made: Span = match instances.origins.get(&id) {
 						.Some(span) => span
@@ -323,7 +382,15 @@ fn makeInstances(program: &var Program, interner: &Interner): Vec<Diagnostic> = 
 						if !asserted.add((assertion, concrete)) then
 							continue
 
-						val checked = instances.of(&var program, assertion, concrete, module, depth)
+						val .Some(checked) = instances.of(
+							&var program,
+							assertion,
+							concrete,
+							module,
+							depth,
+						) else {
+							continue
+						}
 						val direct = body.exprs[at].span
 						program.instanceAsserts.push(InstanceAssert(
 							assertion: checked,
@@ -331,6 +398,26 @@ fn makeInstances(program: &var Program, interner: &Interner): Vec<Diagnostic> = 
 							through: if direct == made then .None else direct,
 						))
 					}
+				}
+			}
+			// An owned closure's code taken out of it, in an instance whose type
+			// argument is the closure's function type: generic code that
+			// unboxes an `own<T>` could hand the code out past what the closure
+			// captured. A call outside generic code is refused where it is
+			// written.
+			if program.fns[callee].intrinsic is .Some(.OwnUnbox) &&
+				!args.isEmpty() &&
+				program.types.isGeneric(program.types.list(typeArgs)[0]) {
+				val held = program.types.list(concrete)[0]
+				if program.types.kind(held) is .Fn(..) && unboxedReported.add(id) {
+					val code = program.tyName(held, &interner)
+					var diagnostic = Diagnostic::error(FN_VALUE_REF, "a closure cannot be handed to generic code as a reference to a value", body.exprs[at].span, "takes the code out of an owned closure, `\(code)`").withNote("a closure lives only as long as what it captured, and `unbox` takes the code out of the `own<\(code)>` as a value, which would outlive that").withHelp(
+						"take it as a closure parameter, `f: &() => R`, or pass what it computes",
+					)
+					if instances.origins.get(&id) is .Some(origin) then
+						diagnostic = diagnostic.withSecondary(origin, "`\(program.fnName(id, &interner))` is made here")
+
+					diagnostics.push(diagnostic)
 				}
 			}
 			// What C lays out has no size Wip knows to answer.
@@ -384,6 +471,23 @@ fn makeInstances(program: &var Program, interner: &Interner): Vec<Diagnostic> = 
 
 		program.fns[id].body = body
 	}
+	// A generic function whose instances make larger ones without end, by a
+	// call, a drop, a table of methods or a closure: once, where it is
+	// declared.
+	if instances.endless is .Some(generic) {
+		val def = &program.fns[generic]
+		val name = interner.resolve(def.name)
+		diagnostics.push(
+			Diagnostic::error(
+				INSTANTIATION_DEPTH,
+				"the instances of `\(name)` never end",
+				def.nameSpan,
+				"each instance calls a larger one",
+			).withNote("instances made from instances more than \(MAX_INSTANCE_DEPTH) deep are taken to be an endless series"),
+		)
+	} else
+		diagnostics.append(largeInstances)
+
 	// Runaway instances leave runaway types behind, which say nothing more.
 	if diagnostics.isEmpty() then
 		completeTypes(&var program, start, &interner, &var diagnostics)
@@ -417,7 +521,10 @@ fn instanceDrop(
 
 		val next =
 			if list == TyList::empty() then generator.next
-			else instances.of(&var program, generator.next, list, module, depth)
+			else match instances.of(&var program, generator.next, list, module, depth) {
+				.Some(made) => made
+				.None => return
+			}
 		program.generatorNext.put(ty, next)
 		return
 	}
@@ -433,11 +540,13 @@ fn instanceDrop(
 	]) else {
 		return
 	}
-	val concrete = if methodArgs.isEmpty() then implementation else {
-		val list = program.types.internList(&methodArgs)
-		instances.of(&var program, implementation, list, module, depth)
+	if methodArgs.isEmpty() {
+		program.dropFns.put(ty, implementation)
+		return
 	}
-	program.dropFns.put(ty, concrete)
+	val list = program.types.internList(&methodArgs)
+	if instances.of(&var program, implementation, list, module, depth) is .Some(concrete) then
+		program.dropFns.put(ty, concrete)
 }
 
 /// Every type inside `ty` that cleans up after itself, including `ty`, but
@@ -684,6 +793,15 @@ fn implementationOf(
 	return (found, methodArgs)
 }
 
+/// Whether an array's call of `method`, which `implementationOf` answered
+/// with `found`, goes to its slice's own method, which takes each `&Self`
+/// as a slice: not where the array's own `extend [T; N]` answered, nor the
+/// interface's own default, which is made for the array.
+fn answeredBySlice(program: &Program, selfTy: Ty, found: FnId): bool =
+	program.types.kind(selfTy) is .Array(..) &&
+	program.fns[found].interfaceId.isNone() &&
+	program.fns[found].owner == TypeDef::Builtin(.Slice)
+
 /// The prelude's `exitCode` or `exitVoid`, and the error type to make it for,
 /// when `main` returns a `Result` whose error can be written as text. A
 /// `main` that is wrong in some other way is reported by `checkMain`, which
@@ -698,7 +816,7 @@ fn entryReport(program: &Program, interner: &Interner): Option<(FnId, Ty)> = {
 	val value = list[0]
 	val error = list[1]
 	val text = program.preludeItems.interfaceOf(.Text)?
-	if !program.implements(error, text) then
+	if !program.implementsWhere(error, text) then
 		return .None
 
 	if value == I64 {
@@ -791,6 +909,93 @@ fn opaqueValues(
 		diagnostics.push(opaqueValue(&program, opaque, what, span, made, &interner))
 		if instance then
 			return
+	}
+}
+
+/// Each value of `id`'s body, a variable or what an expression makes, of a
+/// type larger than a value may be: reported once for each type, where the
+/// first is, and in an instance with where the instance was made, since its
+/// type arguments make it so. A layout's size is 32 bits.
+fn oversizedValues(
+	program: &var Program,
+	id: FnId,
+	body: &Body,
+	args: &[Ty],
+	origin: Option<Span>,
+	interner: &Interner,
+	layouts: &var Layouts,
+	known: &var Map<Ty, bool>,
+	reported: &var Set<Ty>,
+	diagnostics: &var Vec<Diagnostic>,
+) = {
+	var values: Vec<(Ty, Span)> = [
+		for local in body.locals do
+			yield (local.ty, local.span)
+	]
+	for expr in body.exprs do
+		values.push((expr.ty, expr.span))
+
+	// A type whose size is asked for, as `c::sizeOf<Big>()` asks, has no
+	// size to answer either, though no value of it is made: what is asked
+	// of it, after the values.
+	var asked: Vec<str> = Vec()
+	for expr in body.exprs {
+		val .Call(callee: c, typeArgs: t, ..) = expr.kind else continue
+		val what = match program.fns[c].intrinsic {
+			.Some(.SizeOf) => "its size is asked for here"
+			.Some(.AlignOf) => "its alignment is asked for here"
+			.Some(.OffsetOf) => "a field's offset in it is asked for here"
+			.Some(.FieldsOf) => "its fields are asked for here"
+			_ => continue
+		}
+		for ty in program.types.list(t) {
+			values.push((ty, expr.span))
+			asked.push(what)
+		}
+	}
+	val firstAsked = values.len() - asked.len()
+	for index in 0..values.len() {
+		val (written, span) = values[index]
+		val ty = if args.isEmpty() then written else program.types.subst(written, &args)
+		if program.types.isGeneric(ty) then
+			continue
+
+		val over = match known.get(&ty) {
+			.Some(found) => found
+			.None => {
+				// A type only named, as one whose size is asked for, may have
+				// fields no value has made yet.
+				if index >= firstAsked && !completeType(&var program, ty) then
+					continue
+
+				layouts.oversized = false
+				layouts.of(&program, ty)
+				known.put(ty, layouts.oversized)
+				layouts.oversized
+			}
+		}
+		if !over || !reported.add(ty) then
+			continue
+
+		val name = program.tyName(ty, &interner)
+		val sized = index >= firstAsked
+		var diagnostic = Diagnostic::error(
+			VALUE_TOO_LARGE,
+			if sized then "`\(name)` is larger than 4 GiB, the most a value may be"
+			else "a value of `\(name)` is larger than 4 GiB, the most a value may be",
+			span,
+			if sized then asked[index - firstAsked] else "too large",
+		).withNote(
+			"a value's size is 32 bits; what is larger is kept on the heap, as a `Vec`'s elements are",
+		).withHelp(
+			if program.types.kind(ty) is .Array(..) then
+				"keep its elements in a `Vec`, made with `Vec::filled(count, value)`"
+			else "keep what is large in it in a `Vec`, whose elements are on the heap",
+		)
+		if origin is .Some(at) then
+			diagnostic = diagnostic.withSecondary(at, "`\(program.fnName(id, &interner))` is made here")
+
+		diagnostics.push(diagnostic)
 	}
 }
 

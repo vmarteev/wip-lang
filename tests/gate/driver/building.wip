@@ -6,7 +6,7 @@ import std::fs
 import std::io
 import std::path
 import std::process::{Command}
-import check::{Gate, isFile, listed, read, run, said, wrong, write}
+import check::{Gate, Ran, isFile, listed, read, run, said, wrong, write}
 
 /// A C compiler that writes down how it was called, to `calls.txt` under
 /// `root`, a line a call, and then calls the real one: `$CC`, or `cc`, or
@@ -42,7 +42,9 @@ fn literal(text: str): String = "\"\(text.replace("\\", by: "\\\\").replace("\""
 /// `--sanitize address`, on `run`, in a debug build and a release one: a
 /// program that reads a variable through a pointer after the block it was
 /// declared in ended is stopped where it reads, by the sanitizer, which
-/// names what it found and whose slot it is; one that reads only what is
+/// names what it found and whose slot it is — at a place the optimiser
+/// cannot know, which a release build would otherwise read as what was
+/// written there, once the calls between are inlined; one that reads only what is
 /// alive runs as it would — among it a `match` arm's value read from what
 /// its pattern bound, and a binding each of an arm's alternatives makes. A
 /// sanitizer that is not one is refused; Windows on arm64, which has no
@@ -51,7 +53,7 @@ fn sanitized(gate: &Gate, root: str): Option<String> = {
 	write(
 		root,
 		"dead/main.wip",
-		"import std::c\nimport std::io\n\nfn main() = {\n    var kept: ptr<i64> = null\n    {\n        val inner: [i64; 1] = [42]\n        kept = c::pointerTo(&inner)\n        io::println(\"inside \\(kept[0])\")\n    }\n    io::println(\"after \\(kept[0])\")\n}\n",
+		"import std::c\nimport std::io\n\nfn main(args: &[cstring]) = {\n    // Where it reads, which the optimiser cannot know: 0.\n    val at = args.len() - 1\n    var kept: ptr<i64> = null\n    {\n        val inner: [i64; 1] = [42]\n        kept = c::pointerTo(&inner)\n        io::println(\"inside \\(kept[at])\")\n    }\n    io::println(\"after \\(kept[at])\")\n}\n",
 	)
 	write(
 		root,
@@ -280,7 +282,7 @@ fn releaseOptimizes(gate: &Gate, root: str): Option<String> = {
 		return wrong("`wip run main.wip`", &debug)
 
 	val debugCalls = compiled()
-	if !debugCalls.contains("-O0") || !debugCalls.contains("-g") then
+	if !passes(debugCalls, "-O0") || !passes(debugCalls, "-g") then
 		return .Some("a debug build compiled C so: \(debugCalls)")
 
 	val release = withCc(["run", "--release", "main.wip"])
@@ -288,7 +290,7 @@ fn releaseOptimizes(gate: &Gate, root: str): Option<String> = {
 		return wrong("`wip run --release main.wip`", &release)
 
 	val releaseCalls = compiled()
-	if !releaseCalls.contains("-O2") || !releaseCalls.contains("-g") then
+	if !passes(releaseCalls, "-O2") || !passes(releaseCalls, "-g") then
 		return .Some("a release build compiled C so: \(releaseCalls)")
 
 	val built = withCc(["build", "--release", "main.wip", "-o", "doubled"])
@@ -304,6 +306,16 @@ fn releaseOptimizes(gate: &Gate, root: str): Option<String> = {
 		return wrong("`wip test --release main.wip`", &tested)
 
 	return .None
+}
+
+/// Whether one of the calls `calls` writes down, a line each, passes the
+/// option `option`: a whole word of it, not a part of a path that holds it.
+fn passes(calls: str, option: str): bool = {
+	for call in calls.lines() do
+		if call.split(" ").any((word) => word == option) then
+			return true
+
+	return false
 }
 
 /// `-I` and `-L`: where a header and a library are on this machine. The
@@ -333,7 +345,9 @@ fn includeAndLibraryPaths(gate: &Gate, root: str): Option<String> = {
 }
 
 /// A Wip library a C program links against, with the header the compiler
-/// writes for it. A slice reaches C as a pointer and a length. The archive
+/// writes for it. A slice reaches C as a pointer and a length; a struct is
+/// declared with its array fields, after the structs it holds, and packed
+/// where it is, so C lays each out as Wip does. The archive
 /// holds undefined references to what the library calls, which whoever
 /// links it supplies, and the header says what that is: the prelude's
 /// maths are Wip's own, but for C's `fma` on x86-64, where an older
@@ -342,7 +356,7 @@ fn libraryForC(gate: &Gate, root: str): Option<String> = {
 	write(
 		root,
 		"board.wip",
-		"@export(\"C\")\nfn board_score(row: i64, column: i64): i64 = row * 10 + column\n\n@export(\"C\")\nfn board_best(counts: &[i64]): i64 = {\n    var best = 0\n    for n in counts {\n        if n > best {\n            best = n\n        }\n    }\n    return best\n}\n\n@export(\"C\")\nfn board_greet(name: cstring): i64 = name.toStr().len()\n",
+		"@export(\"C\")\nfn board_score(row: i64, column: i64): i64 = row * 10 + column\n\n@export(\"C\")\nfn board_best(counts: &[i64]): i64 = {\n    var best = 0\n    for n in counts {\n        if n > best {\n            best = n\n        }\n    }\n    return best\n}\n\n@export(\"C\")\nfn board_greet(name: cstring): i64 = name.toStr().len()\n\nextern struct Packet {\n    tag: u8\n    data: [u8; 4]\n    inner: Inner\n}\n\nextern struct Inner {\n    a: i32\n}\n\n@packed\nextern struct Mark {\n    kind: u8\n    length: u32\n}\n\n@export(\"C\")\nfn board_packet(p: &Packet): i64 = p.tag as i64 + p.data[3] as i64 + p.inner.a as i64\n\n@export(\"C\")\nfn board_mark(m: Mark): i64 = m.kind as i64 * 1000 + m.length as i64\n",
 	)
 	// The C that calls it lives elsewhere: a `.c` beside the Wip is part of
 	// the module.
@@ -376,14 +390,27 @@ fn libraryForC(gate: &Gate, root: str): Option<String> = {
 	write(
 		root,
 		"c/main.c",
-		"#include <stdio.h>\n#include \"board.h\"\n\nint main(void) {\n    int64_t counts[] = {3, 9, 4};\n    printf(\"%lld %lld %lld\\n\", (long long)board_score(4, 2),\n        (long long)board_best(counts, 3), (long long)board_greet(\"lines\"));\n    return 0;\n}\n",
+		"#include <stdio.h>\n#include \"board.h\"\n\n_Static_assert(sizeof(struct Mark) == 5, \"a packed struct\");\n\nint main(void) {\n    int64_t counts[] = {3, 9, 4};\n    struct Packet packet = { 3, { 1, 2, 3, 40 }, { 500 } };\n    struct Mark mark = { 7, 21 };\n    printf(\"%lld %lld %lld %lld %lld\\n\", (long long)board_score(4, 2),\n        (long long)board_best(counts, 3), (long long)board_greet(\"lines\"),\n        (long long)board_packet(&packet), (long long)board_mark(mark));\n    return 0;\n}\n",
 	)
-	// Linked with what the header says to, by a C compiler: `cc`, or on
-	// Windows, which has none, the `clang` `$WIP_CLANG` names.
+	val ran = match cProgramAgainst(root, &header, "libboard.a") {
+		.Ok(ran) => ran
+		.Err(why) => return why
+	}
+	if ran.stdout != "42 9 5 543 7021\n" then
+		return wrong("the C program", &ran)
+
+	return .None
+}
+
+/// `c/main.c` under `root` linked against `library` with what `header`
+/// says to, by a C compiler: `cc`, or on Windows, which has none, the
+/// `clang` `$WIP_CLANG` names; and run, its lines ended with `\n`, as C's
+/// `printf` ends them with `\r\n` on Windows.
+fn cProgramAgainst(root: str, header: str, library: str): Result<Ran, Option<String>> = {
 	val fallback = if TARGET_OS == "windows" then io::env("WIP_CLANG").unwrapOr("clang") else "cc"
 	val cc = io::env("CC").unwrapOr(fallback)
 	val program = if TARGET_OS == "windows" then "c/program.exe" else "c/program"
-	var link = Command::of(cc).args(["c/main.c", "libboard.a", "-o", program]).directory(root)
+	var link = Command::of(cc).args(["c/main.c", library, "-o", program]).directory(root)
 	val said = "/* Link what this declares with: "
 	if header.lines().find((line) => line.startsWith(said)) is .Some(line) {
 		val libraries = line[said.len()..line.len()].stripSuffix(" */").unwrapOr("")
@@ -394,13 +421,52 @@ fn libraryForC(gate: &Gate, root: str): Option<String> = {
 
 	val linked = run(link)
 	if !linked.exit.success() then
-		return wrong("the C program does not link", &linked)
+		return .Err(wrong("the C program does not link", &linked))
 
-	// C's `printf` ends a line with `\r\n` on Windows.
 	val ran = run(Command::of(path::join(root, program)))
-	if ran.stdout.replace("\r\n", by: "\n") != "42 9 5\n" then
-		return wrong("the C program", &ran)
+	return Ran(stdout: ran.stdout.replace("\r\n", by: "\n"), ..ran)
+}
 
+/// A static library built again holds what it is built of now, and only
+/// that: the object of C that changed since is not kept beside the new
+/// one, where a program linked against it could take the old.
+fn staticLibraryBuiltAgain(gate: &Gate, root: str): Option<String> = {
+	write(
+		root,
+		"answer.wip",
+		"extern \"C\" {\n    fn answer_c(): i64\n}\n\n@export(\"C\")\nfn answer(): i64 = answer_c()\n",
+	)
+	fs::makeDirs(path::join(root, "c"))
+	write(
+		root,
+		"c/main.c",
+		"#include <stdio.h>\n#include \"answer.h\"\n\nint main(void) {\n    printf(\"%lld\\n\", (long long)answer());\n    return 0;\n}\n",
+	)
+	for value in [1, 2] {
+		write(root, "answer.c", "#include <stdint.h>\nint64_t answer_c(void) { return \(value); }\n")
+		val built = gate.wip(root, [
+			"build",
+			"answer.wip",
+			"--emit",
+			"static",
+			"--header",
+			"c/answer.h",
+			"-o",
+			"libanswer.a",
+		])
+		if !built.exit.success() then
+			return wrong("`wip build answer.wip --emit static`", &built)
+
+		val ran = match cProgramAgainst(root, read(root, "c/answer.h"), "libanswer.a") {
+			.Ok(ran) => ran
+			.Err(why) => return why
+		}
+		if ran.stdout != "\(value)\n" then
+			return wrong(
+				"built with C that answers \(value), the C program linked against it",
+				&ran,
+			)
+	}
 	return .None
 }
 
@@ -832,12 +898,13 @@ fn definesSetConstants(gate: &Gate, root: str): Option<String> = {
 	if ranDefined.stdout != "A demo -3 true false\n" then
 		return wrong("the program built with defines", &ranDefined)
 
-	if read(root, "defined").contains("wip.editorOnly.") then
+	val names = namesIn(root, "defined")
+	if names.contains("wip.editorOnly.") then
 		return .Some(
 			"`editorOnly` is in a branch `EDITOR=false` does not take, and is in the program",
 		)
 
-	if read(root, "defined").contains("wip.toolsOnly.") then
+	if names.contains("wip.toolsOnly.") then
 		return .Some(
 			"`toolsOnly` is in a branch a constant built of `EDITOR=false` does not take, and is in the program",
 		)
@@ -874,7 +941,7 @@ fn definesSetConstants(gate: &Gate, root: str): Option<String> = {
 /// `wip check --target` checks the program as another target compiles it,
 /// from this machine: an item or a file for Linux is read on a Mac, and a
 /// Mac's on Linux. Each mistake is said once, and, where not every target
-/// found it, which did.
+/// found it, which did. C's types are the target's.
 fn checkedForAnotherTarget(gate: &Gate, root: str): Option<String> = {
 	write(
 		root,
@@ -921,6 +988,30 @@ fn checkedForAnotherTarget(gate: &Gate, root: str): Option<String> = {
 	if unknown.exit != .Code(2) || !unknown.stderr.contains("`linux-riscv64` is not a target") then
 		return wrong("`wip check --target linux-riscv64`", &unknown)
 
+	// C's `long` and `char` are the target's: `long` is 32 bits on Windows,
+	// and `char` unsigned on Linux on arm64, whatever this machine says.
+	write(
+		root,
+		"c/main.wip",
+		"fn long(x: i64): c_long = x\nfn narrow(x: c_long): i32 = x\nfn unsigned(x: c_char): u8 = x\nfn signed(x: c_char): i8 = x\n\nfn main() = {\n    val l: c_long = 1\n    val c: c_char = 2\n    if long(1) as i64 + narrow(l) as i64 + unsigned(c) as i64 + signed(c) as i64 == 0 then return\n}\n",
+	)
+	for (target, refused) in [
+		("macos-arm64", ["narrow", "unsigned"]),
+		("ios-arm64", ["narrow", "unsigned"]),
+		("linux-arm64", ["narrow", "signed"]),
+		("linux-x86_64", ["narrow", "unsigned"]),
+		("windows-arm64", ["long", "unsigned"]),
+		("windows-x86_64", ["long", "unsigned"]),
+	] {
+		val checked = gate.wip(root, ["check", "--target", target, "c/main.wip"])
+		val lines = [
+			for name in refused do
+				if !checked.stderr.contains("fn \(name)(") then
+					yield name
+		]
+		if checked.exit != .Code(1) || !lines.isEmpty() || !checked.stderr.contains("2 errors") then
+			return wrong("`wip check --target \(target)` of C's types", &checked)
+	}
 	return .None
 }
 
@@ -1069,11 +1160,119 @@ fn cacheCleaned(gate: &Gate, root: str): Option<String> = {
 	return .None
 }
 
+/// `wip cache` says where the cache is, how large it is and the size it is
+/// kept to; `wip cache trim` with a small `WIP_CACHE_SIZE` removes what was
+/// used longest ago, and a build after it makes again what it took; and a
+/// size that cannot be read is refused, by `wip cache` and by a build,
+/// naming it.
+fn cacheTrimmed(gate: &Gate, root: str): Option<String> = {
+	val cache = path::join(root, "cache")
+	write(root, "main.wip", "import std::io\n\nfn main() = io::println(\"built\")\n")
+	val inCache = (arguments: &[str], size: str) => run(
+		gate.command(root, &arguments).env("WIP_CACHE_DIR", cache).env("WIP_CACHE_SIZE", size),
+	)
+	val built = inCache(["run", "main.wip"], "")
+	if !built.exit.success() || built.stdout != "built\n" then
+		return wrong("`wip run main.wip`", &built)
+
+	val shown = inCache(["cache"], "")
+	if !shown.exit.success() ||
+		!shown.stdout.contains("cache: \(cache)\n") ||
+		!shown.stdout.contains("limit: 10 GB\n") ||
+		shown.stdout.contains("size:  0 bytes") {
+		return wrong("`wip cache`", &shown)
+	}
+	val small = inCache(["cache"], "1K")
+	if !small.stdout.contains("limit: 1.0 KB, as WIP_CACHE_SIZE says\n") then
+		return wrong("`wip cache` with WIP_CACHE_SIZE=1K", &small)
+
+	val trimmed = inCache(["cache", "trim"], "1K")
+	if !trimmed.exit.success() || !trimmed.stdout.startsWith("removed ") then
+		return wrong("`wip cache trim` with WIP_CACHE_SIZE=1K", &trimmed)
+
+	val after = inCache(["cache"], "1K")
+	if !after.stdout.contains(" bytes\n") && !after.stdout.contains("size:  1.0 KB\n") then
+		return wrong("`wip cache` after `wip cache trim`", &after)
+
+	val again = inCache(["run", "main.wip"], "")
+	if !again.exit.success() || again.stdout != "built\n" then
+		return wrong("`wip run main.wip` after `wip cache trim`", &again)
+
+	val refused = inCache(["cache"], "10GB")
+	if refused.exit.success() || !refused.stderr.contains("WIP_CACHE_SIZE is `10GB`") then
+		return wrong("`wip cache` with WIP_CACHE_SIZE=10GB", &refused)
+
+	val unbuilt = inCache(["build", "main.wip"], "ten")
+	if unbuilt.exit.success() || !unbuilt.stderr.contains("WIP_CACHE_SIZE is `ten`") then
+		return wrong("`wip build main.wip` with WIP_CACHE_SIZE=ten", &unbuilt)
+
+	return .None
+}
+
+/// `wip test` builds as any build does: it refuses a `WIP_CACHE_SIZE` that
+/// cannot be read before it builds, and, having written to the cache,
+/// trims it, so a cache only tests are run with does not grow without end.
+fn testsTrimTheCache(gate: &Gate, root: str): Option<String> = {
+	val cache = path::join(root, "cache")
+	write(root, "main.wip", "@test\nfn holds() = assert(1 + 1 == 2)\n\nfn main() = {}\n")
+	val inCache = (size: str) => run(
+		gate.command(root, ["test", "main.wip"])
+			.env("WIP_CACHE_DIR", cache)
+			.env("WIP_CACHE_SIZE", size),
+	)
+	val refused = inCache("ten")
+	if refused.exit.success() || !refused.stderr.contains("WIP_CACHE_SIZE is `ten`") then
+		return wrong("`wip test main.wip` with WIP_CACHE_SIZE=ten", &refused)
+
+	// A file no build used for a month, in a cache never trimmed.
+	val stale = path::join(cache, "llvm/stale.o")
+	write(path::join(cache, "llvm"), "stale.o", "an object")
+	if fs::setModified(stale, std::time::now() - 30 * 24 * 3600, 0).isErr() then
+		return .Some("cannot age `\(stale)`")
+
+	val tested = inCache("")
+	if !tested.exit.success() || !tested.stdout.contains("1 test passed") then
+		return wrong("`wip test main.wip`", &tested)
+
+	if fs::exists(stale) then
+		return .Some("`wip test` wrote to the cache and did not trim it: `\(stale)` is still there")
+
+	return .None
+}
+
+/// `build --emit llvm-ir,llvm-bc` writes each part of one build twice, as
+/// text and as bitcode, named by the program with each one's extension,
+/// and the text is what `--emit llvm-ir` writes.
+fn irBothWays(gate: &Gate, root: str): Option<String> = {
+	val example = fs::realPath("examples/json-pretty/main.wip").unwrapOr(String())
+	val both = gate.wip(root, ["build", "--emit", "llvm-ir,llvm-bc", example.toStr()])
+	if !both.exit.success() then
+		return wrong("`wip build --emit llvm-ir,llvm-bc`", &both)
+
+	for part in ["main.ll", "main.bc", "main.1.ll", "main.1.bc"] do
+		if !isFile(root, part) then
+			return .Some("`--emit llvm-ir,llvm-bc` wrote no `\(part)`")
+
+	if !read(root, "main.bc").startsWith("BC") then
+		return .Some("`main.bc` is not bitcode")
+
+	val text = read(root, "main.ll")
+	val alone = gate.wip(root, ["build", "--emit", "llvm-ir", example.toStr(), "-o", "alone.ll"])
+	if !alone.exit.success() then
+		return wrong("`wip build --emit llvm-ir`", &alone)
+
+	if read(root, "alone.ll") != text then
+		return .Some("the text written with the bitcode is not what `--emit llvm-ir` writes")
+
+	return .None
+}
+
 /// `build --emit llvm-ir` writes the program's IR and runs no `clang`: a
 /// build's parts, the first where the output says and each after it beside
 /// it, numbered before the extension. How many parts there are is decided by
 /// what the functions hold: every one written, and more than one for a debug
-/// build of the example.
+/// build of the example. Its bitcode, alone or with the text, is written
+/// with no `clang` either.
 fn irWithoutClang(gate: &Gate, root: str): Option<String> = {
 	val example = fs::realPath("examples/json-pretty/main.wip").unwrapOr(String())
 	val noClang = (arguments: &[str]) => run(
@@ -1093,6 +1292,19 @@ fn irWithoutClang(gate: &Gate, root: str): Option<String> = {
 
 	if !read(root, "pretty.ll").contains("\ndefine ") then
 		return .Some("the release build's IR defines nothing")
+
+	// Each into a file of its own, so that what one wrote is not taken for
+	// what the next did.
+	for (emit, output) in [("llvm-bc", "alone.bc"), ("llvm-ir,llvm-bc", "both.bc")] {
+		val bitcode = noClang(["build", "--release", "--emit", emit, example.toStr(), "-o", output])
+		if !bitcode.exit.success() then
+			return wrong("`wip build --release --emit \(emit)`", &bitcode)
+
+		if !read(root, output).startsWith("BC") then
+			return .Some("`--emit \(emit)` wrote no bitcode")
+	}
+	if !read(root, "both.ll").contains("\ndefine ") then
+		return .Some("`--emit llvm-ir,llvm-bc` wrote no IR beside its bitcode")
 
 	val debug = noClang(["build", "--emit", "llvm-ir", example.toStr()])
 	if !debug.exit.success() then
@@ -1161,6 +1373,49 @@ fn withoutDebugInfo(gate: &Gate, root: str): Option<String> = {
 	val ir = read(root, "program.ll")
 	if ir.contains("!dbg") || ir.contains("llvm.dbg") then
 		return .Some("the IR names debug information")
+
+	return .None
+}
+
+/// The runner `wip test` builds is run from where it is thrown away, so
+/// its debug information is not gathered: on a Mac `dsymutil` is not run,
+/// and elsewhere a release build's is not moved beside it by `objcopy`.
+/// Each is a program here that writes down that it was called.
+fn testsGatherNoDebugInfo(gate: &Gate, root: str): Option<String> = {
+	if TARGET_OS == "windows" then
+		return .None
+
+	val log = path::join(root, "gathered.txt")
+	val dir = path::join(root, "gatherer")
+	write(dir, "main.wip", "import std::fs\n\nfn main(args: &[cstring]) = {\n    if fs::File::append(\(literal(log))) is .Ok(file) {\n        var record = file\n        record.write(\"\\(args.len())\\n\")\n    }\n}\n")
+	val tool = if TARGET_OS == "macos" || TARGET_OS == "ios" then "dsymutil" else "objcopy"
+	val gatherer = path::join(dir, tool)
+	val built = gate.wip(dir, ["build", "main.wip", "-o", gatherer.toStr()])
+	if !built.exit.success() then
+		return wrong("the program that writes down its calls is not built", &built)
+
+	write(root, "main.wip", "fn main() = {}\n\n@test\nfn holds() = assert(1 + 1 == 2)\n")
+	val searched = "\(dir):\(io::env("PATH").unwrapOr("/usr/bin:/bin"))"
+	for release in [false, true] {
+		val arguments: Vec<str> =
+			if release then ["test", "--release", "main.wip"] else ["test", "main.wip"]
+		val tested = run(
+			gate.command(root, &arguments).env("PATH", searched).env("OBJCOPY", gatherer),
+		)
+		if !tested.exit.success() then
+			return wrong("`wip test`", &tested)
+	}
+	if isFile(root, "gathered.txt") then
+		return .Some("`wip test` ran `\(tool)` \(read(root, "gathered.txt").lines().count()) times")
+
+	// The program that writes down its calls does, where a build gathers.
+	val checked = run(
+		gate.command(root, ["build", "--release", "main.wip", "-o", "program"])
+			.env("PATH", searched)
+			.env("OBJCOPY", gatherer),
+	)
+	if !checked.exit.success() || !isFile(root, "gathered.txt") then
+		return wrong("`wip build --release`, which gathers its debug information,", &checked)
 
 	return .None
 }

@@ -32,6 +32,16 @@ enum ExternMember {
 	Struct(decl: StructDecl)
 }
 
+extend ExternMember {
+	/// Marks it its package's, as `package` before it says.
+	var fn markPackage() = match self {
+		.Fn(decl) => decl.isPackage = true
+		.Type(declared) => declared.isPackage = true
+		.Global(global) => global.isPackage = true
+		.Struct(decl) => decl.isPackage = true
+	}
+}
+
 /// What a struct declaration is, which says whether it may be written
 /// without braces.
 @derive(Eq)
@@ -94,15 +104,75 @@ extend Parser {
 				return
 
 			self.beginRegion()
-			// Annotations come first, then `pub`, then the item.
+			// Annotations come first, then `pub` or `package`, then the item.
 			val annotations = self.annotations()
 			val isPub = self.at(.Pub)
 			val pubSpan: Option<Span> = if isPub then self.bump() else .None
+			val packageSpan = self.packageWord(pubSpan, false)
 			match self.item(isPub, pubSpan, annotations) {
-				.Some(found) => self.ast.items.push(found)
+				.Some(found) => {
+					var made = found
+					if packageSpan is .Some(at) && !made.markPackage() then
+						self.packageMisplaced(at)
+
+					self.ast.items.push(made)
+				}
 				.None => {}
 			}
 		}
+	}
+
+	/// Whether `package` stands here before what it may stand before: an
+	/// item, a method or a field, and not a name, `package::NAME`, nor a
+	/// field named `package`.
+	var fn atPackage(): bool = {
+		if !(isIdent(self.peek()) && self.nthText(0) == "package") then
+			return false
+
+		return match self.nth(1) {
+			.Fn | .Var | .Move | .Static | .Lend | .Struct | .Enum | .Val | .Type | .Interface =>
+				true
+			.Extern | .Import | .Assert(..) => true
+			// A name after it, a field's or a variant's: one named
+			// `package` is followed by `:`, `(`, `,` or the line's end.
+			kind if isIdent(kind) => true
+			_ => false
+		}
+	}
+
+	/// `package` before an item, a member or a field, where it stands: its
+	/// span, and the word taken. After `pub` it is a field's alone, `pub
+	/// package var`; elsewhere it is refused there, once.
+	var fn packageWord(pubSpan: Option<Span>, field: bool): Option<Span> = {
+		if !self.atPackage() then
+			return .None
+
+		val at = self.bump()
+		if pubSpan is .Some(pubAt) && !(field && self.at(.Var)) {
+			val diagnostic = Diagnostic::error(
+				MEMBER_SYNTAX,
+				"`pub` and `package` say two things of one item",
+				Span::new(pubAt.lo, at.hi),
+				"which one",
+			).withNote(
+				"`pub` is everyone's and `package` its package's; together they say a field's reading and its writing, `pub package var`",
+			).withFix("remove `package`", [Edit::replace(Span::new(pubAt.hi, at.hi), "")])
+			self.report(diagnostic)
+			return .None
+		}
+		return at
+	}
+
+	/// `package` before what cannot be its package's alone: an import, a
+	/// block, an `assert`.
+	var fn packageMisplaced(at: Span) = {
+		val diagnostic = Diagnostic::error(
+			MEMBER_SYNTAX,
+			"`package` belongs on a function, a type, an interface, a constant, a field or a method",
+			at,
+			"nothing here is seen or not",
+		).withFix("remove `package`", [Edit::replace(Span::new(at.lo, at.hi + 1), "")])
+		self.report(diagnostic)
 	}
 
 	/// One item of the file, after its annotations and its `pub`.
@@ -354,7 +424,7 @@ extend Parser {
 		val body = self.itemBodyOpen()?
 		val list = BraceList(sep: .Comma, what: "a method", items: "methods", code: SEPARATOR)
 		val (members, close) = self.braceList(body, list, startsMember, (p) => p.member(
-			(q, _, annotations) => q.noMember(&annotations),
+			(q, _, _, annotations) => q.noMember(&annotations),
 		))
 		val (_, methods, consts) = splitMembers(members)
 		val param = GenericParam(
@@ -412,7 +482,7 @@ extend Parser {
 		val body = self.itemBodyOpen()?
 		val list = BraceList(sep: .Comma, what: "a method", items: "methods", code: SEPARATOR)
 		val (members, close) = self.braceList(body, list, startsMember, (p) => p.member(
-			(q, _, annotations) => q.noMember(&annotations),
+			(q, _, _, annotations) => q.noMember(&annotations),
 		))
 		val (_, methods, consts) = splitMembers(members)
 		if generics.len() != 1 then
@@ -520,7 +590,7 @@ extend Parser {
 		val open = self.itemBodyOpen()?
 		val list = BraceList(sep: .Comma, what: "a method", items: "methods", code: SEPARATOR)
 		val (members, close) = self.braceList(open, list, startsMember, (p) => p.member(
-			(q, _, annotations) => q.noMember(&annotations),
+			(q, _, _, annotations) => q.noMember(&annotations),
 		))
 		val (_, methods, consts) = splitMembers(members)
 		return ExtendBlock(
@@ -616,7 +686,11 @@ extend Parser {
 		val open = self.itemBodyOpen()?
 		val list = BraceList(sep: .Comma, what: "a field", items: "fields", code: SEPARATOR)
 		val (members, close) = self.braceList(open, list, startsMember, (p) => p.member(
-			(q, pubSpan, annotations) => q.structField(pubSpan, annotations),
+			(q, pubSpan, packageSpan, annotations) => q.structField(
+				pubSpan,
+				packageSpan,
+				annotations,
+			),
 		))
 		val (fields, methods, consts) = splitMembers(members)
 		return StructDecl(
@@ -636,16 +710,23 @@ extend Parser {
 
 	/// A struct's field: `name: T = value`, where the value is what a
 	/// literal that leaves the field out puts there.
-	var fn structField(pubSpan: Option<Span>, annotations: Vec<Annotation>): Option<Field> = {
-		// `pub var x: i64` is written by anyone; `pub x: i64` is
-		// read by anyone and written where it is declared.
+	var fn structField(
+		pubSpan: Option<Span>,
+		packageSpan: Option<Span>,
+		annotations: Vec<Annotation>,
+	): Option<Field> = {
+		// `pub var x: i64` is written by anyone; `pub x: i64` is read by
+		// anyone and written where it is declared; `package` says the same
+		// of the package's modules, and `pub package var x: i64` is read by
+		// anyone and written by the package.
 		val varSpan: Option<Span> =
 			if self.at(.Var) && !self.keywordField() then self.bump() else .None
 		var field = self.fieldAfter(self.fieldName("a field name")?)?
 		field.annotations = annotations
 		field.isPub = pubSpan.isSome()
+		field.isPackage = packageSpan.isSome()
 		field.isVar = varSpan.isSome()
-		if varSpan is .Some(at) && pubSpan.isNone() {
+		if varSpan is .Some(at) && pubSpan.isNone() && packageSpan.isNone() {
 			val diagnostic = Diagnostic::error(
 				MEMBER_SYNTAX,
 				"`var` on a field says who else may write it",
@@ -657,7 +738,7 @@ extend Parser {
 			self.report(diagnostic)
 		}
 		self.fieldDefault(&var field)
-		if pubSpan is .Some(at) then
+		if pubSpan.or(packageSpan) is .Some(at) then
 			field.span = at.to(field.span)
 
 		return field
@@ -703,19 +784,19 @@ extend Parser {
 			list,
 			startsMember,
 			(p) => p.member(
-				(q, pubSpan, annotations) => {
+				(q, pubSpan, packageSpan, annotations) => {
 					q.noAnnotations(&annotations, "a variant")
 					// A variant is exported with its enum: there is nothing
-					// for `pub` to say.
-					if pubSpan is .Some(at) {
+					// for `pub` or `package` to say.
+					if pubSpan.or(packageSpan) is .Some(at) {
 						val diagnostic = Diagnostic::error(
 							MEMBER_SYNTAX,
-							"`pub` belongs on a field or a method",
+							"`\(q.text(at))` belongs on a field or a method",
 							at,
 							"not a field or a method",
 						).withNote(
 							"an enum's variants are exported with it, and so are the fields they carry",
-						).withFix("remove `pub`", [Edit::replace(at, "")])
+						).withFix("remove `\(q.text(at))`", [Edit::replace(at, "")])
 						q.report(diagnostic)
 					}
 					return q.variant()
@@ -739,17 +820,19 @@ extend Parser {
 	/// A member of a struct or an enum: a field or a variant, or a method.
 	/// They may be written in any order.
 	var fn member<E>(
-		elem: &var (p: &var Parser, pubSpan: Option<Span>, annotations: Vec<Annotation>) => Option<E>,
+		elem: &var (p: &var Parser, pubSpan: Option<Span>, packageSpan: Option<Span>, annotations: Vec<Annotation>) => Option<E>,
 	): Option<Member<E>> = {
 		// A method may carry annotations, and so may a struct's field, which
 		// `elem` is given them for; a variant may not.
 		val annotations = self.annotations()
 		val isPub = self.at(.Pub)
 		val pubSpan: Option<Span> = if isPub then self.bump() else .None
-		// `pub val MAX: i64 = …`: a constant of the type.
+		val packageSpan = self.packageWord(pubSpan, true)
+		// `pub val MAX: i64 = ...`: a constant of the type.
 		if self.at(.Val) && !self.keywordField() {
 			var decl = self.valDecl(isPub, annotations)?
-			decl.span = pubSpan.unwrapOr(decl.span).to(decl.span)
+			decl.isPackage = packageSpan.isSome()
+			decl.span = pubSpan.unwrapOr(packageSpan.unwrapOr(decl.span)).to(decl.span)
 			return .Const(decl:)
 		}
 		var receiver: Option<Receiver> = if self.keywordField() then .None else {
@@ -774,7 +857,7 @@ extend Parser {
 		val .Some(declared) = receiver else {
 			// `pub` on a field exports it; what the
 			// element is decides whether it may carry one, and annotations.
-			return match elem(&var self, pubSpan, annotations) {
+			return match elem(&var self, pubSpan, packageSpan, annotations) {
 				.Some(item) => .Item(item:)
 				.None => .None
 			}
@@ -800,7 +883,8 @@ extend Parser {
 		}
 		var decl = self.fnDecl(pubSpan, annotations)?
 		decl.receiver = (declared, keyword)
-		decl.span = pubSpan.unwrapOr(start).to(decl.span)
+		decl.isPackage = packageSpan.isSome()
+		decl.span = pubSpan.unwrapOr(packageSpan.unwrapOr(start)).to(decl.span)
 		return .Method(decl:)
 	}
 
@@ -1377,11 +1461,19 @@ extend Parser {
 		// bindings can use Wip's own names.
 		val annotations = self.annotations()
 		// `pub` exports a C declaration from its module, so that bindings
-		// are a module people share.
+		// are a module people share; `package` shares it with its package.
 		val isPub = self.at(.Pub)
-		if isPub then
-			self.bump()
+		val pubSpan: Option<Span> = if isPub then self.bump() else .None
+		val packageSpan = self.packageWord(pubSpan, false)
+		var declared = self.externDeclared(annotations, isPub)?
+		if packageSpan.isSome() then
+			declared.markPackage()
 
+		return declared
+	}
+
+	/// What an extern block declares, after its annotations and `pub`.
+	var fn externDeclared(annotations: Vec<Annotation>, isPub: bool): Option<ExternMember> = {
 		// `struct Name { … }` and `union Name { … }` in a block are C's
 		// layout: the block says `extern` once.
 		if self.at(.Struct) then
@@ -1423,6 +1515,17 @@ extend Parser {
 				isPub:,
 				span: start.to(self.ast.types[ty].span),
 			))
+		}
+		// A function is `fn` and its name, as anywhere else: after
+		// annotations, anything else is what was meant to be declared.
+		if !self.at(.Fn) {
+			val diagnostic = self.expected("`fn`, `type`, `val`, `var` or `struct`")
+			self.report(diagnostic)
+			// The rest of the line is skipped, and the block goes on with the
+			// next declaration.
+			self.bump()
+			self.skipUntil((k, lineBreak) => lineBreak || k == .Comma || k == .RBrace)
+			return .None
 		}
 		val sig = self.externFn()?
 		return .Fn(decl: ExternFn(sig:, annotations:, isPub:))

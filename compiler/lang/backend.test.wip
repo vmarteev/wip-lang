@@ -1,8 +1,11 @@
 // What `clang` makes, kept in the cache.
 
+import std::collections::{Map}
 import std::fs
 import std::future
 import std::path
+import hir::{checkMain}
+import llvm
 
 /// Objects kept at once by the threads of one process are each kept under
 /// their own key: a name shared by the writes once put one program's object
@@ -24,7 +27,7 @@ fn objectsKeptAtOnceStayTheirOwn() = {
 		]
 		assert(writeBytes(object.toStr(), &bytes).isOk())
 		val kept = path::join(cache.toStr(), "\(i).o")
-		keepObject(kept.toStr(), object.toStr(), &unique)
+		assert(keepFile(object.toStr(), kept.toStr(), &unique))
 	})
 	for i in 0..32 {
 		val kept = path::join(cache.toStr(), "\(i).o")
@@ -32,5 +35,151 @@ fn objectsKeptAtOnceStayTheirOwn() = {
 		assert(read.len() == 65536)
 		for byte in read do
 			assert(byte == i as u8)
+	}
+}
+
+/// An answer of `clang`'s is read whole or not at all: builds at once ask
+/// and read it at the same time, and an answer read while it was written
+/// once said no of a `clang` that had said yes, which refused it.
+@test
+fn anAnswerIsReadWholeWhileItIsWritten() = {
+	val unique = Unique::new()
+	val .Ok(dir) = fs::TempDir::new() else panic("a temporary directory")
+	val answer = dir.join("llvm/answer")
+	val threads: Vec<i64> = [
+		for i in 0..16 do
+			yield i
+	]
+	val wrong = future::map(
+		&threads,
+		(i) => {
+			var wrong = 0
+			for _ in 0..200 {
+				if i % 2 == 0 {
+					keepAnswer(&answer, true, &unique)
+					continue
+				}
+				// Once it is there, it says yes.
+				val there = fs::exists(&answer)
+				if there && knownAnswer(&answer) != true then
+					wrong += 1
+			}
+			return wrong
+		},
+	)
+	for count in wrong do
+		assert(count == 0)
+
+	assert(knownAnswer(&answer) == true)
+	assert(fs::writeFile(&answer, "ye").isOk())
+	assert(knownAnswer(&answer).isNone())
+}
+
+/// The IR of `source`, a debug build's parts or a release build's one,
+/// written in `dir`.
+fn irOf(dir: &fs::TempDir, source: str, optimize: bool): llvm::Ir = {
+	val main = dir.join("main.wip")
+	assert(fs::writeFile(&main, source).isOk())
+	var timings = Timings()
+	val .Ok(read) = loadMode(&main, .Program, &var timings, future::cores()) else {
+		panic("the program is read")
+	}
+	var loaded = read
+	val checked = checkLoaded(&var loaded, &var timings)
+	assert(!anyError(&checked.diagnostics))
+	var program = checked.program
+	program.checkMoves = !optimize
+	program.tracesErrors = !optimize
+	program.dropsByCall = !optimize
+	val .Ok(entry) = checkMain(&program, &loaded.interner) else panic("the program has a main")
+	val sources = &loaded.sources
+	return llvm::compile(
+		&program,
+		&loaded.interner,
+		.Main(entry.main),
+		(span) => sources.locate(span),
+		optimize,
+		future::cores(),
+		abiOf(Target::host()),
+		false,
+	)
+}
+
+/// The names of the files in `dir`, sorted.
+fn kept(dir: str): Vec<String> = {
+	var names: Vec<String> = [
+		for entry in fs::readDir(dir).unwrapOr(Vec()) do
+			yield entry.name
+	]
+	names.sort()
+	return names
+}
+
+val PROGRAM =
+	"import std::io\n\nfn main() = {\n\tval words = [\"kept\", \"once\"].toVec()\n\tio::println(\"\\(words.len())\")\n}\n"
+
+/// What `clang` makes of a part is kept under what it reads, and not the
+/// compiler: a copy of the compiler, or one whose time moved, which hold
+/// the same, find everything; a changed compiler finds every part and
+/// writes again only the tables its code writes, and the list of them; and
+/// so does one whose panics name the files otherwise. A release build's
+/// part is kept as `clang` made it, and its table written into it on each
+/// build.
+@test
+fn whatClangMakesIsFoundByAnotherCompiler() = {
+	val unique = Unique::new()
+	val .Ok(found) = findClang(&unique) else panic("a clang to build with")
+	val .Ok(dir) = fs::TempDir::new() else panic("a temporary directory")
+	val cache = dir.join("llvm")
+	val compiler = dir.join("wip")
+	assert(fs::writeFile(&compiler, "a compiler").isOk())
+	val copy = dir.join("copy")
+	assert(fs::copy(&compiler, &copy).isOk())
+	val .Ok(made) = fs::meta(&copy) else panic("it was just copied")
+	assert(fs::setModified(&copy, made.modified + 60, 0).isOk())
+	val changed = dir.join("changed")
+	assert(fs::writeFile(&changed, "a changed compiler").isOk())
+	val identity = (file: str) => contentsOf(file, &dir.path, &unique)
+	for optimize in [false, true] {
+		val ir = irOf(&dir, PROGRAM, optimize)
+		val options = BuildOptions(profile: if optimize then .Release else .Debug)
+		val build = (who: String, files: &Map<String, String>) => {
+			val clang = Clang::new(&found, &options, optimize, who, cache.clone(), &unique)
+			val built =
+				if optimize then clang.optimized(&ir.modules, &ir.locationNames, &files)
+				else clang.parts(&ir.modules, &ir.locationNames, &files)
+			return match move built {
+				.Ok(objects) => objects
+				.Err(..) => panic("the program is compiled")
+			}
+		}
+		val before = kept(&cache)
+		val first = build(identity(&compiler), &ir.files)
+		val firstKept = kept(&cache)
+		// Each part, then the table and its list; in a release build, each
+		// part as `clang` made it, then the list.
+		val parts = ir.modules.len()
+		val added = if optimize then parts + 1 else parts + 2
+		assert(firstKept.len() - before.len() == added, "\(firstKept.len() - before.len()) kept")
+
+		assert(build(identity(&copy), &ir.files) == first)
+		assert(kept(&cache) == firstKept, "a copy of the compiler finds everything")
+
+		val again = build(identity(&changed), &ir.files)
+		val changedKept = kept(&cache)
+		val tables = if optimize then 1 else 2
+		assert(changedKept.len() - firstKept.len() == tables, "only the tables are written again")
+		if !optimize {
+			// The parts but the first, which holds the table, are the same.
+			for i in 1..parts do
+				assert(again[i] == first[i])
+		}
+
+		var renamed: Map<String, String> = Map()
+		for file in ir.files do
+			renamed.put(file.key.clone(), "elsewhere/\(file.value)")
+
+		build(identity(&changed), &renamed)
+		assert(kept(&cache).len() - changedKept.len() == tables, "nor do other names")
 	}
 }

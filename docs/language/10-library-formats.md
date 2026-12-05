@@ -50,8 +50,11 @@ given, each through `var`, as a file's do; `write` may write fewer
 bytes, and takes `&self`. A write to a connection the other end has
 closed answers `.BrokenPipe`, and no signal ends the program.
 `setBlocking(false)` makes `accept`, `read` and `write` answer
-`.WouldBlock` where they would wait, and `descriptor()` is the number an
-event queue watches. `accept` takes `&self`, so several threads may
+`.WouldBlock` where they would wait; `waitReadable(duration)` waits at
+most that long for something to read, and `waitWritable(duration)` for
+room to write, each answering `.TimedOut` where none came, for a program
+that waits on one connection; and `descriptor()` is the number an event
+queue watches, for one that waits on many. `accept` takes `&self`, so several threads may
 accept from one listener.
 
 An `io::EventQueue` serves many connections on one thread: it is given
@@ -216,7 +219,8 @@ fn main() = io::println(firstLine("example.com"))
 ## Compression: `std::compress`
 
 `compress::gzip(bytes)` compresses as a `.gz` file holds, and
-`gunzip(bytes)` undoes it; `zlib` and `unzlib` are zlib's wrapping, which
+`gunzip(bytes)` undoes it, each member in turn of a file of several, as
+files joined end to end are; `zlib` and `unzlib` are zlib's wrapping, which
 a PNG and HTTP's `deflate` hold, and `deflate` and `inflate` none. What
 cannot be undone answers a `CompressError`: cut short, or not the format.
 An `Inflater` and a `Deflater` take bytes in pieces, appending what each
@@ -309,7 +313,10 @@ order, so a save written by one version of a program loads in the next,
 which has a field more or one less — in less room, with whole numbers and
 lengths in as few bytes as they need, each field's and each variant's name
 spelled once and said after by where it was, and with no text to parse.
-Bytes written before names were spelled once are read as they were:
+Bytes it did not write are an error, never a hang or a crash: a length
+longer than the bytes left, values nested deeper than
+`bytes::MOST_NESTED`, 512, and bytes after the value among them. Bytes written before names were
+spelled once are read as they were:
 
 ```wip,run
 import std::bytes
@@ -404,9 +411,18 @@ while the program is compiled, and each hole's value is percent-encoded
 as the part it stands in needs, so that it is always that part. In a path
 it cannot add a segment, in a query it cannot add a parameter, and in a
 host it cannot become a path; a port's value keeps only its digits as
-they are. A hole in the scheme or inside a `%` and its digits is refused.
+they are. An empty value where a path begins, before a `/`, is written
+`.`, the segment that stands for none, so that the two slashes cannot
+begin a host. A hole in the scheme or inside a `%` and its digits is
+refused.
 A `Url` in a hole is joined only at the start, as the URL the rest goes
-on from, and adds to whatever part it ended in:
+on from, and adds to whatever part it ended in, but a value never adds to
+the host or the port it ended in: that would name another server, and is
+refused as the program runs, with a panic at the literal, unless the
+literal's own text begins another part first, `"\(api):\(port)"`. One
+that ends at a `/` that may begin `//`, as `/` and `https:/` do, is
+followed by the literal's `/` as the literal alone would be, by a path,
+with `.` between, so that a value after it cannot be a host:
 
 ```wip,run
 import std::url::{Url}
@@ -425,9 +441,54 @@ fn main() = {
             posts.query() == "tag=a%26admin%3Dtrue",
     )
 
+    val root: Url = "/"
+    val name = "evil.com"
+    val profile: Url = "\(root)/\(name)/posts"
+    assert(profile.toStr() == "/./evil.com/posts" && profile.host().isNone())
+
     val .Ok(read) = Url::parse("http://[::1]:8080/a?b=1#c") else return
     assert(read.host() == "::1" && read.port() == .Some(8080 as u16))
     assert(Url::parse("http://example.com:80a/").isErr())
+}
+```
+
+A URL of `http`, `https`, `ws`, `wss` or `ftp` names a host, and so does
+one with no scheme that begins `//`, which takes the scheme of the page
+it is read on. A literal of one with none is refused: while the program
+is compiled where its own text has none, and as it runs, with a panic,
+where a value leaves the host empty, `"https://\(host)/x"`,
+`"http://[\(address)]/x"` or `"//\(host)/x"` with `host` or `address`
+empty. A reader may take what follows the
+slashes of such a URL as its host: read on an `https` page, `///x` is a
+request to the server `x`. `file:///x` names none, and a URL of any other
+scheme may have an empty host. `Url::parse` reads a URL with none, which
+`std::http` refuses to send; joined, it is what the rest goes on from,
+unless what follows it stands where a reader would take its host from.
+
+```wip,error=E0486
+import std::url::{Url}
+
+fn main() = {
+    val home: Url = "https:///index.html"
+    val script: Url = "///lib.js"
+}
+```
+
+A segment of the path that is `.` or `..`, of which a value wrote any,
+alone, with other values or with the literal's own text, is refused as
+the program runs, with a panic at the literal: whoever reads the URL
+takes it as a step to another resource, and no encoding stops that, since
+a reader decodes `%2E` to a `.` before it steps. A value with a dot among
+other text is a name, `..txt` or `...`, and a `..` the literal writes
+itself is the program's own:
+
+```wip,run
+import std::url::{Url}
+
+fn main() = {
+    val name = "..."
+    val listed: Url = "/files/\(name)/../index"
+    assert(listed.path() == "/files/.../../index")
 }
 ```
 
@@ -467,16 +528,18 @@ fn main() = {
 browser's tokenizer does, tag and attribute names in any case. Between
 tags, in `<title>` and `<textarea>`, and in a quoted attribute's value, a
 value's `&`, `<`, `>`, `"` and `'` are written as entities. In a link's
-value — `href`, `src`, `action`, `formaction`, `cite`, `poster`, `data` and
-`manifest` — a `:` a value writes before the link's scheme is known is
-written `%3A` unless the scheme is `http`, `https` or `mailto`, so that
-`javascript:` from outside is a relative path, which runs nothing and
-still names the file it spells.
+value — `href`, SVG's `xlink:href`, `src`, `action`, `formaction`, `cite`,
+`poster`, `data` and `manifest` — the `:` that ends a scheme a value wrote
+any of is written `%3A`, whether the value wrote it or the literal did,
+unless the scheme is `http`, `https` or `mailto`, so that `javascript:`
+from outside is a relative path, which runs nothing and still names the
+file it spells.
 
 Anywhere else a value is not written safely by entities, and a hole there
 is refused: inside `<script>` or `<style>`; in `style`, `srcset`, `srcdoc`
-and any attribute whose name starts `on`; in an attribute's value with no
-quotes; in a tag, between its attributes or in its name; and in a comment
+and any attribute whose name starts `on`; in `attributeName`, `values`,
+`from`, `to` and `by` of SVG's `<set>` and `<animate…>`, which set another
+attribute, a link among them; in an attribute's value with no quotes; in a tag, between its attributes or in its name; and in a comment
 or a doctype. Where a hole is follows from the literal's own text, so
 `Html`'s `refusal` reads each literal as it reads a page, and the compiler
 asks it of every literal that builds `Html`: a refused hole is an error
@@ -543,7 +606,11 @@ with a panic at the call.
 
 A pattern is compiled once and then matched, searched and replaced with.
 Matching takes time in proportion to the text times the pattern, whatever
-either holds: no pattern backtracks without end.
+either holds: no pattern backtracks without end. Nor does a pattern from
+outside grow without end: repetitions nested in one another multiply, and
+one that would compile to more than `regex::MOST_INSTRUCTIONS`, 200000,
+or nest groups and repetitions deeper than `regex::MOST_NESTED`, 250, is
+refused.
 
 `Regex` is a template: where one is expected, a literal is its pattern,
 checked while the program is compiled and compiled where the literal

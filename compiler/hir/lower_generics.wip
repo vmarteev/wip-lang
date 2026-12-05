@@ -57,6 +57,13 @@ extend Inference {
 }
 
 /// The arguments of a solution, those not known yet the error type.
+/// Where a path's steps have come to: a place of a type, or a variant of
+/// an enum, before its `?` and after it.
+enum PathAt {
+	Place(ty: Ty)
+	Variant(ty: Ty, variant: i64, passed: bool)
+}
+
 fn solved(solution: &[Option<Ty>]): Vec<Ty> = {
 	val args: Vec<Ty> = [
 		for t in solution do
@@ -255,6 +262,7 @@ extend Lowerer {
 
 	/// Reads the constraints of `params` into `defs`, their parameters.
 	var fn constrain(params: &[ast::GenericParam], defs: &var Vec<GenericParamDef>) = {
+		self.pinnedCopy(&params, &var defs)
 		// With the names in scope, `C: Items<T>` can be read.
 		val outer = self.typeParams.len()
 		for def in defs do
@@ -320,6 +328,67 @@ extend Lowerer {
 			defs[i].interfaces = interfaces
 		}
 		self.typeParams.truncate(outer)
+		// A type's and an interface's wait until every interface's header is
+		// read (`pinDeclared`).
+		if !self.declaring then
+			self.pinnedBounds(outer, &var defs)
+	}
+
+	/// A parameter a constraint pins a decided type to, `A` of `V: Gpu<A>`,
+	/// is `copy` where the interface's header says the type is, `type
+	/// Handle: copy`. Read before any type names it, since a parameter's
+	/// type says whether it is `copy`.
+	var fn pinnedCopy(params: &[ast::GenericParam], defs: &var Vec<GenericParamDef>) = {
+		for param in params {
+			for bound in param.bounds {
+				if self.isCopy(&bound) then
+					continue
+
+				val .Some(id) = self.interfaceAtQuietly(&bound.module, bound.name) else continue
+				val generics = &self.program.interfaces[id].generics
+				for (k, arg) in bound.args.indexed() {
+					if k >= generics.len() || !generics[k].decided || !generics[k].copy then
+						continue
+
+					val .Named(name, args) = self.ast.types[arg].kind else continue
+					if !args.isEmpty() then
+						continue
+
+					for j in 0..defs.len() do
+						if params[j].name.sym == name then
+							defs[j].copy = true
+				}
+			}
+		}
+	}
+
+	/// A parameter a constraint pins a decided type to, `A` of `V: View<A>`,
+	/// meets what the interface's header promises of that type, `type
+	/// Action: Clone`, with nothing written beside it: the implementation
+	/// chose it, and was checked.
+	var fn pinnedBounds(outer: i64, defs: &var Vec<GenericParamDef>) = {
+		for i in 0..defs.len() {
+			for c in defs[i].interfaces.clone() {
+				val args = self.program.types.list(c.args).toVec()
+				val decided: Vec<bool> = [
+					for g in self.program.interfaces[c.interfaceId].generics do
+						yield g.decided
+				]
+				for (k, arg) in args.indexed() {
+					if k >= decided.len() || !decided[k] then
+						continue
+
+					val .Param(pinned) = self.kind(arg) else continue
+					val at = pinned.index as i64 - outer
+					if at < 0 || at >= defs.len() then
+						continue
+
+					for bound in self.boundsOfDecided(c.interfaceId, k as u32, c.args) do
+						if !defs[at].interfaces.contains(&bound) then
+							defs[at].interfaces.push(bound)
+				}
+			}
+		}
 	}
 
 	/// The types a constraint's interface takes, checked against what it
@@ -341,11 +410,20 @@ extend Lowerer {
 		for i in 0..bound.args.len() {
 			val arg = bound.args[i]
 			val ty = self.typeArg(arg)
-			self.checkCopy(ty, &generics[i], self.ast.types[arg].span)
-			self.checkConstraints(ty, &generics[i], self.ast.types[arg].span)
 			args.push(ty)
 		}
-		val all = self.interfaceDefaults(id, args, constrained)
+		val all = self.interfaceDefaults(id, args.clone(), constrained)
+		for i in 0..bound.args.len() {
+			// A parameter that pins a decided type, `A` of `V: View<A>`, is
+			// given what the header promises of it, which is not asked here.
+			// What the interface's own constraints name of its other
+			// parameters, `B: Maker<A>`, are the arguments beside it.
+			if !generics[i].decided || !(self.kind(args[i]) is .Param(..)) {
+				val span = self.ast.types[bound.args[i]].span
+				self.checkCopy(args[i], &generics[i], span)
+				self.checkConstraintsIn(args[i], &generics[i], span, &all)
+			}
+		}
 		return self.program.types.internList(&all)
 	}
 
@@ -520,7 +598,8 @@ extend Lowerer {
 		val file = self.ast
 		val span = file.types[id].span
 		return match file.types[id].kind {
-			.Length(value) => self.intern(.Count(value))
+			.Length(value) =>
+				if self.lengthFits(value, span) then self.intern(.Count(value)) else ERROR
 			.Named(name: sym, args) if args.isEmpty() => {
 				if self.lengthParam(sym) is .Some(param) then
 					return param
@@ -535,7 +614,7 @@ extend Lowerer {
 					return .None
 
 				match self.arrayLen(.Name(name:)) {
-					.Some(value) => Option::Some(self.intern(.Count(value)))
+					.Some(value) => self.intern(.Count(value))
 					.None => ERROR
 				}
 			}
@@ -704,10 +783,11 @@ extend Lowerer {
 
 	/// Type arguments written after `::` in an expression, for an item whose
 	/// name is segment `expectedAfter` of the path. Nothing in each slot the
-	/// caller must infer.
+	/// caller must infer. `generics` are the item's from its `first`.
 	var fn explicitTypeArgs(
 		name: Symbol,
 		generics: &[GenericParamDef],
+		first: i64,
 		typeArgs: Option<&ast::TypeArgs>,
 		expectedAfter: i64,
 	): Vec<Option<Ty>> = {
@@ -745,11 +825,35 @@ extend Lowerer {
 			val arg = typeArgs.args[i]
 			val ty = self.typeArgFor(arg, &generics[i])
 			self.checkCopy(ty, &generics[i], self.ast.types[arg].span)
-			self.checkConstraints(ty, &generics[i], self.ast.types[arg].span)
 			written.push(ty)
 		}
+		val tys = self.withDefaults(&generics, written, typeArgs.span)
+		// A constraint may name another of the item's parameters, `V:
+		// Maker<A>`: each argument written is checked with every argument
+		// known. Those before `first`, a type's where a method's own are
+		// written, are known once the call is, and what names them is checked
+		// then.
+		var solution: Vec<Ty> = [
+			for _ in 0..first do
+				yield ERROR
+		]
+		solution.pushAll(&tys)
+		for i in 0..given {
+			var waits = false
+			for before in 0..first do
+				if self.constraintNames(&generics[i], before as u32) then
+					waits = true
+
+			if !waits then
+				self.checkConstraintsIn(
+					tys[i],
+					&generics[i],
+					self.ast.types[typeArgs.args[i]].span,
+					&solution,
+				)
+		}
 		val all: Vec<Option<Ty>> = [
-			for t in self.withDefaults(&generics, written, typeArgs.span) do
+			for t in tys do
 				yield t
 		]
 		return all
@@ -890,7 +994,7 @@ extend Lowerer {
 			(.Ref(inner: d, ..) | .Own(inner: d), .Fn(..)) if types.kind(d) is .Fn(
 				..,
 			) => self.unify(d, found, &var solution)
-			(.Fn(params: d, ret: dRet), .Fn(params: f, ret: fRet)) => {
+			(.Fn(params: d, ret: dRet, ..), .Fn(params: f, ret: fRet, ..)) => {
 				self.unifyLists(d, f, &var solution)
 				self.unify(dRet, fRet, &var solution)
 			}
@@ -941,6 +1045,218 @@ extend Lowerer {
 		.Lambda(..) => true
 		.Unary(op: .Own, operand, ..) => self.ast.exprs[operand].kind is .Lambda(..)
 		_ => false
+	}
+
+	/// A chain that begins with a dot, which is a path where a function
+	/// that lends a place is expected, written alone or owned, `own
+	/// .items[at]`: the chain, whose halves are the parser's.
+	fn pathIn(e: ast::ExprId): Option<ast::ExprId> = {
+		// One that works an index out is the value of the block that keeps it.
+		val written = match self.ast.keptPaths.get(&e) {
+			.Some(kept) => kept.path
+			.None => e
+		}
+		val chain = match self.ast.exprs[written].kind {
+			.Unary(op: .Own, operand, ..) => operand
+			_ => written
+		}
+		if self.ast.paths.contains(&chain) || self.ast.maybePaths.contains(&chain) then
+			return chain
+
+		return .None
+	}
+
+	/// The type arguments in the place of a lending pair, or of one of its
+	/// halves, learnt from the path given for it, `e`: where the pair's root
+	/// is known, its place is worked out by the path's steps.
+	var fn learnFromPath(e: ast::ExprId, declared: Ty, solution: &var Vec<Option<Ty>>) = {
+		val .Some((root, place)) = self.lentEnds(declared) else return
+		if !self.resolved(root, &solution) || self.resolved(place, &solution) then
+			return
+
+		val .Some(chain) = self.pathIn(e) else return
+		val args = solved(&solution)
+		val .Some(.Place(leaf)) = self.pathStep(chain, self.program.types.subst(root, &args)) else {
+			return
+		}
+		self.unify(place, leaf, &var solution)
+	}
+
+	/// A path whose place nothing says, its type arguments still open after
+	/// the other operands. Where its root is known, its halves are checked
+	/// with the place left open, so that a step that names nothing is
+	/// reported where it is; where it is not, it is refused as a path with
+	/// nothing to say what it is a path of.
+	var fn pathLeftOpen(e: ast::ExprId, declared: Ty, solution: &[Option<Ty>]): ExprId = {
+		val span = self.ast.exprs[e].span
+		if self.lentEnds(declared) is .Some((root, _)) && self.resolved(root, &solution) {
+			val before = self.diagnostics.len()
+			// The place open, as a type nothing is: what its steps find is
+			// checked, and nothing is said of the place.
+			val args: Vec<Ty> = [
+				for t in solution do
+					yield t.unwrapOr(NEVER)
+			]
+			val checked = self.infer(e, self.program.types.subst(declared, &args))
+			if self.diagnostics.len() > before then
+				return checked
+
+			self.report(
+				Diagnostic::error(
+					CANNOT_INFER,
+					"the type of this path's place is not known",
+					span,
+					"its steps do not say it",
+				).withHelp("write the call's type arguments"),
+			)
+			return self.errorExpr(span)
+		}
+		self.report(
+			Diagnostic::error(
+				CANNOT_INFER,
+				"nothing says what this path is a path of",
+				span,
+				"its root is a type argument nothing else gives",
+			).withHelp(
+				"write the call's type arguments, or give it a value of the root's type beside the path",
+			).withNote("a path's steps say the type of its place, but not of what it begins from"),
+		)
+		return self.errorExpr(span)
+	}
+
+	/// What a lending pair, or a half of one, lends from, and the place it
+	/// lends: `S` and `T` of `lend (s: &S) => &T` and of `lend (s: &S) =>
+	/// Option<&T>`.
+	fn lentEnds(declared: Ty): Option<(Ty, Ty)> = {
+		var code = match self.lendingHalves(declared) {
+			.Some((read, _)) => read
+			.None => declared
+		}
+		while self.kind(code) is .Own(inner) | .Ref(inner, ..) do
+			code = inner
+
+		val .Fn(params, ret, ..) = self.kind(code) else return .None
+		val list = self.program.types.list(params)
+		if list.len() != 1 then
+			return .None
+
+		val .Ref(inner: root, ..) = self.kind(list[0]) else return .None
+		val place = match self.maybePlace(ret) {
+			.Some(place) => place
+			.None => {
+				val .Ref(inner, ..) = self.kind(ret) else return .None
+				inner
+			}
+		}
+		return (root, place)
+	}
+
+	/// Where a path's chain, `e`, is in `root`, worked out by its steps as the
+	/// expressions they stand for would be: a field, an index, through an
+	/// `Option` by `?`, and into a variant named before its `?`. Nothing where
+	/// a step names nothing, which the path's halves report as they are
+	/// checked.
+	var fn pathStep(e: ast::ExprId, root: Ty): Option<PathAt> = match self.ast.exprs[e].kind {
+		.Path(leadingDot: true, segments, typeArgs: .None) if segments.len() == 1 => self.fieldStep(
+			root,
+			segments[0].sym,
+		)
+		.Field(base, name, typeArgs: .None) => match self.pathStep(base, root)? {
+			.Place(ty) => self.fieldStep(ty, name.sym)
+			.Variant(ty, variant, passed: true) => {
+				val .Enum(id, ..) = self.kind(ty) else return .None
+				val fields = &self.program.enums[id].variants[variant].fields
+				for (i, field) in fields.indexed() do
+					if field.name == name.sym then
+						return PathAt::Place(ty: self.variantFieldTy(ty, variant, i))
+
+				Option::None
+			}
+			.Variant(..) => .None
+		}
+		// `[id]?`: an index that may find nothing, whose place is the element.
+		.Try(inner) if self.ast.exprs[inner].kind is .Index(..) => self.pathStep(inner, root)
+		.Try(inner) => match self.pathStep(inner, root)? {
+			.Variant(ty, variant, ..) => PathAt::Variant(ty:, variant:, passed: true)
+			.Place(ty) => {
+				val .Enum(id, args) = self.kind(self.unref(ty)) else return .None
+				if self.program.preludeItems.enumeration(.Option) != id then
+					return .None
+
+				PathAt::Place(ty: self.program.types.list(args)[0])
+			}
+		}
+		.Index(base, ..) => {
+			val .Place(container) = self.pathStep(base, root)? else return .None
+			val ty = self.unref(container)
+			match self.kind(ty) {
+				.Array(elem, ..) | .ArrayOf(elem, ..) | .Slice(elem) | .Slots(inner: elem) => PathAt::Place(
+					ty: elem,
+				)
+				_ => self.indexedBy(ty)
+			}
+		}
+		_ => .None
+	}
+
+	/// A field's place in `ty`, or the variant of an enum named by `name`,
+	/// which a `?` follows.
+	var fn fieldStep(ty: Ty, name: Symbol): Option<PathAt> = {
+		val owner = self.unref(ty)
+		return match self.kind(owner) {
+			.Struct(id, ..) => {
+				for (i, field) in self.program.structs[id].fields.indexed() do
+					if field.name == name then
+						return PathAt::Place(ty: self.structFieldTy(owner, i))
+
+				Option::None
+			}
+			.Enum(id, ..) => {
+				for (i, variant) in self.program.enums[id].variants.indexed() do
+					if variant.name == name then
+						return PathAt::Variant(ty: owner, variant: i, passed: false)
+
+				Option::None
+			}
+			_ => .None
+		}
+	}
+
+	/// What `x[i]` lends of a type of its own, or of a type parameter by its
+	/// constraints: its `Index`'s value, or its `Sequence`'s item.
+	var fn indexedBy(ty: Ty): Option<PathAt> = {
+		if self.constraintsOf(ty) is .Some(constraints) {
+			for constraint in constraints {
+				val args = self.program.types.list(constraint.args)
+				if self.program.preludeItems.interfaceOf(.Index) == constraint.interfaceId &&
+					args.len() == 2 {
+					return PathAt::Place(ty: args[1])
+				}
+				if self.program.preludeItems.interfaceOf(.Sequence) == constraint.interfaceId &&
+					args.len() == 1 {
+					return PathAt::Place(ty: args[0])
+				}
+			}
+			return .None
+		}
+		val span = Span::new(0, 0)
+		if self.program.preludeItems.interfaceOf(.Index) is .Some(index) &&
+			self.implementedArgs(ty, index, span) is .Some(args) &&
+			args.len() == 2 {
+			return PathAt::Place(ty: args[1])
+		}
+		val sequence = self.program.preludeItems.interfaceOf(.Sequence)?
+		val args = self.implementedArgs(ty, sequence, span)?
+		return if args.len() == 1 then PathAt::Place(ty: args[0]) else .None
+	}
+
+	/// A type with the references around it taken off.
+	fn unref(ty: Ty): Ty = {
+		var inner = ty
+		while self.kind(inner) is .Ref(inner: of, ..) | .Own(inner: of) do
+			inner = of
+
+		return inner
 	}
 
 	/// A name or a path given where a function is declared: a generic
@@ -1072,11 +1388,18 @@ extend Lowerer {
 				val toldItsType =
 					self.isLambda(operand.expr) ||
 					self.namesFunctionFor(operand.expr, operand.declared)
-				val deferred = pass == 0 && (self.takesExpectedType(operand.expr) || toldItsType)
-				val known = self.resolved(operand.declared, &solution)
-				if deferred && !known then
+				// A path waits as a lambda does, and then its steps say the type
+				// arguments of its place, where its root is known.
+				val path = self.pathIn(operand.expr).isSome()
+				val deferred =
+					pass == 0 && (self.takesExpectedType(operand.expr) || toldItsType || path)
+				if deferred && !self.resolved(operand.declared, &solution) then
 					continue
 
+				if path then
+					self.learnFromPath(operand.expr, operand.declared, &var solution)
+
+				val known = self.resolved(operand.declared, &solution)
 				// An argument may be written `&place`, and lent where nothing
 				// else may be.
 				val id = if known {
@@ -1089,13 +1412,13 @@ extend Lowerer {
 						operand.isArg => self.checkArgument(operand.expr, declared, operand.context)
 						else => self.checkIn(operand.expr, declared, operand.context)
 					}
-				} else {
+				} else if path then self.pathLeftOpen(operand.expr, operand.declared, &solution) else {
 					// A lambda takes its parameters' types from what is expected,
 					// so it is given what is known of the declared type; what is
 					// not known is inferred from its body.
 					val hint: Option<Ty> = if toldItsType {
 						val args = solved(&solution)
-						Option::Some(self.program.types.subst(operand.declared, &args))
+						self.program.types.subst(operand.declared, &args)
 					} else .None
 					val inferred =
 						if operand.isArg then self.inferArgument(operand.expr, hint)
@@ -1255,8 +1578,17 @@ extend Lowerer {
 		}
 		val tys = solved(&solution)
 		for i in 0..tys.len() {
-			if given[i] then
+			// One written, whose constraint names a parameter the use decides,
+			// was not checked where it was written, and is now.
+			if given[i] {
+				for other in 0..tys.len() {
+					if !given[other] && self.constraintNames(&generics[i], other as u32) {
+						self.checkConstraintsIn(tys[i], &generics[i], span, &tys)
+						break
+					}
+				}
 				continue
+			}
 
 			val ty = tys[i]
 			if self.holdsVarRef(ty) then
@@ -1270,7 +1602,9 @@ extend Lowerer {
 						"a `&` reference may stand for a type parameter, as a view may, but a `&var` is a parameter's alone",
 					),
 				)
-			else {
+			else if !generics[i].decided {
+				// A type an implementation decides was checked against the
+				// header where it was decided, and a constraint's is promised.
 				self.checkCopy(ty, &generics[i], span)
 				self.checkConstraintsIn(ty, &generics[i], span, &tys)
 			}

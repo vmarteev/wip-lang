@@ -9,7 +9,9 @@ import syntax::{
 	Code,
 	Diagnostic,
 	Edit,
+	FN_VALUE_REF,
 	IMPLICIT_AS_VALUE,
+	LAMBDA_PARAMS,
 	MISMATCHED_TYPES,
 	NAMED_ARGUMENT_TO_VALUE,
 	NAMED_VARIADIC_ARGUMENT,
@@ -55,6 +57,7 @@ extend Lowerer {
 		rest: Option<ast::ExprId>,
 		hint: Option<Ty>,
 		wanted: Option<Wanted>,
+		chain: bool,
 		span: Span,
 	): ExprId = {
 		val file = self.ast
@@ -133,11 +136,36 @@ extend Lowerer {
 			}
 			_ => {}
 		}
-		val c = self.infer(callee, .None)
-		val ty = self.tyOf(c)
+		var c = self.infer(callee, .None)
+		var ty = self.tyOf(c)
+		// A step of a lambda's chain, `place(&s)?`, which the half that
+		// writes calls with the rest of the chain: a pair whose place may not
+		// be there, never a function that answers a value.
+		if chain && !self.isPoisoned(ty) && !self.partialPair(ty) {
+			self.report(
+				Diagnostic::error(LAMBDA_PARAMS, "a step of this chain reads a value, which has no place to write", span, "calls \(self.tyName(ty)), not a pair").withNote(
+					"the pair's writing half is made from the chain, and lends the place at its end; each step of it names a place in the one before",
+				).withHelp(
+					"call a pair here, whose place may not be there: `lend (c: &C) => Option<&T>`",
+				),
+			)
+			// Its arguments are the half's own: the rest of the chain, which
+			// says nothing more.
+			return self.errorExpr(span)
+		}
+		// A lending pair is called through its half that reads where its
+		// reference argument is written `&`, and the half that writes where
+		// it is written `&var`, as a `lend fn`'s call is.
+		if self.lendingHalves(ty) is .Some((read, write)) {
+			val writes = self.pairWrites(read, &args)
+			val half = if writes then write else read
+			c = self.alloc(.Field(base: c, index: if writes then 1 else 0), half, calleeExpr.span)
+			ty = half
+		}
 		// A closure is called like any other function value; its code takes
 		// what it captured first.
-		if self.kind(ty) is .Ref(inner, ..) | .Own(inner) && self.kind(inner) is .Fn(params, ret) {
+		if self.kind(ty) is .Ref(inner, ..) | .Own(inner) &&
+			self.kind(inner) is .Fn(params, ret, ..) {
 			if firstName(&names) is .Some(name) then
 				self.report(
 					Diagnostic::error(
@@ -150,9 +178,18 @@ extend Lowerer {
 					),
 				)
 
+			// One that changes what it captured is lent `&var` for its call,
+			// from a place that may be written, as a `var fn`'s receiver is.
+			if self.kind(ty) is .Own(..) && self.kind(inner) is .Fn(writes: true, ..) {
+				if self.placeRoot(c) !is .NotAPlace then
+					self.requireWritable(c, .Call)
+
+				val lent = self.intern(.Ref(inner: ty, kind: .Var))
+				c = self.alloc(.Ref(c), lent, calleeExpr.span)
+			}
 			return self.callClosure(c, params, ret, &args, span)
 		}
-		if self.kind(ty) is .Fn(params, ret) {
+		if self.kind(ty) is .Fn(params, ret, ..) {
 			if firstName(&names) is .Some(name) then
 				self.report(
 					Diagnostic::error(
@@ -564,6 +601,7 @@ extend Lowerer {
 					self.text(self.program.fns[callee].name) == "copies"
 			val tys = self.finishTypeArgs(&name, &written, &generics, inference, span)
 			self.state.copiesCalled = false
+			self.closureAsValue(callee, &name, &generics, &tys, span)
 			// An array passed as the slice it lends goes in converted to one.
 			if sliced {
 				val declaredTys: Vec<Ty> = [
@@ -592,6 +630,65 @@ extend Lowerer {
 			return self.alloc(.Deref(call), pointee, span)
 
 		return call
+	}
+
+	/// Refuses a type parameter of `callee` solved as a function type where
+	/// its signature takes or answers it behind a `&` or a `&var`. There the
+	/// solved type is a closure's, `&(…) => R`, and the generic code reads
+	/// it as a reference to a value of its parameter, which it may copy
+	/// out, as `clone` does, past what the closure captured, or write a
+	/// function value over. Behind an `own` it is an owned closure, which
+	/// generic code holds and passes on as one, as a block for C is made of
+	/// it: refused only where the code could be taken out of it, where the
+	/// parameter may be copied or is itself taken or answered, as `unbox`
+	/// answers it. A function value given as the parameter itself is a
+	/// value.
+	var fn closureAsValue(
+		callee: FnId,
+		name: str,
+		generics: &[GenericParamDef],
+		tys: &[Ty],
+		span: Span,
+	) = {
+		var declared: Vec<Ty> = [
+			for p in self.program.fns[callee].params do
+				yield p.ty
+		]
+		declared.push(self.program.fns[callee].ret)
+		for index in 0..tys.len() {
+			if index >= generics.len() || self.kind(tys[index]) !is .Fn(..) then
+				continue
+
+			val at = index as u32
+			val types = &self.program.types
+			val isParam = (ty: Ty) => types.kind(ty) is .Param(param) && param.index == at
+			val behindRef = declared.any((ty) => types.any(ty, (kind) =>
+				kind is .Ref(inner, ..) && isParam(inner)))
+			val behindOwn = declared.any((ty) => types.any(ty, (kind) =>
+				kind is .Own(inner) && isParam(inner)))
+			val copied =
+				generics[index].copy ||
+				generics[index].interfaces.any((c) => self.program.isClone(c.interfaceId))
+			val takenOut = behindOwn && (copied || declared.any((ty) => isParam(ty)))
+			if !behindRef && !takenOut then
+				continue
+
+			val param = String::of(self.text(generics[index].name))
+			val code = self.tyName(tys[index])
+			val (behind, how) =
+				if behindRef then
+					(
+						"a reference",
+						"reads a `&\(param)` as a value it may copy, as `clone` copies it",
+					)
+				else ("an `own`", "may take the code out of the `own<\(param)>` as a value")
+			self.report(
+				Diagnostic::error(FN_VALUE_REF, "a closure cannot be handed to generic code as a reference to a value", span, "`\(param)` would be \(code), behind \(behind)").withNote("a closure lives only as long as what it captured, and `\(name)` \(how), which would outlive that").withHelp(
+					"take it as a closure parameter, `f: &() => R`, or pass what it computes",
+				),
+			)
+			return
+		}
 	}
 
 	/// `printf(format, name, count)`: the declared parameters are checked as
@@ -707,6 +804,9 @@ extend Lowerer {
 		val matched = self.matchArguments(&slots, &args, &names, "parameter", name)
 		for slot in matched.named do
 			self.state.body.namedArguments.push((callee, (taken + slot) as u32))
+
+		for (span, slot) in matched.labels do
+			self.program.names.push((span, .Param(id: callee, index: (taken + slot) as u32)))
 
 		// `f(a < b, c > (d))` reads as one argument, `a<b, c>(d)`; that is
 		// reported, and the count would only repeat it.
@@ -1196,16 +1296,26 @@ extend Lowerer {
 		val id = self.program.typeConsts.get((owner, member.sym))?.clone()
 		self.program.names.push((typeName.span, .Owner(owner)))
 		val name = String::of(self.text(member.sym))
-		if !self.program.consts[id].isPub && self.program.consts[id].module != self.current as u32 {
+		val konst = &self.program.consts[id]
+		if !self.visible(konst.module as i64, konst.isPub, konst.isPackage) then
 			self.report(
-				Diagnostic::error(
+				if konst.isPackage then
+					Diagnostic::error(
+						PRIVATE_ITEM,
+						"`\(name)` of `\(self.typeName(owner))` is \(self.packageOwn(konst.module as i64))",
+						member.span,
+						"not `pub`",
+					).withNote(
+						"a constant of a type that says `package` is used by the modules of its package, and by no other package's",
+					)
+				else Diagnostic::error(
 					PRIVATE_ITEM,
 					"`\(name)` of `\(self.typeName(owner))` is not exported",
 					member.span,
 					"not `pub`",
 				).withNote("a constant of a type is used outside its module only if it is `pub`"),
 			)
-		}
+
 		if used.args.isSome() {
 			self.report(
 				Diagnostic::error(
@@ -1271,9 +1381,19 @@ extend Lowerer {
 	var fn moduleFn(module: i64, item: ast::Name, used: ItemUse): ExprId = {
 		val span = used.span
 		val name = String::of(self.text(item.sym))
-		// A constant of that module, which is not called.
-		if self.modules[module].consts.get(&item.sym) is .Some(id) &&
-			self.program.consts[id].isPub {
+		// A constant of that module, which is not called. One it keeps to
+		// itself, or its package to its own, is said to be, as an import of
+		// it is.
+		if self.modules[module].consts.get(&item.sym) is .Some(found) {
+			val id = found
+			if !self.visible(
+				module,
+				self.program.consts[id].isPub,
+				self.program.consts[id].isPackage,
+			) {
+				self.privateItem(module, "val", item)
+			}
+
 			val value = self.constUse(id, item.span)
 			if used.args.isSome() {
 				self.report(
@@ -1291,7 +1411,11 @@ extend Lowerer {
 		// A variable that module's C owns, read through the accessor the
 		// compiler declared for it.
 		if self.modules[module].globals.get(&item.sym) is .Some(id) &&
-			self.program.globals[id].isPub {
+			self.visible(
+				module,
+				self.program.globals[id].isPub,
+				self.program.globals[id].isPackage,
+			) {
 			val getter = self.program.globals[id].getter
 			val ty = self.program.globals[id].ty
 			if used.args.isSome() {
@@ -1371,7 +1495,7 @@ extend Lowerer {
 			self.report(self.withElsewhere(diagnostic, module, &name))
 			return self.giveUpItem(used)
 		}
-		if !self.visible(module, self.program.fns[id].isPub) then
+		if !self.visible(module, self.program.fns[id].isPub, self.program.fns[id].isPackage) then
 			self.privateItem(module, "fn", item)
 
 		// `package::besideProgram("shaders")`: a path written out is one the
@@ -1483,8 +1607,9 @@ extend Lowerer {
 	}
 
 	/// The type arguments a call writes. After a generic type's name, as
-	/// `Pair<i64>::decode(…)`, as many as the type takes are the type's, and
-	/// the method's own are inferred, as they are where none are written.
+	/// `Pair<i64>::decode(…)`, as many as the type takes are the type's, those
+	/// it leaves out its defaults, `Arena<Node>::decode(…)`, and the method's
+	/// own are inferred, as they are where none are written.
 	var fn callTypeArgs(
 		callee: FnId,
 		name: Symbol,
@@ -1500,24 +1625,28 @@ extend Lowerer {
 				for _ in 0..first do
 					yield .None
 			]
-			val written = self.explicitTypeArgs(name, &generics[first..], item.typeArgs, 0)
+			val written = self.explicitTypeArgs(name, &generics[first..], first, item.typeArgs, 0)
 			given.pushAll(&written)
 			return given
 		}
+		// The type's own parameters, with the defaults the type declares,
+		// which an `extend`'s do not repeat.
+		val owned: Vec<GenericParamDef> = match self.program.ownerOfFn(callee) {
+			.Some(owner) if self.program.fns[callee].interfaceId.isNone() => self.typeGenerics(
+				owner,
+			)
+			_ => generics[0..ownerCount].toVec()
+		}
 		val writesTheType =
 			item.typeArgs is .Some(written) &&
-			written.args.len() == ownerCount &&
+			written.args.len() >= requiredTypeArgs(&owned) &&
+			written.args.len() <= ownerCount &&
 			ownerCount > 0 &&
 			ownerCount < generics.len()
 		if !writesTheType then
-			return self.explicitTypeArgs(name, &generics, item.typeArgs, item.nameSegment)
+			return self.explicitTypeArgs(name, &generics, 0, item.typeArgs, item.nameSegment)
 
-		var given = self.explicitTypeArgs(
-			name,
-			&generics[0..ownerCount],
-			item.typeArgs,
-			item.nameSegment,
-		)
+		var given = self.explicitTypeArgs(name, &owned, 0, item.typeArgs, item.nameSegment)
 		while given.len() < generics.len() do
 			given.push(.None)
 
@@ -1535,8 +1664,41 @@ extend Lowerer {
 			.None => self.text(self.program.fns[id].name)
 		}
 		val nameSym = self.program.fns[id].name
-		val ret = self.program.fns[id].ret
+		var ret = self.program.fns[id].ret
 		val span = item.span
+		// A lending pair of a `lend fn`, or of the two halves a lending pair
+		// is declared as: each half the value of the type it is expected as.
+		if item.hint is .Some(pair) &&
+			self.lendingHalves(pair) is .Some((read, write)) &&
+			self.kind(ret) is .Ref(..) {
+			val .Some(writer) = self.writingTwin(id) else {
+				self.report(
+					Diagnostic::error(
+						NOT_A_VALUE,
+						"`\(name)` lends a place to read, and has no half that writes",
+						span,
+						"no writing half",
+					).withNote(
+						"a lending pair is both halves of a `lend fn`, or of the two projections of one name that read and write",
+					).withHelp(
+						"write it as a `lend fn`, or expect the half that reads: `(s: &S) => &T`",
+					),
+				)
+				return self.errorExpr(span)
+			}
+			var reading = item
+			reading.hint = read
+			var writing = item
+			writing.hint = write
+			val reads = self.coerce(self.fnValue(id, reading, shown), read, .None)
+			val writes = self.coerce(self.fnValue(writer, writing, shown), write, .None)
+			val .Struct(id: pairId, ..) = self.kind(pair) else panic("a lending pair is a struct")
+			return self.alloc(
+				.Struct(id: pairId, fields: [reads, writes], order: [0, 1]),
+				pair,
+				span,
+			)
+		}
 		// `@inline` promises that every call is spliced, and a call through a
 		// value has no callee to splice.
 		if self.program.fns[id].isInline {
@@ -1587,19 +1749,36 @@ extend Lowerer {
 			)
 			return self.errorExpr(span)
 		}
+		// A projection is a value that lends where it takes one reference, the
+		// one its place is in; where a place to write is wanted, a lending
+		// pair's value is its writing half.
+		var id = id
 		if self.kind(ret) is .Ref(..) {
-			self.report(
-				Diagnostic::error(
-					NOT_A_VALUE,
-					"`\(name)` is a projection, and cannot be a value yet",
-					span,
-					"lends a place",
-				).withNote(
-					"a projection lends a place to its caller; a function value returns a value",
-				).withHelp("write a lambda that calls it"),
-			)
-			return self.errorExpr(span)
+			if self.wantsWritten(item.hint) && self.writingTwin(id) is .Some(writer) then
+				id = writer
+
+			var references = 0
+			for p in self.program.fns[id].params do
+				if self.kind(p.ty) is .Ref(..) then
+					references += 1
+
+			if references != 1 {
+				self.report(
+					Diagnostic::error(
+						NOT_A_VALUE,
+						"`\(name)` takes \(plural(references, "reference", "references")), so it cannot be a value",
+						span,
+						"lends a place",
+					).withNote(
+						"a function value that lends a place takes one reference, the one its place is in, so that a call of it says what it holds",
+					).withHelp(
+						"write a projection that takes one, or call it where the place is used",
+					),
+				)
+				return self.errorExpr(span)
+			}
 		}
+		ret = self.program.fns[id].ret
 		val paramTys: Vec<Ty> = [
 			for p in self.program.fns[id].params do
 				yield p.ty
@@ -1607,7 +1786,7 @@ extend Lowerer {
 		val generics = self.program.fns[id].generics.clone()
 		val params = self.program.types.internList(&paramTys)
 		var ty = self.intern(.Fn(params:, ret:))
-		val explicit = self.explicitTypeArgs(nameSym, &generics, item.typeArgs, item.nameSegment)
+		val explicit = self.explicitTypeArgs(nameSym, &generics, 0, item.typeArgs, item.nameSegment)
 		var inference = Inference::new(explicit)
 		inference.explained = item.hint is .Some(h) && self.isPoisoned(h)
 		if item.ownerTy is .Some(ownerTy) then
@@ -1622,8 +1801,8 @@ extend Lowerer {
 			}
 			// Part by part: a call that has yet to learn what the function
 			// answers still says what it is given.
-			if self.kind(ty) is .Fn(params: mine, ret: answers) &&
-				self.kind(wanted) is .Fn(params: theirs, ret: wantedRet) {
+			if self.kind(ty) is .Fn(params: mine, ret: answers, ..) &&
+				self.kind(wanted) is .Fn(params: theirs, ret: wantedRet, ..) {
 				val given = self.program.types.list(mine).toVec()
 				val taken = self.program.types.list(theirs).toVec()
 				if given.len() == taken.len() {
@@ -1638,10 +1817,38 @@ extend Lowerer {
 		if !generics.isEmpty() {
 			val written = "\(name)<\(elided(generics.len()))>"
 			val tys = self.finishTypeArgs(&name, &written, &generics, inference, span)
+			self.closureAsValue(id, &name, &generics, &tys, span)
 			typeArgs = self.program.types.internList(&tys)
 			ty = self.program.types.subst(ty, &tys)
 		}
 		return self.alloc(.FnRef(id:, typeArgs:), ty, span)
+	}
+
+	/// Whether what is expected is a function that lends a place to write:
+	/// `(s: &var S) => &var T`, lent or owned.
+	fn wantsWritten(hint: Option<Ty>): bool = {
+		val .Some(h) = hint else return false
+		val wanted = match self.kind(h) {
+			.Ref(inner, ..) | .Own(inner) if self.kind(inner) is .Fn(..) => inner
+			_ => h
+		}
+		return self.kind(wanted) is .Fn(ret, ..) && self.kind(ret) is .Ref(kind: .Var, ..)
+	}
+
+	/// Whether a call of a lending pair whose reading half is `read` writes:
+	/// its argument for the reference the place is lent from is written
+	/// `&var`.
+	fn pairWrites(read: Ty, args: &[ast::ExprId]): bool = {
+		val code = match self.kind(read) {
+			.Own(inner) | .Ref(inner, ..) => inner
+			_ => read
+		}
+		val .Fn(params, ..) = self.kind(code) else return false
+		for (i, p) in self.program.types.list(params).indexed() do
+			if self.kind(p) is .Ref(..) && i < args.len() then
+				return self.ast.exprs[args[i]].kind is .Unary(op: .RefVar, ..)
+
+		return false
 	}
 
 	/// A call through a value of the function type `(params) => ret`.
@@ -1670,7 +1877,13 @@ extend Lowerer {
 				else self.inferArgument(a, .None)
 			yield arg
 		}]
-		return self.alloc(.CallValue(callee:, args: hirArgs), ret, span)
+		val call = self.alloc(.CallValue(callee:, args: hirArgs), ret, span)
+		// A function that lends a place is called as a projection is: its call
+		// is the place, seen through like a reference parameter.
+		if self.kind(ret) is .Ref(inner: pointee, ..) then
+			return self.alloc(.Deref(call), pointee, span)
+
+		return call
 	}
 
 	/// A call through a closure: the arguments are checked as any other
@@ -1683,18 +1896,28 @@ extend Lowerer {
 		span: Span,
 	): ExprId = {
 		val value = self.callValue(callee, params, ret, &args, span)
-		val .CallValue(args: checked, ..) = self.state.body.exprs[value].kind.clone() else {
+		// A closure that lends a place is called as a projection is, its call
+		// seen through.
+		val call = match self.state.body.exprs[value].kind {
+			.Deref(inner) => inner
+			_ => value
+		}
+		val .CallValue(args: checked, ..) = self.state.body.exprs[call].kind.clone() else {
 			panic("a call through a value was just built")
 		}
-		// The code's own type: what it captured, then the arguments.
+		val codeTy = self.codeTyOf(params, ret)
+		self.state.body.exprs[call].kind = .CallClosure(callee:, args: checked, codeTy:)
+		return value
+	}
+
+	/// The type of a closure's code: what it captured, then the arguments.
+	var fn codeTyOf(params: TyList, ret: Ty): Ty = {
 		var paramTys = Vec::of([PTR_U8])
 		for t in self.program.types.list(params) do
 			paramTys.push(t)
 
 		val list = self.program.types.internList(&paramTys)
-		val codeTy = self.intern(.Fn(params: list, ret:))
-		self.state.body.exprs[value].kind = .CallClosure(callee:, args: checked, codeTy:)
-		return value
+		return self.intern(.Fn(params: list, ret:))
 	}
 }
 

@@ -30,6 +30,7 @@ import hir::{
 	InterfaceId,
 	Layout,
 	Layouts,
+	LocationNames,
 	NEVER,
 	Program,
 	Ty,
@@ -67,6 +68,9 @@ val FRAME_TABLES: u32 = 1
 /// The name of the block of words each thread has.
 val THREAD_WORDS: u32 = 2
 
+/// The name of the table of the names a `Location` holds the numbers of.
+val LOCATION_NAMES: u32 = 3
+
 /// How many words each thread has: its allocator's, and the trace of its
 /// last error after them in a build that traces errors, as
 /// `std/prelude/trace.wip` lays them out.
@@ -86,6 +90,11 @@ pub enum Entry {
 pub struct Ir {
 	pub modules: Vec<Module>
 	pub files: Map<String, String>
+	/// The names a `Location` holds the numbers of, with their numbers, in
+	/// their order: the table of them is defined with the list of the tables
+	/// a panic reads, which is written once the parts are compiled, so that
+	/// a name the program gains changes no part but the one that names it.
+	pub locationNames: Vec<(u32, String)>
 }
 
 extend Ir {
@@ -242,7 +251,7 @@ fn bodyOf(
 			scalars(&program, &var body)
 			thread(&var body)
 		}
-		Option::Some(body)
+		body
 	}
 	.Drop(ty, inPlace) => .Some(
 		if inPlace then lowerDropInPlaceFn(&program, &interner, ty)
@@ -302,6 +311,7 @@ extend Sig {
 /// The LLVM type of a register a piece of a struct travels in.
 fn regType(reg: Reg): Type = match reg {
 	.I64 => .I(64)
+	.I128 => .I(128)
 	.F32 => .F32
 	.F64 => .F64
 }
@@ -353,6 +363,11 @@ view struct Llvm {
 	numbers: Map<String, u32>
 	/// Each function's symbol, once referred to.
 	symbols: Map<FnId, u32>
+	/// How many symbols of the program's own code each name has been given:
+	/// a function's, a drop's, a block's. The next of a name is numbered one
+	/// more, so that a symbol depends on its name and on nothing else the
+	/// program holds.
+	given: Map<String, u32>
 	/// The C symbols declared, so that one declared twice under two names is
 	/// one declaration.
 	cDeclared: Set<String>
@@ -383,6 +398,9 @@ view struct Llvm {
 	/// The runtime's functions, which C's names reach: `wip_alloc`,
 	/// `wip_panic_index` and the rest.
 	runtimeFns: Map<String, FnId>
+	/// The names a `Location` holds the numbers of: those the constants
+	/// were worked out with, and those met here.
+	locationNames: LocationNames
 }
 
 extend Llvm {
@@ -422,6 +440,7 @@ extend Llvm {
 			names: Vec(),
 			numbers: Map(),
 			symbols: Map(),
+			given: Map(),
 			cDeclared: Set(),
 			queue: Deque(),
 			debug: Debug::new(locations, optimize, codeView),
@@ -439,10 +458,12 @@ extend Llvm {
 			madeDrops: Map(),
 			signatures: Map(),
 			runtimeFns: runtime,
+			locationNames: program.locationNames.clone(),
 		)
 		llvm.global("@wip_runtime_words")
 		llvm.global("@\"wip.frame_tables\"")
 		llvm.global("@wip_thread_words")
+		llvm.global("@\"wip.location_names\"")
 		return llvm
 	}
 
@@ -502,6 +523,7 @@ extend Llvm {
 				THREAD_WORDS,
 				if self.program.tracesErrors then TRACED_THREAD_WORD_COUNT else THREAD_WORD_COUNT,
 			),
+			locationTable(LOCATION_NAMES),
 		])
 		val optimize = self.optimize
 		var functions = self.functions
@@ -521,7 +543,7 @@ extend Llvm {
 			nodes: self.debug.nodes,
 		)
 		val modules = split(module, &self.files, self.optimize)
-		return Ir(modules:, files: self.debug.paths)
+		return Ir(modules:, files: self.debug.paths, locationNames: self.locationNames.sorted())
 	}
 
 	/// A function defined, written in `file`.
@@ -651,8 +673,7 @@ extend Llvm {
 	/// the attribute says nothing; and C, which may write where it likes, is
 	/// never on either side of the call.
 	fn onlyRead(ty: Ty): bool = match self.kind(ty) {
-		.Ref(inner, kind: .Shared) =>
-			self.lt(ty) == Option::Some(Type::Ptr) && !self.changesThroughARef(inner)
+		.Ref(inner, kind: .Shared) => self.lt(ty) == Type::Ptr && !self.changesThroughARef(inner)
 		_ => false
 	}
 
@@ -754,7 +775,7 @@ extend Llvm {
 	/// as long as it is held. A value of no size may be at any address, and is
 	/// given nothing.
 	var fn referent(ty: Ty): Option<Layout> = match self.kind(ty) {
-		.Ref(inner, ..) if self.lt(ty) == Option::Some(Type::Ptr) => {
+		.Ref(inner, ..) if self.lt(ty) == Type::Ptr => {
 			val layout = self.layout(inner)
 			if layout.size > 0 then
 				layout
@@ -895,9 +916,9 @@ extend Llvm {
 						params.push(Slot::of(regType(part.reg)))
 				}
 				.Copy => params.push(Slot::of(.Ptr))
-				.Stack(size) => params.push(Slot(t: .Ptr, attrs: [
+				.Stack(size, align) => params.push(Slot(t: .Ptr, attrs: [
 					Attr::ByVal(size),
-					Attr::Align(8),
+					Attr::Align(align),
 				]))
 			}
 		}
@@ -985,12 +1006,26 @@ extend Llvm {
 			else => {
 				self.queue.pushBack(id)
 				val written = self.program.fnName(id, self.interner)
-				val symbol = "wip.\(written).\(id.index())"
-				self.global(globalName(symbol))
+				self.ownSymbol("wip.\(written)")
 			}
 		}
 		self.symbols.put(id, name)
 		return name
+	}
+
+	/// A symbol of the program's own code named `base`, and numbered after
+	/// those of the same name: a function's symbol, a drop's or a block's
+	/// changes only where something of the same name comes before it, so a
+	/// part of a split build that does not name what changed is written as
+	/// it was.
+	var fn ownSymbol(base: str): u32 = {
+		val key = String::of(base)
+		val count: u32 = match self.given.get(&key) {
+			.Some(n) => n + 1
+			.None => 1
+		}
+		self.given.put(key, count)
+		return self.global(globalName("\(base).\(count)"))
 	}
 
 	/// A runtime function by the name C knows it by.
@@ -1010,8 +1045,7 @@ extend Llvm {
 			return name
 
 		val kind = if inPlace then "drop_in_place" else "drop"
-		val symbol = "wip.\(kind).\(self.drops.len())"
-		val name = self.global(globalName(symbol))
+		val name = self.ownSymbol("wip.\(kind).\(self.program.tyName(ty, self.interner))")
 		self.drops.put(key, name)
 		self.pendingDrops.push(key)
 		return name
@@ -1247,8 +1281,7 @@ extend Llvm {
 		// one by, is a function of its own, and the function is Wip's as any
 		// other.
 		if def.exportsC && self.cCall(id) is .Some(cCall) {
-			val inner = "wip.\(name).\(id.index())"
-			val bodySymbol = self.global(globalName(inner))
+			val bodySymbol = self.ownSymbol("wip.\(name)")
 			val export = self.defineExport(id, symbol, bodySymbol, &cCall)
 			self.define(self.fileOf(def.span), export)
 			var params: Vec<Ty> = Vec()
@@ -1499,6 +1532,21 @@ fn frameTables(name: u32): Global = Global(
 	align: 8,
 )
 
+/// The table of the names a `Location` holds the numbers of, named
+/// `name`, which the program's last object defines with the list of the
+/// tables a panic reads: how many it holds, then each one's number and its
+/// text, in the order of their numbers, which `std/prelude/location.wip`
+/// searches.
+fn locationTable(name: u32): Global = Global(
+	name:,
+	linkage: .Hidden,
+	unnamedAddr: false,
+	constant: true,
+	t: arrayOf(0, .I(64)),
+	init: .None,
+	align: 8,
+)
+
 /// Bytes as a constant: an empty one a NUL, since an object holds a byte at
 /// least.
 fn byteConstant(bytes: &[u8]): Constant =
@@ -1536,10 +1584,82 @@ fn escape(text: str): String = {
 	return out
 }
 
+/// Which blocks of `function` lead only to a panic: each that calls one of
+/// `functions` that never returns, and each whose every way on is such a
+/// block, found by going over the blocks from the last until none changes.
+fn panicking(function: &Function, bySymbol: &Map<u32, i64>, functions: &[Function]): Vec<bool> = {
+	var at: Map<Label, i64> = Map()
+	for (b, block) in function.blocks.indexed() do
+		at.put(block.label, b)
+
+	var cold: Vec<bool> = [
+		for block in function.blocks do
+			yield panics(&block, &bySymbol, &functions)
+	]
+	var changed = true
+	while changed {
+		changed = false
+		var b = function.blocks.len()
+		while b > 0 {
+			b -= 1
+			if cold[b] then
+				continue
+
+			val next = successors(&function.blocks[b], &at)
+			if !next.isEmpty() && next.all((n) => cold[n]) {
+				cold[b] = true
+				changed = true
+			}
+		}
+	}
+	return cold
+}
+
+/// The blocks `block` may go on to, by their places in its function: none
+/// where it returns or nothing goes on.
+fn successors(block: &Block, at: &Map<Label, i64>): Vec<i64> = {
+	val .Some(last) = block.instructions.last() else return Vec()
+	val labels: Vec<Label> = match last.op {
+		.Br(target) => [target]
+		.CondBr(ifTrue, ifFalse, ..) => [ifTrue, ifFalse]
+		.Switch(otherwise, cases, ..) => {
+			var all: Vec<Label> = [otherwise]
+			for (_, label) in cases do
+				all.push(label)
+
+			all
+		}
+		_ => Vec()
+	}
+	return [
+		for label in labels do
+			if at.get(&label) is .Some(b) then
+				yield b
+	]
+}
+
+/// Whether `block` calls one of `functions` that never returns.
+fn panics(
+	block: &Block,
+	bySymbol: &Map<u32, i64>,
+	functions: &[Function],
+): bool = block.instructions.any((instruction) =>
+	instruction.op is .Call(call) &&
+		call.callee is .Global(index) &&
+		bySymbol.get(&index) is .Some(at) &&
+		!functions[at].returns)
+
 /// Marks the functions that are in a cycle of their direct calls: each
 /// strongly connected component of the call graph of more than one
 /// function, or of one that calls itself. Tarjan's algorithm, with a stack
 /// of its own rather than recursion, since a program's calls may run deep.
+/// A call in a block that leads only to a panic, a function that never
+/// returns, is no edge — the panic's, nor the calls that build its message:
+/// the runtime's panics are written in Wip and print through the library,
+/// and a message is built with `String`, which allocates, so every function
+/// with a bounds check or an interpolated panic would otherwise be in a
+/// cycle through the allocator, and none of them inlined; and a cycle that
+/// only the way to a panic closes runs once.
 fn markCycles(functions: &var Vec<Function>) = {
 	var bySymbol: Map<u32, i64> = Map()
 	for (at, function) in functions.indexed() do
@@ -1548,7 +1668,11 @@ fn markCycles(functions: &var Vec<Function>) = {
 	// Each function's callees among the functions, by position.
 	var callees: Vec<Vec<i64>> = Vec()
 	for function in functions {
-		val called: Vec<i64> = [for block in function.blocks {
+		val cold = panicking(&function, &bySymbol, &functions)
+		val called: Vec<i64> = [for (b, block) in function.blocks.indexed() {
+			if cold[b] then
+				continue
+
 			for instruction in block.instructions {
 				if instruction.op is .Call(call) &&
 					call.callee is .Global(index) &&

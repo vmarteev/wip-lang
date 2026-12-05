@@ -85,7 +85,9 @@ say "stage A, from the seed"
 # checkout's.
 scripts/build.sh --release --with "$work/A/bin/wip" --out "$work/B" >/dev/null
 say "stage B, built by A"
-scripts/build.sh --release --with "$work/B/bin/wip" --out "$out" >/dev/null
+# C is built beside the others, and put in `--out` only once it has passed,
+# so that `--kept` never keeps one that failed.
+scripts/build.sh --release --with "$work/B/bin/wip" --out "$work/C" >/dev/null
 say "stage C, built by B"
 
 # Every part of it: a release build's bitcode is the compiler in parts,
@@ -93,10 +95,21 @@ say "stage C, built by B"
 rm -rf "$work/B-bc" "$work/C-bc"
 mkdir -p "$work/B-bc" "$work/C-bc"
 "$work/B/bin/wip" build --release --emit llvm-bc compiler/main.wip -o "$work/B-bc/wip.bc"
-"$out/bin/wip" build --release --emit llvm-bc compiler/main.wip -o "$work/C-bc/wip.bc"
+"$work/C/bin/wip" build --release --emit llvm-bc compiler/main.wip -o "$work/C-bc/wip.bc"
 if ! diff -rq "$work/B-bc" "$work/C-bc" >/dev/null; then
     echo "error: stages B and C write different bitcode for the compiler" >&2
     exit 1
 fi
 say "B and C write the same bitcode"
+
+# The program, and what a release build writes beside it: the debugger's
+# symbols, `wip.dSYM` or `wip.debug`.
+mkdir -p "$out/bin"
+for file in "$work/C/bin/"*; do
+    rm -rf "$out/bin/${file##*/}"
+    mv "$file" "$out/bin/"
+done
+for dir in std tools; do
+    ln -sfn "$PWD/$dir" "$out/$dir"
+done
 echo "wip is $out/bin/wip: $("$out/bin/wip" --version)"

@@ -17,9 +17,12 @@ pub struct File {
 	reader: io::Reader
 }
 
+// A file closed by `close` has nothing left to close.
 extend File: Destroy {
 	var fn destroy() = {
-		libc::close(io::descriptorOf(&self.reader))
+		val fd = io::descriptorOf(&self.reader)
+		if fd >= 0 then
+			libc::close(fd)
 	}
 }
 
@@ -41,6 +44,11 @@ extend File: io::Write {
 
 				return .Err(io::lastError())
 			}
+			// Nothing written of what is left is no progress, and is not
+			// tried for ever.
+			if put == 0 then
+				return .Err(.Other(libc::EIO))
+
 			start += put
 		}
 	}
@@ -52,6 +60,9 @@ enum Opening {
 	Read
 	/// A file to write, made if it is not there and emptied if it is.
 	Create
+	/// A file to write, made if it is not there and kept as it is if it
+	/// is: what is opened before it is known that it may be emptied.
+	Write
 	/// A file to write at the end of, made if it is not there.
 	Append
 	/// A file to write, made, where nothing may be there yet.
@@ -90,6 +101,20 @@ extend File {
 
 	/// The text, all of it, as `writeAll` writes bytes.
 	pub var fn write(text: str): Result<void, io::IoError> = self.writeAll(&text)
+
+	/// Closes it, and says whether what was written was kept: a filesystem
+	/// over a network, and one past its quota, may say a write failed only
+	/// here. A file that ends without it is closed all the same, with no
+	/// one to say it to.
+	pub move fn close(): Result<void, io::IoError> = {
+		var file = self
+		val fd = io::descriptorOf(&file.reader)
+		file.reader = io::reader(-1)
+		if libc::close(fd) != 0 then
+			return .Err(io::lastError())
+
+		return
+	}
 }
 
 /// The whole file, as text. It opens, reads and closes: the `File` ends
@@ -124,6 +149,7 @@ pub fn writeFile(path: str, text: str): Result<void, io::IoError> = writeBytes(p
 pub fn writeBytes(path: str, bytes: &[u8]): Result<void, io::IoError> = {
 	var file = File::create(path)?
 	file.writeAll(&bytes)?
+	return file.close()
 }
 
 /// The file at `path` replaced by one holding `text`, whole or not at all:
@@ -185,6 +211,7 @@ fn filled(file: File, path: str, bytes: &[u8], mode: Option<i64>): Result<void, 
 	var open = file
 	open.writeAll(&bytes)?
 	open.sync()?
+	open.close()?
 	if mode is .Some(bits) then
 		setMode(path, bits)?
 
@@ -357,11 +384,19 @@ pub fn removeAll(path: str): Result<void, io::IoError> = {
 }
 
 /// The bytes of the file at `from` written to `to`, made or emptied, with
-/// its permission bits; answers how many bytes.
+/// its permission bits; answers how many bytes, once `to` is closed and
+/// the system has said it kept them. A `to` that is `from`
+/// itself, by another name or through a link, is refused and left as it
+/// was, rather than emptied before it is read.
 pub fn copy(from: str, to: str): Result<i64, io::IoError> = {
 	val about = meta(from)?
 	val source = File::open(from)?
-	var target = File::create(to)?
+	// Opened as it is, and emptied only once it is known to be another file.
+	var target = opened(to, .Write)?
+	if source.identity()? == target.identity()? then
+		return .Err(.InvalidInput)
+
+	target.empty()?
 	var block: Vec<u8> = .filled(65536, 0)
 	var copied = 0
 	while true {
@@ -372,6 +407,9 @@ pub fn copy(from: str, to: str): Result<i64, io::IoError> = {
 		target.writeAll(&block[0..got])?
 		copied += got
 	}
+	// Closed here, for what a filesystem over a network, or one whose quota
+	// is full, may say only then: that what was written was not kept.
+	target.close()?
 	setMode(to, about.mode)?
 	return copied
 }

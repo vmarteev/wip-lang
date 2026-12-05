@@ -9,7 +9,7 @@
 // themselves on the heap, and carries its own drop function so that it can
 // be dropped without knowing which lambda made it.
 
-import std::collections::{Map}
+import std::collections::{Map, Set}
 import std::mem
 import syntax as ast
 import syntax::{
@@ -19,6 +19,8 @@ import syntax::{
 	LAMBDA_PARAMS,
 	MISMATCHED_TYPES,
 	NEEDLESS_LAMBDA,
+	NEEDLESS_OWN,
+	PROJECTION_BODY,
 	Span,
 	Symbol
 }
@@ -29,8 +31,9 @@ enum CaptureKind {
 	/// Lent for one call: references to the creator's variables, `&` to read
 	/// them and `&var` to write them as well.
 	Lent(kind: RefKind)
-	/// Owned: the values themselves, copied or moved in when it is created.
-	Owned
+	/// Owned: the values themselves, copied or moved in when it is created;
+	/// changed by its calls where it `writes`, `own<var (...) => R>`.
+	Owned(writes: bool)
 	/// A generator's: references to read them through, after where it
 	/// stopped.
 	Generator
@@ -41,7 +44,7 @@ extend CaptureKind {
 	/// closure's environment holds its drop function before them.
 	fn firstField(): u32 = match self {
 		.Lent(_) => 0
-		.Owned | .Generator => 1
+		.Owned(..) | .Generator => 1
 	}
 }
 
@@ -62,6 +65,9 @@ struct Capture {
 	/// closure's type, and a closure is a pair. The name is the array's
 	/// element.
 	heldAsOne: bool
+	/// Whether an owned closure holds a copy of plain data it named through
+	/// a reference, read through it where the closure is made.
+	copied: bool = false
 }
 
 /// Where a captured variable is, in the body that makes the closure.
@@ -73,6 +79,50 @@ enum Captured {
 	/// environment that holds it — a reference, which is copied, or an owned
 	/// closure's value, which is lent.
 	Field(index: u32)
+}
+
+/// What an owned closure does with a pair it captured, where it calls one
+/// half only, there or in a closure it lends the pair to: the steps to the
+/// half, which read the half where they read the pair; the expressions of
+/// the pair, or of a reference to it, which are then the half's; and the
+/// fields of the closures' environments that hold such a reference.
+struct HalfUses {
+	steps: Vec<(FnId, ExprId)>
+	retyped: Vec<(FnId, ExprId)>
+	fields: Vec<(StructId, u32)>
+	half: Option<u32>
+}
+
+/// The expressions of `body` that another holds, or a statement, a block or
+/// an arm, or that are its value.
+fn usedExprs(body: &Body): Set<ExprId> = {
+	var used: Set<ExprId> = Set()
+	for expr in body.exprs {
+		for child in expr.kind.children() do
+			used.add(child)
+
+		for block in expr.kind.blocks() do
+			if block.value is .Some(value) then
+				used.add(value)
+
+		for arm in expr.kind.arms() {
+			used.add(arm.body)
+			if arm.guard is .Some(guard) then
+				used.add(guard)
+		}
+	}
+	for stmt in body.stmts {
+		for child in stmt.kind.children() do
+			used.add(child)
+
+		for block in stmt.kind.blocks() do
+			if block.value is .Some(value) then
+				used.add(value)
+	}
+	if body.value is .Some(value) then
+		used.add(value)
+
+	return used
 }
 
 /// A closure made of a named function, which `makeFnClosures` writes the
@@ -186,6 +236,183 @@ extend Lowerer {
 		return (lambdas, envs)
 	}
 
+	/// A type written in a lambda's twin, a lending pair's half that writes:
+	/// a `&` where the half expects `&var` is that `&var`, since the lambda
+	/// is written once, for reading, and checked again for writing, as a
+	/// `lend fn`'s body is.
+	fn writtenForWriting(lambda: ast::ExprId, written: Ty, wanted: Option<Ty>): Ty = {
+		val .Some(want) = wanted else return written
+		val .Ref(inner, kind: .Shared) = self.kind(written) else return written
+		val writes = self.kind(want) is .Ref(inner: wantInner, kind: .Var) && wantInner == inner
+		return if writes && self.isTwin(lambda) then want else written
+	}
+
+	/// Whether a lambda is another's twin, which a lending pair's writing
+	/// half is checked as, or the writing half of a path whose place may not
+	/// be there: what is said of the lambda is said of the first.
+	fn isTwin(lambda: ast::ExprId): bool = self.ast.writingHalves.contains(&lambda)
+
+	/// A lambda given where a pair whose place may not be there is expected:
+	/// the two halves the parser built from its chain; or, where its body is
+	/// no chain, refused with what one is.
+	var fn chainPair(lambda: ast::ExprId, pair: Ty, owned: bool, span: Span): ExprId = {
+		if self.ast.chainIndexes.get(&lambda) is .Some(index) {
+			self.report(
+				Diagnostic::error(
+					LAMBDA_PARAMS,
+					"an index in a lambda's chain is a name, a literal or a field of one",
+					index,
+					"worked out again by the half that writes",
+				).withNote(
+					"the pair's half that writes is made from the chain, step by step, and works a place out more than once: an index that asks something would ask it again, and might name another element",
+				).withHelp("work it out before the lambda, `val at = pick()`, and index by `at`"),
+			)
+			return self.errorExpr(span)
+		}
+		if self.ast.chains.get(&lambda) is .Some(halves) then
+			return self.halvesPair(halves.read, halves.write, pair, owned, span)
+
+		// One that lends nothing is refused as any lambda given as a pair is.
+		if !self.ast.twins.contains(&lambda) then
+			return self.lambdaPair(lambda, pair, owned, span)
+
+		val .Lambda(params, body, ..) = self.ast.exprs[lambda].kind else {
+			panic("a chain is a lambda's")
+		}
+		val (root, rootSpan) = self.chainRoot(body)
+		val diagnostic = match root {
+			.Some(sym) if params.len() == 1 && sym != params[0].name.sym => Diagnostic::error(
+				PROJECTION_BODY,
+				"a lambda lends a place of what it is given, not of what it captured",
+				rootSpan,
+				"captured",
+			).withNote(
+				"a call of it lends from its reference argument, which its type names; what it captured is its own",
+			)
+			_ if self.ast.exprs[body].kind is .Lend(..) && params.len() == 1 => Diagnostic::error(
+				LAMBDA_PARAMS,
+				"a step of this chain reads a value, which has no place to write",
+				rootSpan,
+				"answers a value",
+			).withNote(
+				"the pair's writing half is made from the chain, and lends the place at its end; each step of it names a place in the one before",
+			).withHelp(
+				"call a pair here, whose place may not be there: `lend (c: &C) => Option<&T>`",
+			)
+			_ => Diagnostic::error(
+				LAMBDA_PARAMS,
+				"a lambda given as a pair whose place may not be there lends through one chain",
+				self.ast.exprs[body].span,
+				"not one chain",
+			).withNote(
+				"the pair's writing half is made from the chain, step by step, from the lambda's one parameter",
+			).withHelp(
+				"write it as one chain, with `?` where it may end: `(s) => lend place(&s.palette?)?`",
+			)
+		}
+		self.report(diagnostic)
+		return self.errorExpr(span)
+	}
+
+	/// Where a lambda's body lends from, walked down its chain as the parser
+	/// walks it: the name at its root, or the span of the step that is no
+	/// part of a chain.
+	fn chainRoot(body: ast::ExprId): (Option<Symbol>, Span) = {
+		val .Lend(value) = self.ast.exprs[body].kind else return (.None, self.ast.exprs[body].span)
+		var root = value
+		while true {
+			match self.ast.exprs[root].kind {
+				.Field(base, typeArgs: .None, ..) | .Index(base, ..) | .Try(inner: base) =>
+					root = base
+				.Call(args, rest: .None, ..) if args.len() == 1 &&
+					self.ast.exprs[args[0]].kind is .Unary(op: .Ref, operand, ..) => root = operand
+				_ => break
+			}
+		}
+		val span = self.ast.exprs[root].span
+		return if self.ast.exprs[root].kind is .Name(symbol) then (symbol, span) else (.None, span)
+	}
+
+	/// A lending pair of a lambda: its half that reads the lambda checked
+	/// with the reading half's type, and its half that writes the lambda's
+	/// twin, the same body, checked with the writing half's, each a closure
+	/// of its own where they are owned.
+	var fn lambdaPair(lambda: ast::ExprId, pair: Ty, owned: bool, span: Span): ExprId = {
+		val .Some(twin) = self.ast.twins.get(&lambda) else {
+			self.report(
+				Diagnostic::error(
+					LAMBDA_PARAMS,
+					"a lambda given as a lending pair lends a place",
+					span,
+					"lends nothing",
+				).withHelp("lend the place of what it is given: `(s) => lend s.name`"),
+			)
+			return self.errorExpr(span)
+		}
+		// A chain that says with `?` that its place may not be there, where a
+		// pair whose place always is is expected.
+		if self.ast.chains.get(&lambda) is .Some(halves) && halves.missing {
+			self.report(
+				Diagnostic::error(
+					MISMATCHED_TYPES,
+					"this lambda's place may not be there, and \(self.tyName(pair)) lends one that always is",
+					span,
+					"may not be there",
+				).withHelp(
+					"expect a pair whose place may not be there: `lend (s: &S) => Option<&T>`",
+				).withNote(
+					"a `?` in a lambda's chain says where the place it lends may be missing",
+				),
+			)
+			return self.errorExpr(span)
+		}
+		return self.halvesPair(lambda, twin, pair, owned, span)
+	}
+
+	/// A lending pair of two lambdas: `reading` checked with the half that
+	/// reads, and `writing` with the half that writes, each a closure of its
+	/// own where they are owned. A lambda and its twin, or a path's two
+	/// halves where its place may not be there.
+	var fn halvesPair(
+		reading: ast::ExprId,
+		writing: ast::ExprId,
+		pair: Ty,
+		owned: bool,
+		span: Span,
+	): ExprId = {
+		val .Some((read, write)) = self.lendingHalves(pair) else panic("a lending pair's type")
+		val reported = self.errorsReported()
+		self.state.sharingHalf = owned
+		val outerHalves = self.state.halvesOf.replace(pair)
+		val reads = self.lambda(reading, read, owned, span)
+		self.state.sharingHalf = false
+		// What is wrong with the body is said once, of the half that reads.
+		if self.errorsReported() > reported {
+			self.state.halvesOf = outerHalves
+			return self.errorExpr(span)
+		}
+		val writes = self.lambda(writing, write, owned, span)
+		self.state.halvesOf = outerHalves
+		val .Struct(id, ..) = self.kind(pair) else panic("a lending pair is a struct")
+		return self.alloc(.Struct(id:, fields: [reads, writes], order: [0, 1]), pair, span)
+	}
+
+	/// Whether what is expected is a function that lends a place, lent,
+	/// owned or plain, or a lending pair of two: where a chain that begins
+	/// with a dot, `.darkMode`, is the path it was written for, the lambda
+	/// that lends that place.
+	fn lendingExpected(hint: Option<Ty>): bool = {
+		val .Some(h) = hint else return false
+		if self.lendingHalves(h).isSome() then
+			return true
+
+		val wanted = match self.kind(h) {
+			.Ref(inner, ..) | .Own(inner) if self.kind(inner) is .Fn(..) => inner
+			_ => h
+		}
+		return self.kind(wanted) is .Fn(ret, ..) && self.kind(ret) is .Ref(..)
+	}
+
 	var fn lambda(exprId: ast::ExprId, hint: Option<Ty>, owned: bool, span: Span): ExprId = {
 		val file = self.ast
 		val .Lambda(params, ret, body) = file.exprs[exprId].kind else {
@@ -198,14 +425,17 @@ extend Lowerer {
 		if hint is .Some(ty) then
 			expectedFn = match self.kind(ty) {
 				.Ref(inner, kind) if self.kind(inner) is .Fn(..) => (inner, .Lent(kind))
-				.Own(inner) if self.kind(inner) is .Fn(..) => (inner, .Owned)
+				.Own(inner) if self.kind(inner) is .Fn(writes, ..) => (inner, .Owned(writes:))
 				.Fn(..) => (ty, .None)
 				_ => .None
 			}
 
-		val expectsOwned = expectedFn is .Some((_, .Some(.Owned)))
-		// An owned closure is written with `own`, as every other allocation
-		// is; the type alone does not make one.
+		val expectsOwned = expectedFn is .Some((_, .Some(.Owned(..))))
+		// An owned closure that captures something is written with `own`, as
+		// every other allocation is; one that captures nothing is one where
+		// it is expected as it is written, as a named function is, and
+		// allocates nothing. Which it is, its body says.
+		val ownUnwritten = !owned && expectsOwned
 		if owned {
 			if expectedFn.isSome() && !expectsOwned {
 				self.report(
@@ -224,18 +454,6 @@ extend Lowerer {
 				)
 				return self.errorExpr(span)
 			}
-		} else if expectsOwned {
-			self.report(
-				Diagnostic::error(
-					MISMATCHED_TYPES,
-					"expected \(self.tyName(hint.unwrap())), found a lambda",
-					span,
-					"a lambda that is not owned",
-				).withNote(
-					"an owned closure holds what it captured on the heap, so it is written with `own`, as every other allocation is",
-				).withFix("write `own` before it", [Edit::insert(span.lo, "own ")]),
-			)
-			return self.errorExpr(span)
 		}
 		// With `own` written, it is an owned closure whether or not a type is
 		// expected: its parameters' types are then written, as any lambda's
@@ -248,14 +466,14 @@ extend Lowerer {
 		self.state.keepingClosure = false
 		val kept = keeping && !owned && expectedFn.isNone()
 		val closure: Option<CaptureKind> =
-			if owned then .Owned
+			if owned then .Owned(writes: expectedFn is .Some((_, .Some(.Owned(writes: true)))))
 			else match expectedFn {
 				.Some((_, kind)) => kind
 				.None => if kept then .Lent(.Var) else .None
 			}
 		// The types the expected function type gives, where it is one.
 		var expected: Option<(Vec<Ty>, Ty)> = .None
-		if expectedFn is .Some((inner, _)) && self.kind(inner) is .Fn(params: list, ret: r) then
+		if expectedFn is .Some((inner, _)) && self.kind(inner) is .Fn(params: list, ret: r, ..) then
 			expected = (self.program.types.list(list).toVec(), r)
 
 		if expected is .Some((expectedParams, _)) && expectedParams.len() != params.len() {
@@ -280,7 +498,12 @@ extend Lowerer {
 			val ty: Ty = when {
 				param.ty is .Some(written) => {
 					val resolved = self.resolveTy(written)
-					self.paramTy(resolved, written)
+					val given = self.paramTy(resolved, written)
+					val wanted = match expected {
+						.Some((expectedParams, _)) => Option::Some(expectedParams[index])
+						.None => .None
+					}
+					self.writtenForWriting(exprId, given, wanted)
 				}
 				expected is .Some((expectedParams, _)) && !self.hasError(expectedParams[index]) =>
 					expectedParams[index]
@@ -311,7 +534,11 @@ extend Lowerer {
 		var writtenRet: Option<(Ty, Span)> = .None
 		if ret is .Some(t) {
 			val resolved = self.resolveTy(t)
-			writtenRet = (resolved, self.ast.types[t].span)
+			val wanted: Option<Ty> = match expected {
+				.Some((_, r)) => r
+				.None => .None
+			}
+			writtenRet = (self.writtenForWriting(exprId, resolved, wanted), self.ast.types[t].span)
 		}
 		// A result that is not known yet comes from the body instead.
 		var expectedRet: Option<Ty> = match writtenRet {
@@ -342,9 +569,10 @@ extend Lowerer {
 			val envTy = self.intern(.Struct(id: envId, args: list))
 			// What a lent closure captured it reaches through references of its
 			// own, so writing one goes through the field; what an owned closure
-			// captured is the environment itself, which it only reads, so the
-			// environment is lent to the code to read.
-			val envKind: RefKind = if kind is .Lent(..) then .Var else .Shared
+			// captured is the environment itself, which is lent to the code to
+			// read, or to write where the closure writes.
+			val envKind: RefKind =
+				if kind is .Lent(..) | .Owned(writes: true) then .Var else .Shared
 			val envRef = self.intern(.Ref(inner: envTy, kind: envKind))
 			allParams.push(ParamDef(
 				name: self.interner.lambdaSymbol(),
@@ -367,7 +595,62 @@ extend Lowerer {
 			.None => .None
 		}
 		self.program.fns[id].module = self.current as u32
-		val captures = self.checkLambdaBody(id, body, expectedRet, closure)
+		val reported = self.errorsReported()
+		val captures = self.checkLambdaBody(
+			id,
+			body,
+			expectedRet,
+			closure,
+			self.ast.pathLambdas.contains(&exprId),
+		)
+		if ownUnwritten && !captures.isEmpty() {
+			// The values kept of the indexes a path works out are named by
+			// what they are.
+			val name =
+				if captures[0].name == Symbol::pathKept() then String::of("the value of an index")
+				else "`\(self.text(captures[0].name))`"
+			val path = self.ast.pathLambdas.contains(&exprId)
+			self.report(
+				Diagnostic::error(
+					MISMATCHED_TYPES,
+					if path then
+						"expected \(self.tyName(hint.unwrap())), found a path that keeps \(name)"
+					else "expected \(self.tyName(hint.unwrap())), found a lambda that captures \(name)",
+					span,
+					if path then "a path that is not owned" else "a lambda that is not owned",
+				).withSecondary(captures[0].span, if path then "kept here" else "captured here")
+					.withNote(
+						"an owned closure holds what it captured on the heap, so one that captures is written with `own`, as every other allocation is",
+					)
+					.withFix("write `own` before it", [Edit::insert(span.lo, "own ")]),
+			)
+			// Its body reads what it captured from an environment that is not
+			// built: the lambda is refused, and is left as it was declared, as
+			// a worker's lambda without a body is never handed back.
+			self.program.fns[id].body = .None
+			self.program.fns[id].params = Vec()
+			self.program.fns[id].ret = UNIT
+			return self.errorExpr(span)
+		}
+		// `own` before one that captures nothing, where an owned closure is
+		// expected, says what is not so: nothing is moved to the heap.
+		// A capture refused is no capture, and says nothing of whether `own`
+		// is needed.
+		val clean = self.errorsReported() == reported
+		if owned && expectsOwned && captures.isEmpty() && clean && !self.isTwin(exprId) then
+			self.report(
+				Diagnostic::warning(
+					NEEDLESS_OWN,
+					"`own` is not needed here",
+					Span::new(span.lo, file.exprs[exprId].span.lo),
+					"captures nothing",
+				).withNote(
+					"a lambda that captures nothing is an owned closure where one is expected, and allocates nothing",
+				).withFix("take out `own`", [
+					Edit::replace(Span::new(span.lo, file.exprs[exprId].span.lo), ""),
+				]),
+			)
+
 		// The lambda's type takes the parameters it is called with, without
 		// what it captured.
 		val paramTys: Vec<Ty> = [
@@ -375,10 +658,14 @@ extend Lowerer {
 				yield p.ty
 		]
 		val list = self.program.types.internList(&paramTys)
-		val valueTy = self.intern(.Fn(params: list, ret: self.program.fns[id].ret))
+		val valueTy = self.intern(.Fn(
+			params: list,
+			ret: self.program.fns[id].ret,
+			writes: closure is .Some(.Owned(writes: true)),
+		))
 		val madeTy = match closure {
 			.Some(.Lent(k)) if !kept => self.intern(.Ref(inner: valueTy, kind: k))
-			.Some(.Owned) => self.intern(.Own(valueTy))
+			.Some(.Owned(..)) => self.intern(.Own(valueTy))
 			.None => valueTy
 			_ => ERROR
 		}
@@ -411,10 +698,10 @@ extend Lowerer {
 				// A kept closure was checked as one that may write: what it only
 				// reads, it holds by `&`.
 				val envKind = if kept then CaptureKind::Lent(.Var) else kind
-				val env = self.buildEnv(id, captures, envKind, span)
+				val env = self.buildEnv(id, captures, envKind, clean, span)
 				val ty = match kind {
 					.Lent(k) => self.intern(.Ref(inner: valueTy, kind: k))
-					.Owned => self.intern(.Own(valueTy))
+					.Owned(..) => self.intern(.Own(valueTy))
 					.Generator => panic("a lambda is not a generator")
 				}
 				self.alloc(.Closure(id:, env:), ty, span)
@@ -538,7 +825,7 @@ extend Lowerer {
 		]
 		val list = self.program.types.internList(&paramTys)
 		val ret = self.program.types.subst(declaredRet, &args)
-		if self.intern(.Fn(params: list, ret:)) != ty then
+		if self.intern(.Fn(params: list, ret:)) != self.readingFn(ty) then
 			return false
 
 		for index in 0..args.len() {
@@ -571,6 +858,7 @@ extend Lowerer {
 		body: ast::ExprId,
 		expectedRet: Option<Ty>,
 		capturesAllowed: Option<CaptureKind>,
+		path: bool,
 	): Vec<Capture> = {
 		// The enclosing body waits, whole, while this one is checked: a name
 		// this one does not declare is looked for in it, and is a capture.
@@ -578,6 +866,7 @@ extend Lowerer {
 		self.state.scopes = [Map()]
 		self.state.ret = expectedRet.unwrapOr(UNIT)
 		self.state.captureKind = capturesAllowed
+		self.state.inPath = path
 		self.state.lambda = true
 		for p in self.program.fns[id].params.clone() {
 			val local = self.declare(p.name, p.ty, .Param, p.nameSpan)
@@ -609,6 +898,16 @@ extend Lowerer {
 			settled
 		}
 		self.state.body.value = value
+		// A lambda that lends a place is a projection of its own: every path
+		// lends, and from what it is given, never from what it captured,
+		// which a closure's code is given first.
+		if self.kind(self.state.ret) is .Ref(..) {
+			self.checkProjection(id, value)
+			// One that forwards another projection's lend is told of once
+			// what that lends is worked out.
+			if capturesAllowed.isSome() && self.program.fns[id].projects is .Some(.Param(0)) then
+				self.report(lendsCaptured(self.state.body.exprs[value].span))
+		}
 		self.settleBindings()
 		self.program.fns[id].body = .Some(mem::replace(&var self.state.body, Body()))
 		val captures = mem::replace(&var self.state.captures, Vec())
@@ -631,18 +930,30 @@ extend Lowerer {
 	/// lambda is written: references to the creator's variables for a
 	/// closure lent for one call, the values themselves on the heap for an
 	/// owned one.
-	var fn buildEnv(id: FnId, given: Vec<Capture>, kind: CaptureKind, span: Span): ExprId = {
+	var fn buildEnv(
+		id: FnId,
+		given: Vec<Capture>,
+		kind: CaptureKind,
+		clean: bool,
+		span: Span,
+	): ExprId = {
 		val envId = match self.lambdaEnvs.get(&id) {
 			.Some(found) => found
 			.None => panic("every lambda has an environment")
 		}
 		val list = self.ownTypeArgs()
 		val envTy = self.intern(.Struct(id: envId, args: list))
+		// An owned closure that captured nothing has no environment: its code
+		// reads none, and the drop of a closure without one does nothing. One
+		// whose captures were refused still reads them, and is built whole.
+		if kind is .Owned(..) && given.isEmpty() && clean then
+			return self.alloc(.Null, self.intern(.Own(envTy)), span)
+
 		var fields: Vec<FieldDef> = Vec()
 		var values: Vec<ExprId> = Vec()
 		// An owned closure is dropped where its type says nothing about which
 		// lambda made it, so its environment carries its own drop function.
-		if kind == .Owned {
+		if kind is .Owned(..) {
 			val address = self.program.types.internList([PTR_U8])
 			val dropTy = self.intern(.Fn(params: address, ret: UNIT))
 			fields.push(FieldDef(
@@ -671,6 +982,17 @@ extend Lowerer {
 			}
 			self.readCaptures(id, &captures, &reads)
 		}
+		// A lending pair an owned closure only calls through one half is
+		// captured as that half, so a pair's two halves, each a closure of its
+		// own, take one half each of a pair they both name.
+		if kind is .Owned(..) {
+			for index in 0..captures.len() {
+				val field = kind.firstField() + index as u32
+				if self.capturedHalf(id, field, captures[index].ty) is .Some(half) then
+					captures[index].ty = half
+			}
+		}
+
 		for (index, capture) in captures.indexed() {
 			val at = index as u32
 			val read = reads.contains(&at)
@@ -682,26 +1004,76 @@ extend Lowerer {
 				span: capture.span,
 				default: .None,
 			))
-			val (place, localTy) = self.capturedValue(&capture)
+			var (place, localTy) = self.capturedValue(&capture)
+			if capture.copied {
+				place = self.alloc(.Deref(place), capture.ty, capture.span)
+				localTy = capture.ty
+			}
+			if kind is .Owned(..) &&
+				capture.ty != localTy &&
+				self.lendingHalves(localTy) is .Some((read, _)) {
+				val half = if capture.ty == read then 0 else 1
+				place = self.alloc(.Field(base: place, index: half), capture.ty, capture.span)
+				localTy = capture.ty
+			}
 			val value = match kind {
 				// A value that owns memory moves into an owned closure, as it
 				// would into any other value; plain data is copied.
-				.Owned => {
+				.Owned(writes) => {
+					// A closure that writes changes its own copy of what it
+					// captured. A copy of plain data is changed only where it was
+					// declared `var`, since the variable is still there, and a
+					// `val` reads as one that never changes; what owns memory is
+					// moved in, its variable gone, and is the closure's to change.
+					if writes && capture.written && capture.copied {
+						val name = String::of(self.text(capture.name))
+						self.report(
+							Diagnostic::error(
+								LAMBDA_CAPTURE,
+								"an owned closure cannot change `\(name)`, a copy of what a reference refers to",
+								capture.span,
+								"a copy, taken where the closure was made",
+							).withNote(
+								"writing it would change the copy and never what the reference refers to",
+							).withHelp(
+								"declare a `var` copy of it before the closure, where a copy of its own is meant",
+							),
+						)
+					} else if writes && capture.written && !self.owns(localTy) {
+						match self.notWritable(place, .Assign) {
+							.Some(diagnostic) => self.report(diagnostic)
+							.None => {
+								if capture.from is .Local(local) then
+									self.state.body.changedByClosures.add(local)
+							}
+						}
+					}
 					// An owned closure may be kept anywhere, so it would outlive
 					// what the `str` borrows.
 					self.storedViewAt(localTy, capture.span, "an `own` closure", .None)
-					if self.owns(localTy) then
-						self.alloc(.Move(place), localTy, capture.span)
-					else
-						place
+					when {
+						self.state.sharingHalf && self.sharedShare(localTy) is .Some(share) => {
+							val lent = self.intern(.Ref(inner: localTy, kind: .Shared))
+							val borrowed = self.alloc(.Ref(place), lent, capture.span)
+							val .Struct(args, ..) = self.kind(localTy) else {
+								panic("a `Shared` is a struct")
+							}
+							self.alloc(
+								.Call(callee: share, args: [borrowed], typeArgs: args, order: [0]),
+								localTy,
+								capture.span,
+							)
+						}
+						self.owns(localTy) => self.alloc(.Move(place), localTy, capture.span)
+						else => place
+					}
 				}
 				// A reference is copied: what it refers to outlives the call. A
-				// `&var` one that is only read is lent on as a `&`.
-				.Lent(_) if self.kind(localTy) is .Ref(..) => {
-					if read {
-						val .Ref(inner, ..) = self.kind(localTy) else {
-							panic("matched as a reference")
-						}
+				// `&var` one held as a `&`, by a closure that only reads it or
+				// only reads at all, is lent on as a `&`, so that it may be lent
+				// for reading beside it, as a `&var` itself may not.
+				.Lent(_) if self.kind(localTy) is .Ref(inner, ..) => {
+					if capture.ty != localTy && self.kind(inner) !is .Fn(..) {
 						val target = self.alloc(.Deref(place), inner, capture.span)
 						self.alloc(.Ref(target), capture.ty, capture.span)
 					} else place
@@ -730,12 +1102,149 @@ extend Lowerer {
 			.Lent(_) => env
 			// The environment of an owned closure is on the heap: the closure
 			// outlives the call that made it.
-			.Owned => {
+			.Owned(..) => {
 				val ty = self.intern(.Own(envTy))
 				self.alloc(.Own(env), ty, span)
 			}
 			.Generator => panic("a generator builds its own struct")
 		}
+	}
+
+	/// The locals that closures made in `body` captured as the `&var`
+	/// reference they hold, to write through it: a binding that refers into
+	/// a place, which such a closure writes as an assignment through the
+	/// binding would.
+	fn capturedToWrite(body: &Body): Set<LocalId> = {
+		var found: Set<LocalId> = Set()
+		for e in body.exprs.ids() {
+			val .Closure(env, ..) = body.exprs[e].kind else continue
+			val .Struct(fields, ..) = body.exprs[env].kind else continue
+			for field in fields {
+				if body.exprs[field].kind is .Local(local) &&
+					self.kind(body.exprs[field].ty) is .Ref(kind: .Var, ..) {
+					found.add(local)
+				}
+			}
+		}
+		return found
+	}
+
+	/// The half of a lending pair an owned closure captured, at `field` of its
+	/// environment, where its body only ever calls that half, itself or in a
+	/// closure it lends the pair to: each call then reads the half where it
+	/// read the pair's field. Nothing where it captured no pair, or uses it
+	/// otherwise.
+	var fn capturedHalf(id: FnId, field: u32, ty: Ty): Option<Ty> = {
+		val (read, write) = self.lendingHalves(ty)?
+		var uses = HalfUses(steps: Vec(), retyped: Vec(), fields: Vec(), half: .None)
+		if !self.halfUses(id, field, &var uses) then
+			return .None
+
+		val half = uses.half?
+		val halfTy = if half == 0 then read else write
+		for (owner, expr) in uses.steps {
+			var .Some(body) = self.program.fns[owner].body.take() else panic("a closure's body")
+			if body.exprs[expr].kind is .Field(base, ..) then
+				body.exprs[expr].kind = body.exprs[base].kind.clone()
+
+			self.program.fns[owner].body = body
+		}
+		for (owner, expr) in uses.retyped {
+			var .Some(body) = self.program.fns[owner].body.take() else panic("a closure's body")
+			body.exprs[expr].ty = self.halfFor(body.exprs[expr].ty, ty, halfTy)
+			self.program.fns[owner].body = body
+		}
+		for (env, at) in uses.fields {
+			val was = self.program.structs[env].fields[at].ty
+			self.program.structs[env].fields[at].ty = self.halfFor(was, ty, halfTy)
+		}
+		return halfTy
+	}
+
+	/// Whether `id` uses the pair at `field` of its environment only to call
+	/// one half of it, or to lend it to a closure that does: each use is
+	/// gathered in `uses`. Every expression has one parent, so where the
+	/// uses found are as many as the expressions of the pair, they are all.
+	fn halfUses(id: FnId, field: u32, uses: &var HalfUses): bool = {
+		if self.program.fns[id].body is .Some(body) {
+			if body.params.isEmpty() then
+				return false
+
+			val env = body.params[0]
+			// A closure in this one that names the pair reads it here first, and
+			// what that read is left unused.
+			val used = usedExprs(&body)
+			var pairs: Set<ExprId> = Set()
+			var found = 0
+			for expr in body.exprs.ids() {
+				match body.exprs[expr].kind {
+					// The field itself: the pair, or a reference to it.
+					.Field(base, index) if index == field &&
+						used.contains(&expr) &&
+						body.exprs[base].kind is .Deref(inner) &&
+						body.exprs[inner].kind is .Local(local) &&
+						local == env => {
+						pairs.add(expr)
+						uses.retyped.push((id, expr))
+					}
+					// A step to a half of it.
+					.Field(base, index) if pairs.contains(&base) => {
+						if self.lendingHalves(body.exprs[base].ty).isNone() ||
+							uses.half is .Some(h) && h != index {
+							return false
+						}
+						uses.half = index
+						uses.steps.push((id, expr))
+						found += 1
+					}
+					// What a reference to it refers to, or a reference to it, lent
+					// to a closure.
+					.Deref(inner) | .Ref(inner) if pairs.contains(&inner) => {
+						pairs.add(expr)
+						uses.retyped.push((id, expr))
+						found += 1
+					}
+					// A closure's environment that holds a reference to it.
+					.Struct(id: made, fields: values, ..) => {
+						for (at, value) in values.indexed() {
+							if !pairs.contains(&value) then
+								continue
+
+							var closure: Option<FnId> = .None
+							for entry in self.lambdaEnvs do
+								if entry.value == made then
+									closure = entry.key
+
+							val .Some(lent) = closure else return false
+							uses.fields.push((made, at as u32))
+							found += 1
+							if !self.halfUses(lent, at as u32, &var uses) then
+								return false
+						}
+					}
+					_ => {}
+				}
+			}
+			return found == pairs.len()
+		}
+		return false
+	}
+
+	/// `Shared::share`, where `ty` is a `Shared`: what the half of an owned
+	/// pair that reads takes of one it captured.
+	fn sharedShare(ty: Ty): Option<FnId> = {
+		val .Struct(id, ..) = self.kind(ty) else return .None
+		if self.program.preludeItems.structure(.Shared) != id then
+			return .None
+
+		return self.program.preludeItems.function(.SharedShare)
+	}
+
+	/// `ty` with the pair it is, or refers to, made the half kept of it.
+	var fn halfFor(ty: Ty, pair: Ty, half: Ty): Ty = match self.kind(ty) {
+		_ if ty == pair => half
+		.Ref(inner, kind) if inner == pair => self.intern(.Ref(inner: half, kind:))
+		_ => ty
 	}
 
 	/// The fields of a closure's environment that its body only reads, as it
@@ -762,34 +1271,47 @@ extend Lowerer {
 	}
 
 	/// Notes that the body writes what it captured under `place`, if it
-	/// captured it: a `&var` closure keeps a `&var` to what it writes. A
-	/// closure written inside one that writes what the one around it captured
-	/// makes that one write it too.
+	/// captured it: a `&var` closure keeps a `&var` to what it writes, and an
+	/// owned one that writes changes its copy of what was declared to change.
+	/// A closure written inside one that writes what the one around it
+	/// captured makes that one write it too; an owned one's copy is its own.
 	var fn noteCaptureWritten(place: ExprId) = {
 		val .Some(start) = self.capturedUnder(place) else return
 		var level = self.outer.len()
 		self.state.captures[start].written = true
+		if self.state.captureKind is .Some(.Owned(..)) then
+			return
+
 		var from = self.state.captures[start].from
 		while from is .Field(field) {
 			if level == 0 then
 				return
 
 			level -= 1
-			if self.outer[level].captureKind !is .Some(.Lent(..)) then
+			val .Some(kind) = self.outer[level].captureKind else return
+			if kind !is .Lent(..) | .Owned(writes: true) then
 				return
 
-			val index = field as i64
-			if index >= self.outer[level].captures.len() then
+			val index = field as i64 - kind.firstField() as i64
+			if index < 0 || index >= self.outer[level].captures.len() then
 				return
 
 			self.outer[level].captures[index].written = true
+			if kind is .Owned(..) then
+				return
+
 			from = self.outer[level].captures[index].from
 		}
 	}
 
-	/// Which of the closure's captures `place` is, or is part of.
+	/// Which of the closure's captures `place` is, or is part of: of one lent
+	/// for a call, or of an owned one that writes. A place is part of what a
+	/// binding refers into, `n` of `.Some(n)` or `x` of `for x in a`, and of
+	/// what a call lends it from, `v` of `v[0]` or of `v.at(0)`: writing it
+	/// writes that.
 	fn capturedUnder(place: ExprId): Option<i64> = {
-		if self.state.captureKind !is .Some(.Lent(..)) then
+		val .Some(kind) = self.state.captureKind else return .None
+		if kind !is .Lent(..) | .Owned(writes: true) then
 			return .None
 
 		if self.state.body.params.isEmpty() then
@@ -803,24 +1325,60 @@ extend Lowerer {
 					if self.state.body.exprs[base].kind is .Deref(inner) &&
 						self.state.body.exprs[inner].kind is .Local(local) &&
 						local == env {
-						return .Some(index)
+						val at = index as i64 - kind.firstField() as i64
+						return if at >= 0 then at else .None
 					}
 					at = base
 				}
-				.Index(base, ..) | .SubSlice(base, ..) => at = base
+				.Index(base, ..) | .SubSlice(base, ..) | .Ref(base) => at = base
 				.Deref(inner) => at = inner
+				.Local(local) => match self.state.body.aliases.get(&local) {
+					.Some(source) => at = source
+					.None => return .None
+				}
+				.Call(callee, args, ..) => match self.lentArgument(callee, &args) {
+					.Some(arg) => at = arg
+					.None => return .None
+				}
+				.CallValue(callee, args) | .CallClosure(callee, args, ..) => {
+					val .Some(index) = self.program.types.lentParam(self.tyOf(callee)) else {
+						return .None
+					}
+					if index >= args.len() then
+						return .None
+
+					at = args[index]
+				}
 				_ => return .None
 			}
 		}
 		return .None
 	}
 
+	/// The argument a call of `callee` lends its place from: the reference
+	/// its body lends from, where that is worked out, and otherwise its first
+	/// reference, the receiver of an accessor. Nothing where it lends only
+	/// constant tables.
+	fn lentArgument(callee: FnId, args: &[ExprId]): Option<ExprId> = {
+		match self.program.fns[callee].projects {
+			.Some(.Param(index)) => return if index as i64 < args.len() then args[index as i64]
+			else .None
+			.Some(.Tables) => return .None
+			.None => {}
+		}
+		for arg in args do
+			if self.kind(self.tyOf(arg)) is .Ref(..) then
+				return arg
+
+		return .None
+	}
+
 	/// A named function where a closure is expected, lent for a call or
 	/// owned: a closure of its own, whose code takes an environment that holds
 	/// nothing and calls the function with what it is given. A plain function
-	/// converts to either because it captures nothing; an owned one's
-	/// environment, on the heap, holds the function that drops it, as every
-	/// owned closure's does.
+	/// converts to either because it captures nothing; an owned one has no
+	/// environment at all, as an owned closure that captured nothing has
+	/// none, so nothing is allocated.
 	///
 	/// This only marks the closure: its code is the named function itself,
 	/// with a generic one's type arguments beside it, until `makeFnClosures`
@@ -836,20 +1394,21 @@ extend Lowerer {
 			return .None
 
 		val .FnRef(id: target, typeArgs) = self.state.body.exprs[value].kind else return .None
-		if self.tyOf(value) != want then
+		// A function changes nothing it captured, so it is an owned closure
+		// that writes as well as one that reads.
+		if self.tyOf(value) != self.readingFn(want) then
 			return .None
 
 		val span = self.state.body.exprs[value].span
 		val none: [Ty; 0] = []
 		val empty = self.program.types.internList(&none)
+		// An owned one has no environment at all, as an owned lambda that
+		// captured nothing has none: the function reads none, and dropping a
+		// closure without one does nothing.
 		val env = if owned {
 			val envId = self.program.fnOwnedClosureEnv?
 			val envTy = self.intern(.Struct(id: envId, args: empty))
-			val dropTy = self.program.structs[envId].fields[0].ty
-			val drop = self.alloc(.DropRef(envTy), dropTy, span)
-			val fields = self.alloc(.Struct(id: envId, fields: [drop], order: [0]), envTy, span)
-			val ownedTy = self.intern(.Own(envTy))
-			self.alloc(.Own(fields), ownedTy, span)
+			self.alloc(.Null, self.intern(.Own(envTy)), span)
 		} else {
 			val envId = self.program.fnClosureEnv?
 			val envTy = self.intern(.Struct(id: envId, args: empty))
@@ -928,7 +1487,7 @@ extend Lowerer {
 		}
 		val envTy = self.intern(.Struct(id: envId, args: empty))
 		val envRef = self.intern(.Ref(inner: envTy, kind: envKind))
-		val .Fn(params, ret) = self.kind(want) else return .None
+		val .Fn(params, ret, ..) = self.kind(want) else return .None
 		val paramTys = self.program.types.list(params).toVec()
 		val targetParams = self.program.fns[target].params.clone()
 		var body = Body()
@@ -1106,6 +1665,29 @@ extend Lowerer {
 			// generator in a generator's loop.
 			.None => self.capturedAround(sym, span)?
 		}
+		// The values a path keeps of the indexes it works out, which a
+		// closure that holds them on the heap holds.
+		if sym == Symbol::pathKept() && self.state.captureKind !is .Some(.Owned(..)) {
+			if !self.state.keptRefused {
+				self.state.keptRefused = true
+				val lent = self.state.captureKind.isSome()
+				self.report(self.keptWhereNotOwned(lent, self.outer[last].halvesOf, span))
+			}
+			return self.errorExpr(span)
+		}
+		// Each of a path's closures holds the value it keeps, after the call
+		// that made the path, and gives it to the index at every call: what
+		// is copied, and refers to nothing.
+		if sym == Symbol::pathKept() && (self.kind(fromTy) is .Ref(..) || self.owns(fromTy)) {
+			val first = match found {
+				.Some(local) => self.outer[last].unkeptValues.add(local)
+				.None => true
+			}
+			if first then
+				self.report(self.unkeptValue(fromTy, span))
+
+			return self.errorExpr(span)
+		}
 		val .Some(kind) = self.state.captureKind else {
 			val name = String::of(self.text(sym))
 			self.report(
@@ -1117,7 +1699,8 @@ extend Lowerer {
 				).withNote(
 					"a plain function value captures nothing; a closure is `&(…) => R` or `&var (…) => R`, lent for one call, or kept in a `val` it is the whole value of",
 				).withHelp(
-					"take it as a parameter of the lambda, declare the parameter a closure, or keep the lambda in a `val`",
+					if self.state.inPath then self.ownedPathHelp(self.outer[last].halvesOf)
+					else "take it as a parameter of the lambda, declare the parameter a closure, or keep the lambda in a `val`",
 				),
 			)
 			return self.errorExpr(span)
@@ -1147,10 +1730,16 @@ extend Lowerer {
 
 		if index.isNone() {
 			var heldAsOne = fromHeldAsOne
+			var copied = false
 			val ty: Ty = match kind {
 				// An owned closure holds the value itself: it may outlive anything
-				// a reference points to.
-				.Owned => {
+				// a reference points to. Plain data named through one, a `for`
+				// binding or a `&` parameter, is copied, as a local's is.
+				.Owned(..) if self.kind(fromTy) is .Ref(inner, ..) && self.plainData(inner) => {
+					copied = true
+					inner
+				}
+				.Owned(..) => {
 					if self.kind(fromTy) is .Ref(..) {
 						val name = String::of(self.text(sym))
 						self.report(
@@ -1159,10 +1748,8 @@ extend Lowerer {
 								"an owned closure cannot capture `\(name)`, a reference",
 								span,
 								"captured here",
-							).withNote(
-								"an owned closure outlives the call that made it, and a reference does not",
-							).withHelp(
-								"pass it to the closure as a parameter, or capture what it refers to by value",
+							).withNote("an owned closure outlives the call that made it, and a reference does not; it copies plain data a reference refers to, and \(self.tyName(self.underRefs(fromTy))) is not that").withHelp(
+								"clone what it refers to into a local before the closure, or pass it to the closure as a parameter",
 							),
 						)
 						return self.errorExpr(span)
@@ -1197,6 +1784,7 @@ extend Lowerer {
 				span:,
 				written: false,
 				heldAsOne:,
+				copied:,
 			))
 			index = self.state.captures.len() - 1
 		}
@@ -1220,7 +1808,7 @@ extend Lowerer {
 		)
 		return match kind {
 			// What an owned closure captured is in the environment itself.
-			.Owned => field
+			.Owned(..) => field
 			// The field is a reference, seen through where it is named, as a
 			// reference parameter is.
 			.Lent(_) | .Generator => {
@@ -1239,13 +1827,83 @@ extend Lowerer {
 					val zero = self.alloc(.Int(0), I64, span)
 					return self.alloc(.Index(base: held, index: zero), value, span)
 				}
-				Option::Some(held)
+				held
 			}
 		}
 	}
 }
 
 extend Lowerer {
+	/// A path that keeps the value of an index it works out, where a plain
+	/// function or a closure lent for one call is expected: refused, since
+	/// the value is worked out where the path is written and kept there,
+	/// which only an owned closure holds.
+	fn keptWhereNotOwned(lent: bool, halvesOf: Option<Ty>, span: Span): Diagnostic = {
+		val diagnostic = Diagnostic::error(
+			LAMBDA_CAPTURE,
+			if lent then
+				"a path that keeps the value of an index is owned, and a lent closure is expected"
+			else "a path that keeps the value of an index is a closure",
+			span,
+			"worked out where the path is written",
+		).withNote(
+			"an index that is not a name or a literal is worked out once, where the path is written, and the path keeps its value, as an owned closure keeps what it captured",
+		)
+		return if lent then
+			diagnostic.withHelp(
+				"work the index out before the path, `val at = pick()`, and index by `at`",
+			)
+		else diagnostic.withHelp(self.ownedPathHelp(halvesOf))
+	}
+
+	/// What a path that keeps an index is expected as: owned, a lending
+	/// pair where its halves are made for one, and a function that lends a
+	/// place where they are not.
+	fn ownedPathHelp(halvesOf: Option<Ty>): String = {
+		val expected = match halvesOf {
+			.Some(pair) => self.program.tyName(pair, self.interner)
+			.None => "(s: &var S) => &var T"
+		}
+		return "a path that keeps an index is owned: expect `own<\(expected)>`, and write `own` before the path"
+	}
+
+	/// A value a path keeps of an index that no closure may keep: a
+	/// reference, which does not outlive the call that made the path, or a
+	/// value that owns, which the index would be given at each call.
+	fn unkeptValue(ty: Ty, span: Span): Diagnostic = {
+		val name = self.tyName(ty)
+		val note: String =
+			if self.kind(ty) is .Ref(..) then
+				"a path that keeps an index's value is owned, and outlives the call that made it, as a reference does not"
+			else "each of a path's closures keeps the index's value and gives it to the index at every call, and \(name) owns what it holds, so it is never copied"
+		return Diagnostic::error(
+			LAMBDA_CAPTURE,
+			"a path cannot keep \(name), the value of an index",
+			span,
+			"worked out where the path is written",
+		).withNote(note).withHelp(
+			"work out what the path indexes by before it, as plain data, and index by its name",
+		)
+	}
+
+	/// A function type as the function it is, whether or not an owned closure
+	/// of it changes what it captured.
+	var fn readingFn(ty: Ty): Ty = match self.kind(ty) {
+		.Fn(params, ret, writes: true) => self.intern(.Fn(params:, ret:))
+		_ => ty
+	}
+
+	/// Whether a value is plain data, copied where it is used: a number, a
+	/// `bool` or a character, a struct or an enum that owns no memory and may
+	/// hold no view in any instance, or an array of them. A slice, a `str`, a
+	/// reference, a function value and a `dyn` are not.
+	var fn plainData(ty: Ty): bool = match self.kind(ty) {
+		.Int(..) | .Float(..) | .Bool | .Char | .Unit => true
+		.Struct(..) | .Enum(..) => !self.owns(ty) && !self.program.mayHoldView(ty)
+		.Array(elem, ..) | .ArrayOf(elem, ..) => self.plainData(elem)
+		_ => false
+	}
+
 	/// A reference as a closure that only reads holds it: `&` where it was
 	/// `&var`.
 	var fn readOnly(ty: Ty): Ty = match self.kind(ty) {

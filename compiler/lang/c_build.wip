@@ -1,11 +1,21 @@
 // Compiling the C a program carries: each file on its own, in parallel, and
 // kept, so that a build whose C has not changed compiles none of it.
 //
-// An object is kept under the hash of what made it: the compiler, the flags,
-// the source's path and contents. Beside it is the list of headers the
-// compiler read, each with its size, time and hash, since a header can
-// change without the file that includes it changing. An entry is used when
-// every header is as it was.
+// What is kept of a file is a manifest, under the hash of what made it: the
+// compiler, the flags, the source's path and contents. It lists the headers
+// each object the compiler made read, each with its size, time and hash,
+// since a header can change without the file that includes it changing.
+// Each object is named by the manifest's key and its headers' hashes, and
+// is never written over: one whose headers are all as they were is the
+// object those headers made.
+//
+// What a build hands the C compiler and the linker by its path is its own:
+// an object found in the cache is linked into the build's own directory
+// first, or copied there, and one compiled is compiled there and then
+// kept; so a trim at the same time, which may remove the object from the
+// cache the moment after it was found, costs the build time, never its
+// result. The C the compiler writes is compiled from the build's own copy
+// of it in the same way.
 
 import std::digest::{Sha256}
 import std::fs
@@ -73,6 +83,11 @@ pub struct CFile {
 	/// What this file is compiled with defined, `NAME` or `NAME=value`: its
 	/// module's `@define`.
 	pub var defines: Vec<String>
+	/// Where C the compiler wrote is kept in the cache, which a person reads
+	/// and its debug information names, and which its object is kept by:
+	/// the build compiles its own copy, `source`, which no trim takes from
+	/// it.
+	pub var kept: Option<String> = .None
 }
 
 extend CFile {
@@ -111,71 +126,6 @@ pub fn implied(source: str): Option<Language> = match path::extension(source) {
 pub struct Compiled {
 	pub objects: Vec<String>
 	pub compiled: i64
-}
-
-/// Where the cache is: `$WIP_CACHE_DIR`, or the platform's cache directory.
-pub fn cacheDir(): String = {
-	if io::env("WIP_CACHE_DIR") is .Some(dir) && !dir.isEmpty() then
-		return dir
-
-	// Windows keeps what each user's programs cache in their local
-	// application data.
-	if TARGET_OS == "windows" && io::env("LOCALAPPDATA") is .Some(dir) && !dir.isEmpty() then
-		return path::join(dir, "wip")
-
-	val home = io::env("HOME")
-	if TARGET_OS == "macos" && home is .Some(home) then
-		return path::join(home, "Library/Caches/wip")
-
-	if io::env("XDG_CACHE_HOME") is .Some(dir) && !dir.isEmpty() then
-		return path::join(dir, "wip")
-
-	return match home {
-		.Some(home) => path::join(home, ".cache/wip")
-		.None => path::join(fs::temporaryRoot(), "wip-cache")
-	}
-}
-
-/// What the cache holds, each a directory of its own in it: the C the
-/// compiler writes (`generated`), the objects compiled from C (`objects`)
-/// and by LLVM (`llvm`), and the tools written in Wip that `wip` builds
-/// (`tools`); and the standard library that versions which carried it
-/// inside themselves wrote out for a debugger and an editor to read
-/// (`std`), which `wip cache clean` removes too.
-pub val CACHED: [str; 5] = ["generated", "llvm", "objects", "std", "tools"]
-
-/// Empties the cache of what the compiler keeps there, and of nothing else,
-/// since `WIP_CACHE_DIR` may name a directory that holds more: how many
-/// bytes it held. A build that runs meanwhile writes what it compiles
-/// again.
-pub fn cleanCache(): Result<i64, String> = {
-	val cache = cacheDir()
-	var freed = 0
-	for part in CACHED {
-		val dir = path::join(cache, part)
-		if !isDirectory(dir) then
-			continue
-
-		freed += sizeOf(dir)
-		if fs::removeAll(dir) is .Err(error) then
-			return .Err("cannot remove `\(dir)`: \(error)")
-	}
-	return freed
-}
-
-/// How many bytes the files under `path` hold, not following a link.
-fn sizeOf(path: str): i64 = {
-	val .Ok(meta) = fs::linkMeta(path) else return 0
-	if !meta.isDirectory() then
-		return meta.size
-
-	val .Ok(walked) = fs::walk(path) else return 0
-	var size = 0
-	for entry in walked do
-		if !entry.isDirectory() && fs::linkMeta(path::join(path, entry.name)) is .Ok(about) then
-			size += about.size
-
-	return size
 }
 
 /// The C compiler: `$CC`, or `cc`; on Windows, which has no `cc`, the
@@ -257,26 +207,53 @@ pub fn toolIdentity(cc: str): Vec<u8> = {
 }
 
 /// Writes generated C where its path depends only on what it says, so that
-/// the same source is the same entry build after build. `files` are written
-/// side by side, into one directory named by all of them.
-pub fn generated(cache: str, files: &[(str, str)], unique: &Unique): Result<String, String> = {
+/// the same source is the same entry build after build, and into `ownDir`, a
+/// directory of the build's own, the copy it compiles. `files` are written
+/// side by side, into one directory named by all of them in each. Answers
+/// the directory kept, and the build's.
+pub fn generated(
+	cache: str,
+	ownDir: str,
+	files: &[(str, str)],
+	unique: &Unique,
+): Result<(String, String), String> = {
 	var hasher = Sha256()
 	for (name, text) in files {
 		field(&var hasher, &name)
 		field(&var hasher, &text)
 	}
-	val dir = path::join(path::join(cache, "generated"), hex(hasher.finish()))
+	val named = hex(hasher.finish())
+	val mine = path::join(ownDir, named)
+	for (name, text) in files {
+		val path = path::join(mine, name)
+		if fs::makeDirs(path::parent(path)) is .Err(error) then
+			return .Err("cannot create `\(path::parent(path))`: \(error)")
+
+		if fs::writeFile(path, text) is .Err(error) then
+			return .Err("cannot write `\(path)`: \(error)")
+	}
+	val dir = path::join(path::join(cache, "generated"), named)
 	for (name, text) in files {
 		val path = path::join(dir, name)
-		if fs::readFile(path) is .Ok(kept) && kept.toStr() == text then
+		if fs::readFile(path) is .Ok(kept) && kept.toStr() == text {
+			markUsed(path)
 			continue
+		}
+		// Made again where it is written, should a trim at the same time
+		// remove it, emptied, after it was made.
+		for attempt in 0..2 {
+			if fs::makeDirs(dir) is .Err(error) then
+				return .Err("cannot create `\(dir)`: \(error)")
 
-		if fs::makeDirs(dir) is .Err(error) then
-			return .Err("cannot create `\(dir)`: \(error)")
+			val written = writeAtomically(path, text, &unique)
+			if written.isOk() then
+				break
 
-		writeAtomically(path, text, &unique)?
+			if attempt == 1 && written is .Err(message) then
+				return .Err(message.clone())
+		}
 	}
-	return dir
+	return (dir, mine)
 }
 
 /// Where a C file looks for the headers it includes. A module's own
@@ -291,12 +268,14 @@ pub struct Includes {
 }
 
 /// Compiles `files` with `includes` on the include path, using what the
-/// cache under `cache` already has. `positionIndependent` is for a shared
-/// library on a system whose compiler does not make all code so.
+/// cache under `cache` already has, into `ownDir`, a directory of the build's
+/// own, which holds every object answered. `positionIndependent` is for a
+/// shared library on a system whose compiler does not make all code so.
 pub fn compile(
 	files: &[CFile],
 	includes: &Includes,
 	cache: str,
+	ownDir: str,
 	positionIndependent: bool,
 	optimize: bool,
 	cpu: &Cpu,
@@ -315,13 +294,27 @@ pub fn compile(
 	if fs::makeDirs(objectsDir) is .Err(error) then
 		return .Err("cannot create `\(objectsDir)`: \(error)")
 
-	val identity = toolIdentity(cc)
+	// Who compiles, and what it reads beside a file's flags: the processor
+	// `native` names here, and the environment.
+	var made = Sha256()
+	field(&var made, toolIdentity(cc))
+	if cpu.level(&target).isNone() {
+		var given: Vec<String> = [
+			for flag in targetFlags do
+				yield flag.clone()
+		]
+		given.push(cpuFlag(&cpu, &target))
+		field(&var made, nativeCpu(cc, &given))
+	}
+	field(&var made, clangEnvironment())
+	val maker = hex(made.finish())
 	val results = future::map(&files, (file) => objectFor(
 		&file,
 		flags(&file, &includes, positionIndependent, optimize, &cpu, &target, &targetFlags),
 		cc,
-		&identity,
+		&maker,
 		objectsDir,
+		ownDir,
 		&unique,
 	))
 	// The first failure, in the order the files were given, so the message
@@ -350,6 +343,62 @@ pub fn cpuFlag(cpu: &Cpu, target: &Target): String = match cpu.level(&target) {
 	.Some(.AppleM1) => if target.isApple() then "-mcpu=apple-m1" else "-march=armv8.4-a+fp16"
 	.Some(.AppleA10) => "-mcpu=apple-a10"
 	.Some(level) => "-march=\(level.name())"
+}
+
+/// The processor `native` names on this machine, as the C compiler `cc`
+/// given `flags` says it is: the processor it is told to compile for and
+/// what it has, which the word does not say, so that a cache on a disk two
+/// machines use never gives one the other's instructions. Where it says
+/// none of that, all it says.
+pub fn nativeCpu(cc: str, flags: &[String]): String = {
+	val nothing = if TARGET_OS == "windows" then "NUL" else "/dev/null"
+	var args: Vec<str> = Vec()
+	for flag in flags do
+		args.push(flag)
+
+	for arg in ["-###", "-c", "-x", "c", nothing, "-o", nothing] do
+		args.push(arg)
+
+	val .Ok(said) = Command::of(cc).args(&args).output() else return String()
+	var all = String()
+	all.push(said.stdout.toStr())
+	all.push(said.stderr.toStr())
+	// `clang` names the processor and each feature after a flag of its own,
+	// and GCC passes on what `native` came to as flags of `-m`.
+	var named = String()
+	var next = false
+	for word in all.toStr().split(" ") {
+		val bare = word.trim().trimMatches("\"")
+		if next || bare.startsWith("-m") || bare.startsWith("--param") {
+			named.push(bare)
+			named.push(" ")
+		}
+		next = bare == "-target-cpu" || bare == "-target-feature"
+	}
+	return if named.isEmpty() then all else named
+}
+
+/// What of the environment a C compiler and `clang` read beside their
+/// flags, which says what a build is for where no flag does: the oldest
+/// system it runs on, the system's headers and libraries, and where else
+/// headers are looked for.
+pub fn clangEnvironment(): String = {
+	var said = String()
+	for name in [
+		"MACOSX_DEPLOYMENT_TARGET",
+		"IPHONEOS_DEPLOYMENT_TARGET",
+		"SDKROOT",
+		"CPATH",
+		"C_INCLUDE_PATH",
+		"CPLUS_INCLUDE_PATH",
+		"OBJC_INCLUDE_PATH",
+	] {
+		said.push(name)
+		said.push("=")
+		said.push(io::env(name).unwrapOr(String()))
+		said.push("\n")
+	}
+	return said
 }
 
 /// The flags one file is compiled with, besides where it is and where its
@@ -416,14 +465,16 @@ fn flags(
 	return args
 }
 
-/// The object for `file`: the one kept, if what made it is unchanged, or a
-/// new one. The flag says whether it was compiled now.
+/// The object for `file`, in `ownDir`: the one kept, if what made it is
+/// unchanged, linked or copied there, or a new one compiled there and kept.
+/// The flag says whether it was compiled now.
 fn objectFor(
 	file: &CFile,
 	flags: Vec<String>,
 	cc: str,
-	identity: &[u8],
+	maker: str,
 	objectsDir: str,
+	ownDir: str,
 	unique: &Unique,
 ): Result<(String, bool), String> = {
 	val source = match fs::realPath(file.source) {
@@ -434,27 +485,60 @@ fn objectFor(
 		.Ok(text) => text
 		.Err(error) => return .Err("cannot read `\(source)`: \(error)")
 	}
+	// The file as it is known: the build's own copy of C the compiler
+	// wrote is known by where it is kept, which is the same build after
+	// build.
+	val named = match file.kept {
+		.Some(kept) => kept.clone()
+		.None => source.clone()
+	}
 	var key = Sha256()
-	field(&var key, &identity)
+	field(&var key, "a C manifest")
+	field(&var key, &maker)
 	for flag in flags do
 		field(&var key, flag.toStr())
 
-	field(&var key, source.toStr())
+	field(&var key, named.toStr())
 	field(&var key, text.toStr())
 	val key = hex(key.finish())
-	val object = path::join(objectsDir, "\(key).o")
-	val deps = path::join(objectsDir, "\(key).deps")
-	if isFile(object) && stillCurrent(deps) then
-		return (object, false)
+	val manifest = path::join(objectsDir, "\(key).manifest")
+	val results = match fs::readFile(manifest) {
+		.Ok(listed) => resultsOf(listed)
+		.Err(..) => Vec()
+	}
+	for result in results {
+		if !result.isCurrent() then
+			continue
 
-	// Compiled beside the entry under a name of its own, then renamed into
-	// place: a build running at the same time sees the old entry or the new
-	// one, never half of one.
+		// Linked into the build's own directory before it is used: one a
+		// trim removes first is not there, and is made again.
+		val name = "\(result.name(key)).o"
+		val object = path::join(ownDir, name)
+		if hold(path::join(objectsDir, name), object) {
+			markUsed(manifest)
+			markUsed(path::join(objectsDir, name))
+			return (object, false)
+		}
+	}
+
+	// Compiled in the build's own directory under a name of its own. When
+	// it began is the time of a file made first, as the clock that times
+	// the headers counts it: a header or the source changed since is
+	// changed under the compiler, which may have read either, and the
+	// object is not kept.
 	val suffix = unique.next()
-	val fresh = path::join(objectsDir, "\(key).\(suffix).o")
-	val made = path::join(objectsDir, "\(key).\(suffix).d")
+	val fresh = path::join(ownDir, "\(key).\(suffix).o")
+	val made = path::join(ownDir, "\(key).\(suffix).d")
+	val began = match fs::writeFile(made, "") {
+		.Ok(..) => fs::meta(made).toOption()
+		.Err(..) => .None
+	}
 	var args = flags
-	args.push(source)
+	// Its debug information names the file where it is kept.
+	if named != source then
+		args.push("-fdebug-prefix-map=\(path::parent(source))=\(path::parent(named))")
+
+	args.push(source.clone())
 	args.push("-o")
 	args.push(fresh.clone())
 	args.push("-MD")
@@ -466,80 +550,202 @@ fn objectFor(
 
 	val result = match Command::of(cc).args(&given).output() {
 		.Ok(result) => result
-		.Err(error) => return .Err("cannot run `\(cc)`: \(error)")
+		.Err(error) => {
+			fs::removeFile(made)
+			return .Err("cannot run `\(cc)`: \(error)")
+		}
 	}
 	if !result.exit.success() {
 		fs::removeFile(fresh)
 		fs::removeFile(made)
 		return .Err("`\(cc)` failed:\n\(result.stderr)")
 	}
-	val headers = match fs::readFile(made) {
-		.Ok(rule) => dependencies(rule)
+	// What it read, each as it is known: the build's own copy as the file
+	// kept.
+	val headers: Vec<String> = match fs::readFile(made) {
+		.Ok(rule) => [
+			for header in dependencies(rule) do
+				yield knownAs(header, &source, &named)
+		]
 		.Err(..) => Vec()
 	}
 	fs::removeFile(made)
-	var listing = String()
-	for header in headers {
-		val path = match fs::realPath(header) {
-			.Ok(path) => path
-			.Err(..) => header.clone()
-		}
-		val .Some(stamp) = Stamp::of(path) else continue
-		listing.push(stamp.line(path))
-	}
-	// The object first, then what says it is current: a reader that finds
-	// the list finds the object it describes.
-	if fs::rename(fresh, object) is .Err(error) then
-		return .Err("cannot keep `\(object)`: \(error)")
+	val .Some(began) = began else return (fresh, true)
+	val .Some(read) = Made::of(&headers, &began) else return (fresh, true)
+	val unchanged =
+		fs::meta(source) is .Ok(now) &&
+		before(&now, &began) &&
+		fs::readFile(source) is .Ok(again) &&
+		again == text
+	if !unchanged then
+		return (fresh, true)
 
-	writeAtomically(deps, listing, &unique)?
-	return (object, true)
+	// Never written over: where another build kept one of the name first,
+	// that one is kept. Where it cannot be kept, as Windows refuses to
+	// move a file into the place of one another program has open, the next
+	// build compiles it again. The build links its own either way.
+	val object = path::join(objectsDir, "\(read.name(key)).o")
+	if isFile(object) then
+		markUsed(object)
+	else if !keepFile(fresh, object, &unique) then
+		return (fresh, true)
+
+	// The manifest is written again whole, with this object's headers
+	// first: a build that reads it at the same time finds the old one or
+	// the new one, and one that loses a race to another loses only what the
+	// other listed.
+	var listed = read.lines()
+	var count = 1
+	for kept in results {
+		if count == MANIFEST_RESULTS then
+			break
+
+		if kept.name(key) != read.name(key) {
+			listed.push(kept.lines())
+			count += 1
+		}
+	}
+	writeAtomically(manifest, listed, &unique)
+	return (fresh, true)
 }
+
+/// A file the C compiler read, `path`, as it is known: one in the directory
+/// of `source`, the build's own copy of C the compiler wrote, is known by
+/// where `named` is kept, beside it.
+fn knownAs(path: str, source: str, named: str): String = {
+	if source == named then
+		return path
+
+	val mine = path::parent(source)
+	if !path::isWithin(path, mine) then
+		return path
+
+	return path::join(path::parent(named), path[mine.len() + 1..])
+}
+
+/// How many objects a manifest lists, the newest first: a header changed
+/// back and forth finds each, and one changed often lists no more.
+val MANIFEST_RESULTS = 8
 
 /// What a header was when an object was made from it.
 struct Stamp {
 	size: i64
 	modified: String
 	hash: String
+	path: String
 }
 
-extend Stamp {
-	static fn of(path: str): Option<Stamp> = {
-		val .Ok(meta) = fs::meta(path) else return .None
-		val .Ok(text) = fs::readFile(path) else return .None
-		return Stamp(size: meta.size, modified: modified(&meta), hash: hexOf(text.toStr()))
+/// An object a manifest lists, by the headers it was made from.
+struct Made {
+	headers: Vec<Stamp>
+}
+
+extend Made {
+	/// The headers at `paths`, as they are now, where none has changed since
+	/// `began` nor while it is read.
+	static fn of(paths: &[String], began: &fs::Meta): Option<Made> = {
+		var headers: Vec<Stamp> = Vec()
+		for header in paths {
+			val path = match fs::realPath(header) {
+				.Ok(path) => path
+				.Err(..) => header.clone()
+			}
+			val .Ok(meta) = fs::meta(path) else return .None
+			val .Ok(text) = fs::readFile(path) else return .None
+			val .Ok(after) = fs::meta(path) else return .None
+			if after != meta || !before(&meta, &began) then
+				return .None
+
+			headers.push(Stamp(
+				size: meta.size,
+				modified: modified(&meta),
+				hash: hexOf(text.toStr()),
+				path:,
+			))
+		}
+		return Made(headers:)
 	}
 
-	/// One line of the list: the size, the time, the hash and the path, the
-	/// path last since it may hold spaces.
-	fn line(path: str): String = "\(self.size) \(self.modified) \(self.hash) \(path)\n"
+	/// The object's name, under the manifest's `key`: the headers' paths and
+	/// hashes, which say what it was made of.
+	fn name(key: str): String = {
+		var name = Sha256()
+		field(&var name, &key)
+		for header in self.headers {
+			field(&var name, &header.path)
+			field(&var name, &header.hash)
+		}
+		return hex(name.finish())
+	}
+
+	/// Whether every header is as it was: the same size and time, or, where
+	/// the time moved, the same contents.
+	fn isCurrent(): bool = {
+		for header in self.headers {
+			val .Ok(meta) = fs::meta(header.path) else return false
+			if meta.size != header.size then
+				return false
+
+			if modified(&meta) == header.modified then
+				continue
+
+			val .Ok(text) = fs::readFile(header.path) else return false
+			if hexOf(text.toStr()) != header.hash then
+				return false
+		}
+		return true
+	}
+
+	/// The object as a manifest lists it: a line that begins it, then a line
+	/// for each header, its size, time, hash and path, the path last since
+	/// it may hold spaces.
+	fn lines(): String = {
+		var lines = String::of("object\n")
+		for header in self.headers do
+			lines.push("\(header.size) \(header.modified) \(header.hash) \(header.path)\n")
+
+		return lines
+	}
+}
+
+/// The objects a manifest lists, where it is whole: one that is not is
+/// nothing, and what it lists is compiled again.
+fn resultsOf(manifest: str): Vec<Made> = {
+	var results: Vec<Made> = Vec()
+	var headers: Vec<Stamp> = Vec()
+	var started = false
+	for line in manifest.lines() {
+		if line == "object" {
+			if started then
+				results.push(Made(headers:))
+
+			headers = Vec()
+			started = true
+			continue
+		}
+		val .Some((size, afterSize)) = line.splitOnce(" ") else return Vec()
+		val .Some((time, afterTime)) = afterSize.splitOnce(" ") else return Vec()
+		val .Some((hash, path)) = afterTime.splitOnce(" ") else return Vec()
+		val .Ok(size) = size.toInt() else return Vec()
+		if !started then
+			return Vec()
+
+		headers.push(Stamp(size:, modified: time, hash:, path:))
+	}
+	if started then
+		results.push(Made(headers:))
+
+	return results
 }
 
 /// When a file last changed, in nanoseconds since 1970, as a number written
 /// out.
 fn modified(meta: &fs::Meta): String = "\(meta.modified * 1_000_000_000 + meta.modifiedNanos)"
 
-/// Whether every header an entry was made from is as it was: the same size
-/// and time, or, where the time moved, the same contents.
-fn stillCurrent(deps: str): bool = {
-	val .Ok(listing) = fs::readFile(deps) else return false
-	for line in listing.toStr().lines() {
-		val .Some((size, afterSize)) = line.splitOnce(" ") else return false
-		val .Some((time, afterTime)) = afterSize.splitOnce(" ") else return false
-		val .Some((hash, path)) = afterTime.splitOnce(" ") else return false
-		val .Ok(meta) = fs::meta(path) else return false
-		if size != "\(meta.size)".toStr() then
-			return false
-
-		if time == modified(&meta).toStr() then
-			continue
-
-		val .Ok(text) = fs::readFile(path) else return false
-		if hexOf(text.toStr()) != hash then
-			return false
-	}
-	return true
-}
+/// Whether `meta` says a file last changed before `began` did.
+fn before(meta: &fs::Meta, began: &fs::Meta): bool =
+	meta.modified < began.modified ||
+	meta.modified == began.modified && meta.modifiedNanos < began.modifiedNanos
 
 /// The files a Make rule written by `-MD` depends on: everything after the
 /// first `: `, with `\` continuations joined and `\ ` read as a space.
@@ -590,5 +796,6 @@ fn writeAtomically(path: str, text: str, unique: &Unique): Result<void, String> 
 		fs::removeFile(temporary)
 		return .Err("cannot write `\(path)`: \(error)")
 	}
+	unique.keep()
 	return
 }

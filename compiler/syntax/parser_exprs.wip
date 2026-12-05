@@ -78,6 +78,7 @@ extend Parser {
 			}
 			val value = self.expr()
 			val span = start.to(self.exprSpan(value))
+			self.lends += 1
 			return self.allocExpr(.Lend(value:), span)
 		}
 		// `yield` is a statement, which hands a value to the list being
@@ -327,7 +328,22 @@ extend Parser {
 			if op == .Own && self.at(.For) then self.element()
 			else self.exprBp(PREFIX_BINDING_POWER)
 		val span = opSpan.to(self.exprSpan(operand))
-		return self.allocExpr(.Unary(op:, opSpan:, operand:), span)
+		val unary = self.allocExpr(.Unary(op:, opSpan:, operand:), span)
+		// `own .rows[pick()]?`: the block that works the indexes out answers
+		// the owned path.
+		if op == .Own && self.ast.keptPaths.remove(&operand) is .Some(kept) {
+			val .Block(block) = self.ast.exprs[kept.block].kind.clone() else {
+				panic("a path that keeps values is a block")
+			}
+			val owned = self.allocExpr(.Unary(op:, opSpan:, operand: kept.path), span)
+			val value = self.allocStmt(.Expr(value: owned), span)
+			val made = self.allocExpr(
+				.Block(block: Block(stmts: [block.stmts[0], value], span:)),
+				span,
+			)
+			self.ast.keptPaths.put(unary, KeptPath(block: made, path: owned))
+		}
+		return unary
 	}
 
 	var fn postfix(): ExprId = {
@@ -392,7 +408,9 @@ extend Parser {
 							open,
 							.RParen,
 							"an argument",
-							(kind) => canStartExpr(kind) || kind == .DotDot,
+							// A generator, `for x in xs do yield x`, is a value
+							// an argument may be.
+							(kind) => canStartExpr(kind) || kind == .For || kind == .DotDot,
 							(q) => {
 								// `..base`: the fields a struct built by the call
 								// does not name.
@@ -459,12 +477,636 @@ extend Parser {
 			val .Some(made) = move kind else break
 			val span = self.exprSpan(e).to(self.prevSpan())
 			val field = made is .Field(..)
+			val lookedUp = match made {
+				.Try(inner) => match self.ast.exprs[inner].kind {
+					.Index(base, index) => Option::Some((base, index))
+					_ => .None
+				}
+				_ => .None
+			}
 			e = self.allocExpr(made, span)
 			if lineDot && field then
 				self.ast.lineDots.add(e)
+
+			if lookedUp is .Some((base, index)) {
+				val found = self.lookup(base, index, Span(
+					lo: self.ast.exprs[base].span.hi,
+					hi: span.hi,
+				))
+				self.ast.lookups.put(e, found)
+			}
 		}
 		self.nesting -= steps
+		self.keepPath(e)
 		return e
+	}
+
+	/// A chain of fields and indices that begins with a dot, `.darkMode` or
+	/// `.items[at].done`, is also the lambda that lends that place of what
+	/// it is given, which the checker takes where such a function is
+	/// expected: built beside it, its parameter named so that no program can
+	/// name it, its indices the chain's own. A dot and a capital alone,
+	/// `.None`, is only ever a variant. Every path is also the two halves of
+	/// a pair whose place may not be there, and one that says so with `?`,
+	/// `.palette?.chosen`, is only that.
+	///
+	/// An index that is no name and no literal, `.rows[pick()]?`, is worked
+	/// out where the path is written, once, as a name's value is read there:
+	/// the path is checked as a block that keeps the values, left to right,
+	/// in a name no program can write, and its halves index by them, so the
+	/// half that reads and the half that writes name one element, and the
+	/// half that writes asks nothing twice.
+	var fn keepPath(chain: ExprId) = {
+		// The steps, from the last to the first.
+		var steps: Vec<ExprId> = Vec()
+		var missing = false
+		var root = chain
+		while true {
+			match self.ast.exprs[root].kind {
+				.Field(base, typeArgs: .None, ..) | .Index(base, ..) => {
+					steps.push(root)
+					root = base
+				}
+				.Try(inner) => {
+					steps.push(root)
+					missing = true
+					root = inner
+				}
+				_ => break
+			}
+		}
+		val .Path(leadingDot: true, segments, typeArgs: .None) = self.ast.exprs[root].kind else {
+			return
+		}
+		if segments.len() != 1 then
+			return
+
+		val first = segments[0]
+		if (steps.isEmpty() || missing) && self.text(first.span).charAt(0).0.isUppercase() then
+			return
+
+		steps.reverse()
+		val span = self.ast.exprs[chain].span
+		// The indexes it works out, in the order written.
+		val worked: Vec<ExprId> = [
+			for step in steps {
+				if self.ast.exprs[step].kind is .Index(index, ..) && !self.readsAsWritten(index) {
+					yield index
+				}
+			}
+		]
+
+		for (at, index) in worked.indexed() do
+			self.kept.put(index, at)
+
+		self.keptCount = worked.len()
+		// The path the halves are built beside: where it keeps values, one
+		// of its own, the value of the block that keeps them.
+		val path =
+			if worked.isEmpty() then chain
+			else self.allocExpr(self.ast.exprs[chain].kind.clone(), span)
+		self.pathHalves(path, first, &steps, missing, span)
+		self.kept.clear()
+		self.keptCount = 0
+		if worked.isEmpty() then
+			return
+
+		val init = if worked.len() == 1 then worked[0] else self.keptTuple(&worked, span)
+		val declared = self.allocStmt(
+			.Let(
+				mutable: false,
+				isImplicit: false,
+				name: Name(sym: Symbol::pathKept(), span:),
+				ty: .None,
+				init:,
+			),
+			span,
+		)
+		val value = self.allocStmt(.Expr(value: path), span)
+		val block = self.allocExpr(.Block(block: Block(stmts: [declared, value], span:)), span)
+		self.ast.keptPaths.put(chain, KeptPath(block:, path:))
+	}
+
+	/// The lambdas of a path, built beside it: the one that lends its place,
+	/// where it says with no `?` that it may be missing, and the two halves
+	/// of a pair whose place may not be there.
+	var fn pathHalves(path: ExprId, first: Name, steps: &[ExprId], missing: bool, span: Span) = {
+		val param = Name(sym: Symbol::pathRoot(), span: first.span)
+		if !missing {
+			val given = self.allocExpr(.Name(symbol: param.sym), first.span)
+			val place = self.pathPlace(path, given)
+			val body = self.allocExpr(.Lend(value: place), span)
+			val lambda = self.allocExpr(
+				.Lambda(
+					params: [LambdaParam(name: param, ty: .None, span: first.span)],
+					ret: .None,
+					body:,
+				),
+				span,
+			)
+			self.ast.paths.put(path, lambda)
+			self.ast.pathLambdas.add(lambda)
+			self.twin(lambda)
+		}
+		val readRoot = self.allocExpr(.Name(symbol: param.sym), first.span)
+		val readFirst = self.allocExpr(
+			.Field(base: readRoot, name: first, typeArgs: .None),
+			first.span,
+		)
+		val writeRoot = self.allocExpr(.Name(symbol: param.sym), first.span)
+		val writeFirst = self.allocExpr(
+			.Field(base: writeRoot, name: first, typeArgs: .None),
+			first.span,
+		)
+		val reading = self.maybeStep(&steps, 0, readFirst, false)
+		val writing = self.maybeStep(&steps, 0, writeFirst, true)
+		val (.Some(readBody), .Some(writeBody)) = (reading, writing) else return
+		val place = Name(sym: Symbol::pathPlace(), span: first.span)
+		val read = self.allocExpr(
+			.Lambda(
+				params: [LambdaParam(name: param, ty: .None, span: first.span)],
+				ret: .None,
+				body: readBody,
+			),
+			span,
+		)
+		val write = self.allocExpr(
+			.Lambda(
+				params: [
+					LambdaParam(name: param, ty: .None, span: first.span),
+					LambdaParam(name: place, ty: .None, span: first.span),
+				],
+				ret: .None,
+				body: writeBody,
+			),
+			span,
+		)
+		self.ast.pathLambdas.add(read)
+		self.ast.pathLambdas.add(write)
+		self.ast.maybePaths.put(path, MaybePath(read:, write:, missing:))
+		self.ast.writingHalves.add(write)
+	}
+
+	/// Whether an index reads, each time it is worked out, what it read
+	/// where it was written: a name, a literal, or a constant or a variant
+	/// named by its path. A path keeps a name's value as it is, and works
+	/// any other index out once.
+	fn readsAsWritten(index: ExprId): bool = match self.ast.exprs[index].kind {
+		.Name(..) | .SelfRef | .Path(..) => true
+		.Int(..) | .Float(..) | .Str(..) | .Char(..) | .Byte(..) | .Bool(..) => true
+		_ => false
+	}
+
+	/// Whether an index in a lambda's chain asks nothing when it is worked
+	/// out again: what reads as written, or a field of it, the lambda's
+	/// parameter's among them, `s.rows[s.selected]?`.
+	fn asksNothing(index: ExprId): bool = match self.ast.exprs[index].kind {
+		.Field(base, typeArgs: .None, ..) => self.asksNothing(base)
+		_ => self.readsAsWritten(index)
+	}
+
+	/// The tuple a path keeps the values of its indexes in, `(pick(), at +
+	/// 1)`: where there are more than a tuple holds, its last element is a
+	/// tuple of the rest.
+	var fn keptTuple(values: &[ExprId], span: Span): ExprId = {
+		if values.len() <= MAX_TUPLE {
+			val .Some(name) = self.tupleName(values.len(), span, "value") else {
+				panic("a tuple of the values kept")
+			}
+			return self.allocExpr(self.tupleLit(name, values.toVec(), span), span)
+		}
+		var elems = values[0..MAX_TUPLE - 1].toVec()
+		elems.push(self.keptTuple(&values[MAX_TUPLE - 1..], span))
+		return self.allocExpr(self.tupleLit(Symbol::tuple(MAX_TUPLE), elems, span), span)
+	}
+
+	/// The index a path's half indexes by where `index` is written: the
+	/// value kept of it, `path#.1`, where the path works it out, or the
+	/// index as written.
+	var fn keptIndex(index: ExprId): ExprId = {
+		val .Some(found) = self.kept.get(&index) else return index
+		var position = found
+		val span = self.ast.exprs[index].span
+		var value = self.allocExpr(.Name(symbol: Symbol::pathKept()), span)
+		var count = self.keptCount
+		while count > 1 {
+			val field =
+				if position < MAX_TUPLE - 1 || count <= MAX_TUPLE then position else MAX_TUPLE - 1
+			value = self.allocExpr(
+				.Field(
+					base: value,
+					name: Name(sym: Symbol::tupleField(field), span:),
+					typeArgs: .None,
+				),
+				span,
+			)
+			if field < MAX_TUPLE - 1 || count <= MAX_TUPLE then
+				break
+
+			position -= MAX_TUPLE - 1
+			count -= MAX_TUPLE - 1
+		}
+		return value
+	}
+
+	/// A lambda whose body lends a place through a chain from its one
+	/// parameter, `(s) => lend place(&path(&s)?)?`, is also the two halves
+	/// of a pair whose place may not be there, built from the chain as a
+	/// path's are: each step a field, an index, a `?`, a lookup, or a call
+	/// of a pair whose reference argument is the chain so far. A lambda
+	/// whose body is no such chain has none, which the checker says where
+	/// such a pair is expected.
+	var fn keepChain(lambda: ExprId) = {
+		val .Lambda(params, ret, body) = self.ast.exprs[lambda].kind.clone() else return
+		if params.len() != 1 then
+			return
+
+		val .Lend(value: chain) = self.ast.exprs[body].kind else return
+		// The steps, from the last to the first.
+		var steps: Vec<ExprId> = Vec()
+		var missing = false
+		var root = chain
+		while true {
+			match self.ast.exprs[root].kind {
+				.Field(base, typeArgs: .None, ..) | .Index(base, ..) => {
+					steps.push(root)
+					root = base
+				}
+				.Try(inner) => {
+					steps.push(root)
+					missing = true
+					root = inner
+				}
+				.Call(args, rest: .None, ..) if args.len() == 1 &&
+					self.ast.exprs[args[0]].kind is .Unary(op: .Ref, operand, ..) => {
+					steps.push(root)
+					root = operand
+				}
+				_ => break
+			}
+		}
+		val .Name(symbol) = self.ast.exprs[root].kind else return
+		val param = params[0].clone()
+		if symbol != param.name.sym then
+			return
+
+		steps.reverse()
+		val rootSpan = self.ast.exprs[root].span
+		val readRoot = self.allocExpr(.Name(symbol:), rootSpan)
+		val writeRoot = self.allocExpr(.Name(symbol:), rootSpan)
+		val reading = self.maybeStep(&steps, 0, readRoot, false)
+		val writing = self.maybeStep(&steps, 0, writeRoot, true)
+		val (.Some(readBody), .Some(writeBody)) = (reading, writing) else return
+		val span = self.ast.exprs[lambda].span
+		val place = Name(sym: Symbol::pathPlace(), span: param.span)
+		val read = self.allocExpr(.Lambda(params:, ret:, body: readBody), span)
+		val write = self.allocExpr(
+			.Lambda(
+				params: [param, LambdaParam(name: place, ty: .None, span: param.span)],
+				ret: .None,
+				body: writeBody,
+			),
+			span,
+		)
+		self.ast.chains.put(lambda, MaybePath(read:, write:, missing:))
+		self.ast.writingHalves.add(write)
+		// A lambda is code run at each call, and its writing half, made from
+		// the chain step by step, works a place out more than once: an index
+		// that asks something would ask it again there.
+		for step in steps {
+			if self.ast.exprs[step].kind is .Index(index, ..) && !self.asksNothing(index) {
+				self.ast.chainIndexes.put(lambda, self.ast.exprs[index].span)
+				break
+			}
+		}
+	}
+
+	/// A half of a path through what may not be there, from the step `at`
+	/// on, of the place `reached`: a step through an `Option` matched with
+	/// `.Some`, and one through a variant, `.Editing?.draft`, with that
+	/// variant and the field after it; the place at the end lent, `&place`
+	/// to read and given to the function to write. Nothing where a variant's
+	/// step names no field after it, which the half that reads says.
+	var fn maybeStep(steps: &[ExprId], at: i64, reached: ExprId, writes: bool): Option<ExprId> = {
+		if at == steps.len() then
+			return self.maybeLeaf(reached, writes)
+
+		val step = steps[at]
+		val stepSpan = self.ast.exprs[step].span
+		val given = Name(sym: Symbol::pathRoot(), span: stepSpan)
+		match self.ast.exprs[step].kind {
+			.Try(..) => {
+				val binder = Binder(
+					field: Name(sym: Symbol::positional(), span: stepSpan),
+					pattern: Pattern(
+						kind: .Binding(symbol: given.sym, isVar: false),
+						span: stepSpan,
+					),
+					span: stepSpan,
+				)
+				val some = Name(sym: Symbol::some(), span: stepSpan)
+				val pattern = Pattern(
+					kind: .Variant(
+						leadingDot: true,
+						segments: [some],
+						binders: [binder],
+						rest: false,
+					),
+					span: stepSpan,
+				)
+				self.ast.pathSteps.add(stepSpan)
+				val inner = self.allocExpr(.Name(symbol: given.sym), stepSpan)
+				val rest = self.maybeStep(&steps, at + 1, inner, writes)?
+				return self.maybeMatch(reached, pattern, rest, writes, stepSpan)
+			}
+			.Field(name, ..) if at + 1 < steps.len() &&
+				self.ast.exprs[steps[at + 1]].kind is .Try(..) &&
+				self.text(name.span).charAt(0).0.isUppercase() => {
+				// `.Editing?.draft`: the variant, and its field the path goes on to.
+				val .Some(next) = steps.get(at + 2) else {
+					if !writes then
+						self.missingPayload(name)
+
+					return .None
+				}
+				val .Field(name: field, ..) = self.ast.exprs[next].kind else {
+					if !writes then
+						self.missingPayload(name)
+
+					return .None
+				}
+				val binder = Binder(
+					field:,
+					pattern: Pattern(
+						kind: .Binding(symbol: given.sym, isVar: false),
+						span: field.span,
+					),
+					span: name.span.to(field.span),
+				)
+				val pattern = Pattern(
+					kind: .Variant(
+						leadingDot: true,
+						segments: [name],
+						binders: [binder],
+						rest: true,
+					),
+					span: name.span.to(field.span),
+				)
+				self.ast.pathSteps.add(name.span.to(field.span))
+				val inner = self.allocExpr(.Name(symbol: given.sym), field.span)
+				val rest = self.maybeStep(&steps, at + 3, inner, writes)?
+				return self.maybeMatch(reached, pattern, rest, writes, stepSpan)
+			}
+			.Field(name, ..) => {
+				val next = self.allocExpr(.Field(base: reached, name:, typeArgs: .None), stepSpan)
+				return self.maybeStep(&steps, at + 1, next, writes)
+			}
+			// `.documents[id]?`: an index that may find nothing, which asks the
+			// container's `get`; written through `[]` where it finds something.
+			.Index(index, ..) if at + 1 < steps.len() &&
+				self.ast.exprs[steps[at + 1]].kind is .Try(..) => {
+				val span = stepSpan.to(self.ast.exprs[steps[at + 1]].span)
+				val found = self.lookup(reached, self.keptIndex(index), span)
+				if writes {
+					val asked = self.allocExpr(
+						.Field(
+							base: found,
+							name: Name(sym: Symbol::isSome(), span:),
+							typeArgs: .None,
+						),
+						span,
+					)
+					val cond = self.allocExpr(
+						.Call(callee: asked, args: [], names: [], rest: .None),
+						span,
+					)
+					val next = self.allocExpr(
+						.Index(base: reached, index: self.keptIndex(index)),
+						span,
+					)
+					val rest = self.maybeStep(&steps, at + 2, next, writes)?
+					val written = self.allocStmt(.Expr(value: rest), span)
+					val otherwise = self.allocExpr(.Bool(value: false), span)
+					return self.allocExpr(
+						.If(
+							cond:,
+							thenBlock: Block(stmts: [written], span:),
+							elseBranch: otherwise,
+							form: .Written,
+						),
+						span,
+					)
+				}
+				val binder = Binder(
+					field: Name(sym: Symbol::positional(), span:),
+					pattern: Pattern(kind: .Binding(symbol: given.sym, isVar: false), span:),
+					span:,
+				)
+				val pattern = Pattern(
+					kind: .Variant(
+						leadingDot: true,
+						segments: [Name(sym: Symbol::some(), span:)],
+						binders: [binder],
+						rest: false,
+					),
+					span:,
+				)
+				val inner = self.allocExpr(.Name(symbol: given.sym), span)
+				val rest = self.maybeStep(&steps, at + 2, inner, writes)?
+				return self.maybeMatch(found, pattern, rest, writes, span)
+			}
+			.Index(index, ..) => {
+				val next = self.allocExpr(
+					.Index(base: reached, index: self.keptIndex(index)),
+					stepSpan,
+				)
+				return self.maybeStep(&steps, at + 1, next, writes)
+			}
+			// A lambda's call of a pair, `place(&s)`, whose place may not be
+			// there where `?` follows it.
+			.Call(callee, ..) => {
+				val partial = at + 1 < steps.len() && self.ast.exprs[steps[at + 1]].kind is .Try(..)
+				val span =
+					if partial then stepSpan.to(self.ast.exprs[steps[at + 1]].span) else stepSpan
+				return self.chainCall(&steps, at, callee, reached, partial, writes, span)
+			}
+			_ => return .None
+		}
+	}
+
+	/// A call of a pair in a lambda's chain, of the place `reached`: to read,
+	/// the pair called with a `&`, and where its place may not be there its
+	/// answer matched with `.Some`; to write, called with a `&var`, and
+	/// where its place may not be there with the rest of the chain as its
+	/// function, whose answer it keeps, `false` where the pair found
+	/// nothing.
+	var fn chainCall(
+		steps: &[ExprId],
+		at: i64,
+		callee: ExprId,
+		reached: ExprId,
+		partial: bool,
+		writes: bool,
+		span: Span,
+	): Option<ExprId> = {
+		val lent = self.allocExpr(
+			.Unary(op: if writes then .RefVar else .Ref, opSpan: span, operand: reached),
+			span,
+		)
+		if !partial {
+			val call = self.allocExpr(
+				.Call(callee:, args: [lent], names: [.None], rest: .None),
+				span,
+			)
+			return self.maybeStep(&steps, at + 1, call, writes)
+		}
+		val given = Name(sym: Symbol::pathRoot(), span:)
+		val inner = self.allocExpr(.Name(symbol: given.sym), span)
+		val rest = self.maybeStep(&steps, at + 2, inner, writes)?
+		if !writes {
+			val call = self.allocExpr(
+				.Call(callee:, args: [lent], names: [.None], rest: .None),
+				span,
+			)
+			val binder = Binder(
+				field: Name(sym: Symbol::positional(), span:),
+				pattern: Pattern(kind: .Binding(symbol: given.sym, isVar: false), span:),
+				span:,
+			)
+			val pattern = Pattern(
+				kind: .Variant(
+					leadingDot: true,
+					segments: [Name(sym: Symbol::some(), span:)],
+					binders: [binder],
+					rest: false,
+				),
+				span:,
+			)
+			return self.maybeMatch(call, pattern, rest, false, span)
+		}
+		// `{ var done# = false; place(&var reached, (given) => done# = rest); done# }`
+		val done = Name(sym: Symbol::pathDone(), span:)
+		val target = self.allocExpr(.Name(symbol: done.sym), span)
+		val kept = self.allocExpr(.Assign(target:, op: .None, wrapping: false, value: rest), span)
+		val each = self.allocExpr(
+			.Lambda(params: [LambdaParam(name: given, ty: .None, span:)], ret: .None, body: kept),
+			span,
+		)
+		val call = self.allocExpr(
+			.Call(callee:, args: [lent, each], names: [.None, .None], rest: .None),
+			span,
+		)
+		self.ast.chainCalls.add(call)
+		val start = self.allocExpr(.Bool(value: false), span)
+		val declared = self.allocStmt(
+			.Let(mutable: true, isImplicit: false, name: done, ty: .None, init: start),
+			span,
+		)
+		val called = self.allocStmt(.Expr(value: call), span)
+		val answer = self.allocExpr(.Name(symbol: done.sym), span)
+		val answered = self.allocStmt(.Expr(value: answer), span)
+		return self.allocExpr(
+			.Block(block: Block(stmts: [declared, called, answered], span:)),
+			span,
+		)
+	}
+
+	/// `base.get(index)`, what `base[index]?` asks: the element, where the
+	/// index finds one. Its span is the index's and the `?`'s, which what is
+	/// said of a container with no `get` is said of.
+	var fn lookup(base: ExprId, index: ExprId, span: Span): ExprId = {
+		self.ast.lookupSteps.add(span)
+		val get = self.allocExpr(
+			.Field(base:, name: Name(sym: Symbol::get(), span:), typeArgs: .None),
+			span,
+		)
+		return self.allocExpr(.Call(callee: get, args: [index], names: [.None], rest: .None), span)
+	}
+
+	/// The place a path ends at, lent: `&place` to read, and to write given
+	/// to the function, `true` after it.
+	var fn maybeLeaf(place: ExprId, writes: bool): ExprId = {
+		val span = self.ast.exprs[place].span
+		if !writes then
+			return self.allocExpr(.Unary(op: .Ref, opSpan: span, operand: place), span)
+
+		val lent = self.allocExpr(.Unary(op: .RefVar, opSpan: span, operand: place), span)
+		val callee = self.allocExpr(.Name(symbol: Symbol::pathPlace()), span)
+		val call = self.allocExpr(.Call(callee:, args: [lent], names: [.None], rest: .None), span)
+		val called = self.allocStmt(.Expr(value: call), span)
+		val done = self.allocStmt(.Expr(value: self.allocExpr(.Bool(value: true), span)), span)
+		return self.allocExpr(.Block(block: Block(stmts: [called, done], span:)), span)
+	}
+
+	/// `match place { pattern => rest, _ => nothing }`, where nothing is
+	/// `.None` to read and `false` to write.
+	var fn maybeMatch(
+		place: ExprId,
+		pattern: Pattern,
+		rest: ExprId,
+		writes: bool,
+		span: Span,
+	): ExprId = {
+		val nothing =
+			if writes then self.allocExpr(.Bool(value: false), span)
+			else self.allocExpr(
+				.Path(
+					leadingDot: true,
+					segments: [Name(sym: Symbol::none(), span:)],
+					typeArgs: .None,
+				),
+				span,
+			)
+		val arms = Vec::of([
+			Arm(pattern:, guard: .None, body: rest, span:),
+			Arm(pattern: Pattern(kind: .Wildcard, span:), guard: .None, body: nothing, span:),
+		])
+		return self.allocExpr(.Match(scrutinee: place, arms:), span)
+	}
+
+	/// A variant's step that names no field after it, `.mode.Editing?`: the
+	/// place a path ends at is a field.
+	var fn missingPayload(name: Name) = {
+		self.report(
+			Diagnostic::error(
+				EXPECTED,
+				"a path through a variant names the field of it that it goes on to",
+				name.span,
+				"which field of it",
+			).withHelp("name the field after `?`: `.mode.Editing?.draft`").withNote(
+				"a variant is not a place of its own: its fields are",
+			),
+		)
+	}
+
+	/// A second lambda of the same parameters and body as `lambda`, which a
+	/// lending pair's writing half is checked as.
+	var fn twin(lambda: ExprId) = {
+		val .Lambda(params, ret, body) = self.ast.exprs[lambda].kind.clone() else return
+		val span = self.ast.exprs[lambda].span
+		val twin = self.allocExpr(.Lambda(params:, ret:, body:), span)
+		self.ast.twins.put(lambda, twin)
+		self.ast.writingHalves.add(twin)
+	}
+
+	/// The place a path's chain names in `given`, the lambda's parameter:
+	/// its first name a field of it, and each field and index after.
+	var fn pathPlace(chain: ExprId, given: ExprId): ExprId = {
+		val span = self.ast.exprs[chain].span
+		val kind: ExprKind = match self.ast.exprs[chain].kind {
+			.Field(base, name, ..) => .Field(
+				base: self.pathPlace(base, given),
+				name:,
+				typeArgs: .None,
+			)
+			.Index(base, index) => .Index(
+				base: self.pathPlace(base, given),
+				index: self.keptIndex(index),
+			)
+			.Path(segments, ..) => .Field(base: given, name: segments[0], typeArgs: .None)
+			_ => panic("a path is fields and indices")
+		}
+		return self.allocExpr(kind, span)
 	}
 
 	/// An interpolated literal, `"read \(rows) rows"`: its pieces of text and
@@ -495,6 +1137,13 @@ extend Parser {
 				.None => value
 			}
 			pieces.push(self.hole(written, options.fitting, holeStart.to(self.prevSpan())))
+			// What the hole does not take, where the lexer closed the
+			// literal after it, is reported and skipped, and the literal
+			// goes on.
+			if !(self.peek() is .StrMid(..) | .StrEnd(..) | .Eof) && !self.gapSince(holeStart.lo) {
+				self.report(self.expected("`)`"))
+				self.skipRestOfHole()
+			}
 			match self.peek() {
 				.StrMid(symbol) => {
 					val span = self.span()
@@ -513,6 +1162,27 @@ extend Parser {
 		}
 		val span = start.to(self.prevSpan())
 		return self.allocExpr(.Interpolation(pieces:, capacity:), span)
+	}
+
+	/// Skips to where the literal goes on after a hole: the next piece of
+	/// its text, past any literal inside what is skipped.
+	var fn skipRestOfHole() = {
+		var depth = 0
+		while true {
+			match self.peek() {
+				.Eof => return
+				.StrStart(..) => depth += 1
+				.StrMid(..) => { if depth == 0 then return }
+				.StrEnd(..) => {
+					if depth == 0 then
+						return
+
+					depth -= 1
+				}
+				_ => {}
+			}
+			self.bump()
+		}
 	}
 
 	/// A piece of the literal's own text. The piece is `(contents, span, how
@@ -832,6 +1502,10 @@ extend Parser {
 		if self.nth(n) != .Lt then
 			return -1
 
+		val start = self.pos + n
+		if start < self.notTypeArgs.len() && self.notTypeArgs[start] then
+			return -1
+
 		// `<<` is a shift, whatever follows.
 		if self.pos + n + 1 < self.tokens.len() {
 			val open = self.tokens[self.pos + n]
@@ -850,10 +1524,17 @@ extend Parser {
 		// one, since that `)` ends a type where a function type's does not.
 		var parens: Vec<bool> = Vec()
 		var tuple = false
+		// Each `<` read after the first whose list is still open, with how
+		// many angles, brackets and parentheses were open before it. A scan
+		// from one of them reads what this one reads and decides alike,
+		// until its list closes or a bracket or a parenthesis it did not
+		// open closes, where it is taken out; so where this scan finds no
+		// types, neither would one from those still here.
+		var inner: Vec<(i64, i64, i64, i64)> = Vec()
 		var prev = TokenKind::Eof
 		var i = n
 		while true {
-			val kind = self.nth(i)
+			val kind = self.kindAhead(i)
 			val ends = endsType(prev) || tuple
 			var fits = match kind {
 				.Lt if i == n => true
@@ -877,22 +1558,49 @@ extend Parser {
 			// type, so `Vec<(A, B)>` and `Map<(A, B), C>` read as types
 			// while `a < (b), c > (d)` stays a comparison.
 			fits = fits && (prev != .RParen || kind == .FatArrow || tuple)
-			if !fits then
+			if !fits {
+				if !inner.isEmpty() && self.notTypeArgs.isEmpty() then
+					self.notTypeArgs = Vec::filled(self.tokens.len(), false)
+
+				for (at, _, _, _) in inner do
+					self.notTypeArgs[at] = true
+
 				return -1
+			}
 
 			tuple = false
 			match kind {
-				.Lt => angles += 1
+				.Lt => {
+					if i > n then
+						inner.push((self.pos + i, angles, brackets, parens.len()))
+
+					angles += 1
+				}
 				.Gt => {
 					angles -= 1
 					if angles == 0 then
 						break
+
+					if inner.last() is .Some((_, outside, _, _)) && outside == angles then
+						inner.pop()
 				}
 				.LBracket => brackets += 1
-				.RBracket => brackets -= 1
+				.RBracket | .Semi => {
+					while inner.last() is .Some((_, _, outside, _)) && outside >= brackets do
+						inner.pop()
+
+					if kind == .RBracket then
+						brackets -= 1
+				}
 				.LParen => parens.push(false)
 				.Comma => if !parens.isEmpty() then parens[parens.len() - 1] = true
-				.RParen => tuple = parens.pop().unwrapOr(false)
+				.RParen | .Colon => {
+					while inner.last() is .Some((_, _, _, outside)) && outside >= parens.len() do
+						inner.pop()
+
+					if kind == .RParen then
+						tuple = parens.pop().unwrapOr(false)
+				}
 				_ => {}
 			}
 			prev = kind
@@ -1082,9 +1790,20 @@ extend Parser {
 			},
 		)
 		val ret: Option<TypeId> = if self.eat(.Colon) then self.lambdaResultTy() else .None
+		val lends = self.lends
 		val body = if self.expect(.FatArrow) then self.expr() else self.errorExpr()
 		val span = open.to(self.exprSpan(body))
-		return self.allocExpr(.Lambda(params:, ret:, body:), span)
+		val lambda = self.allocExpr(.Lambda(params: params.clone(), ret:, body:), span)
+		// A lambda that lends may be given where a lending pair is expected,
+		// and its writing half is then the same body checked again, with a
+		// function of its own; or, where the pair's place may not be there,
+		// made from the body's chain.
+		if self.lends > lends {
+			self.twin(lambda)
+			self.keepChain(lambda)
+		}
+
+		return lambda
 	}
 
 	/// An expression starting with an identifier: a name, a struct literal or
@@ -1103,11 +1822,13 @@ extend Parser {
 
 		// `Row { … }`, a struct written with braces.
 		// In a condition, `IDENT {` is the name and the block, but a
-		// block does not start with `IDENT :`, so that one was meant as
-		// a struct too.
+		// block starts with `IDENT :` only where a labelled loop does, so
+		// any other one was meant as a struct too.
 		if brace &&
 			(!self.noStruct ||
-				((isIdent(self.nth(2)) || isKeyword(self.nth(2))) && self.nth(3) == .Colon)) {
+				((isIdent(self.nth(2)) || isKeyword(self.nth(2))) &&
+					self.nth(3) == .Colon &&
+					!(isIdent(self.nth(2)) && self.nth(4) is .While | .For))) {
 			self.bump()
 			return self.braceLiteral([name], .None)
 		}
@@ -1241,6 +1962,9 @@ extend Parser {
 			return self.braceLiteral(segments, typeArgs)
 
 		val span = start.to(self.prevSpan())
+		if self.firstOnLine(start.lo) then
+			self.ast.linePaths.add(start.lo)
+
 		return self.allocExpr(.Path(leadingDot: false, segments:, typeArgs:), span)
 	}
 
@@ -1265,7 +1989,9 @@ extend Parser {
 	/// `.Variant`, whose enum comes from the expected type.
 	var fn dotPathExpr(): ExprId = {
 		val start = self.bump()
-		val .Some(name) = self.name("a variant name") else {
+		// A keyword after the `.` names a field, the first of a path: no
+		// variant is named by one.
+		val .Some(name) = self.fieldName("a variant name") else {
 			return self.allocExpr(.Error, start.to(self.prevSpan()))
 		}
 		val span = start.to(self.prevSpan())
@@ -1283,9 +2009,13 @@ extend Parser {
 				if p.eat(.Semi) {
 					// A literal count is part of the array's type; any other is
 					// a length known only at run time.
+					val literal = p.span()
 					val count =
 						if p.at(.Int) && p.nth(1) == .RBracket then
-							RepeatCount::Literal(count: p.intLiteral("a repeat count").unwrapOr(0))
+							RepeatCount::Literal(
+								count: p.intLiteral("a repeat count").unwrapOr(0),
+								span: literal,
+							)
 						else RepeatCount::Expr(count: p.expr())
 					p.expectClosing(.RBracket, open)
 					return ExprKind::ArrayRepeat(elem: first, count:)

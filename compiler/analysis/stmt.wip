@@ -31,7 +31,7 @@ extend Checker {
 		}
 		self.scopes.pop()
 		if !returns {
-			val end = Span::new(lo: block.span.hi.saturatingSub(1), hi: block.span.hi)
+			val end = blockEnd(&block)
 			self.runDeferred(&deferred, end, "the block ends here, running the `defer`", &var state)
 			self.blockEnds(&block, end, &var state)
 		}
@@ -58,9 +58,24 @@ extend Checker {
 		val mark = self.borrows.len()
 		self.expr(cond, .Value, &var state)
 		var thenState = state.clone()
+		// What the tests bound of their own is the `then` block's: a jump out
+		// of it drops that too.
+		self.scopes.push(self.ownedByTests(cond))
 		val thenReturns = self.block(&thenBlock, &var thenState)
+		self.scopes.pop()
+		// What the tests bound of a temporary is dropped where the block
+		// ends, and its value may not borrow it.
+		if !thenReturns {
+			if thenBlock.value is .Some(value) {
+				val dying = self.ownedByTests(cond)
+				self.checkBlockValue(value, &dying, "block", &thenState)
+			}
+
+			self.testsEnd(cond, blockEnd(&thenBlock), &var thenState)
+		}
 		self.borrows.truncate(mark)
 		var elseState = state.clone()
+		self.testsEnd(cond, self.body.exprs[cond].span, &var elseState)
 		val elseReturns = match elseBlock {
 			.Some(b) => self.block(&b, &var elseState)
 			.None => false
@@ -124,6 +139,14 @@ extend Checker {
 
 				self.bindPattern(&pattern, scrutinee, .Guard, &var state)
 				self.bindViews(&pattern, scrutinee, &var state)
+				// Its bindings are the block's, dropped where it ends.
+				if !self.scopes.isEmpty() {
+					val last = self.scopes.len() - 1
+					pattern.locals(&var self.scopes[last])
+				}
+				// Its bindings hold for the rest of the block, past the end of
+				// the statement, where a temporary they borrow is dropped.
+				self.keptThroughPattern(&pattern, scrutinee, &state)
 				false
 			}
 			.Defer(e) => {
@@ -180,6 +203,7 @@ extend Checker {
 				val walked = self.accessPath(elements)
 				// Each binding refers into the element: the name a `for`
 				// binds, or a struct's fields.
+				var bound: Vec<Path> = Vec()
 				if walked is .Some(path) {
 					var element = path.clone()
 					element.projs.push(.Element)
@@ -187,7 +211,10 @@ extend Checker {
 					bindingsOf(&binding, element, &var binders)
 					for (local, place) in move binders {
 						match move place {
-							.Some(found) => self.aliases.put(local, found)
+							.Some(found) => {
+								bound.push(found.clone())
+								self.aliases.put(local, found)
+							}
 							.None => {}
 						}
 					}
@@ -201,6 +228,7 @@ extend Checker {
 						writes: false,
 						holder: .Loop,
 						heap:,
+						bound:,
 					))
 					.None => Option::None
 				}
@@ -233,6 +261,20 @@ extend Checker {
 				var s = state.clone()
 				for defers in blocks.backwards() do
 					self.runDeferred(&defers, span, label, &var s)
+
+				// It leaves the blocks inside the loop, whose locals are
+				// dropped: what borrows one is stale where it lands.
+				if target < self.loopExits.len() {
+					for i in self.loopExits[target].scopes..self.scopes.len() {
+						for local in self.scopes[i] {
+							val whole = Path(local:, projs: Vec())
+							self.changed(&whole, span, .Dropped, &var s)
+						}
+					}
+				}
+				// A `continue` ends the pass.
+				if !isBreak && target < self.loopExits.len() then
+					self.passEnds(&self.loopExits[target].envs, span, &var s)
 
 				if target < self.loopExits.len() {
 					if isBreak then
@@ -279,22 +321,62 @@ extend Checker {
 	}
 
 	/// A loop's body, with the states its `break`s and `continue`s leave
-	/// with. Returns whether the body always returns.
-	var fn loopBody(body: &Block, state: &var State, fresh: Option<LocalId>): (bool, LoopExits) = {
+	/// with. Returns whether the body always returns. What the `is` tests of
+	/// a `while`'s condition, `cond`, bound of a temporary is dropped where
+	/// the pass ends, however it ends.
+	var fn loopBody(
+		cond: Option<ExprId>,
+		body: &Block,
+		state: &var State,
+		fresh: Option<LocalId>,
+	): (bool, LoopExits) = {
 		// A range's binding holds a new number on every pass.
 		if fresh is .Some(local) {
 			val whole = Path(local:, projs: Vec())
 			state.reinit(&whole)
 		}
+		val envs = self.lambdasIn(cond, &body)
 		self.loopExits.push(LoopExits(
 			deferred: self.deferred.len(),
+			scopes: self.scopes.len(),
+			envs:,
 			breaks: .None,
 			continues: .None,
 		))
+		// What the condition's tests bound of their own is the body's: a jump
+		// out of it drops that too.
+		self.scopes.push(
+			match cond {
+				.Some(c) => self.ownedByTests(c)
+				.None => Vec()
+			},
+		)
 		val returns = self.block(&body, &var state)
-		val exits = match self.loopExits.pop() {
+		self.scopes.pop()
+		var exits = match self.loopExits.pop() {
 			.Some(exits) => exits
 			.None => panic("pushed above")
+		}
+		// The next pass makes the closures of the lambdas written in the
+		// loop again.
+		if !returns then
+			self.passEnds(&exits.envs, blockEnd(&body), &var state)
+
+		if cond is .Some(c) {
+			val end = blockEnd(&body)
+			if !returns then
+				self.testsEnd(c, end, &var state)
+
+			if exits.breaks is .Some(left) {
+				var breaks = left.clone()
+				self.testsEnd(c, end, &var breaks)
+				exits.breaks = breaks
+			}
+			if exits.continues is .Some(left) {
+				var continues = left.clone()
+				self.testsEnd(c, end, &var continues)
+				exits.continues = continues
+			}
 		}
 		return (returns, exits)
 	}
@@ -303,11 +385,12 @@ extend Checker {
 	/// merged with the state at the end of the body and at each `continue`.
 	var fn nextHead(
 		entry: &State,
+		cond: Option<ExprId>,
 		body: &Block,
 		state: &var State,
 		fresh: Option<LocalId>,
 	): State = {
-		val (returns, exits) = self.loopBody(&body, &var state, fresh)
+		val (returns, exits) = self.loopBody(cond, &body, &var state, fresh)
 		var next = if returns then entry.clone() else entry.merge(&state)
 		if exits.continues is .Some(continues) then
 			next = next.merge(&continues)
@@ -345,7 +428,7 @@ extend Checker {
 			if cond is .Some(c) then
 				self.expr(c, .Value, &var s)
 
-			val next = self.nextHead(&entry, &body, &var s, fresh)
+			val next = self.nextHead(&entry, cond, &body, &var s, fresh)
 			self.borrows.truncate(pass)
 			if next == head then
 				break
@@ -362,7 +445,10 @@ extend Checker {
 			self.expr(c, .Value, &var s)
 
 		var exit = s.clone()
-		val (_, exits) = self.loopBody(&body, &var s, fresh)
+		if cond is .Some(c) then
+			self.testsEnd(c, self.body.exprs[c].span, &var exit)
+
+		val (_, exits) = self.loopBody(cond, &body, &var s, fresh)
 		self.borrows.truncate(pass)
 		self.loops.pop()
 		if exits.breaks is .Some(breaks) then
@@ -372,6 +458,9 @@ extend Checker {
 		state = exit
 	}
 }
+
+/// The last character of a block, where what it holds is dropped.
+fn blockEnd(block: &Block): Span = Span::new(lo: block.span.hi.saturatingSub(1), hi: block.span.hi)
 
 /// The state a loop is left with by its jumps: where an earlier jump left
 /// it, joined with this one's.

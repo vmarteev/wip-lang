@@ -253,9 +253,13 @@ fn main() = {
 
 ### The caller's place
 
-The prelude's `Location` is a place in a program: its `file`, `line` and
-`column`, and the `function` it is in, named as a panic's trace names it.
-Its text is `file:line:column`. An implicit parameter of type `Location`
+The prelude's `Location` is a place in a program: its `line` and
+`column`, its `file()`, as a panic names it, and the `function()` it is
+in, named as a panic's trace names it. Its text is `file:line:column`.
+Its file and function are numbers into a table of names the program
+holds, so a `Location` means something only in the program that made
+it: written to a file and read by another, it names nothing.
+An implicit parameter of type `Location`
 is found by its name first, as any implicit is; where nothing of its name
 is, it is filled with the place of the call, where the call's name is
 written. So a function that takes one knows where it was called from, and
@@ -277,9 +281,42 @@ fn whereFrom(implicit at: Location): Location = at
 fn main() = {
     expectZero(0)
     val here = whereFrom()
-    assert(here.line == 13 && here.function == "main")
+    assert(here.line == 13 && here.function() == "main")
     // Given by name, as any implicit may be.
     assert(whereFrom(at: here) == here)
+}
+```
+
+A `Location` is plain data, kept wherever a number is: in a struct, a
+`Vec` or a map's key, copied, and compared and hashed by the place it
+names. What its file and its function answer is the program's own text,
+which lasts as long as the program and holds nothing of the `Location`,
+so it outlives it. Only the compiler makes one; its file and its
+function are numbers into the program's table of names, which a program
+cannot write:
+
+```wip,run
+import std::collections::{Map}
+
+struct Made {
+    name: String
+    at: Location
+}
+
+fn made(name: str, implicit at: Location): Made = Made(
+    name: name.toString(),
+    at:,
+)
+
+fn fileOf(made: Made): str = made.at.file()
+
+fn main() = {
+    val first = made("first")
+    val again: Vec<Made> = [made("second"), made("third")]
+    var seen: Map<Location, String> = Map()
+    seen.put(first.at, first.name.clone())
+    assert(seen.get(&first.at).isSome() && first.at != again[0].at)
+    assert(fileOf(first).endsWith(".wip"))
 }
 ```
 
@@ -434,7 +471,7 @@ fn main() = {
 
 ## Functions as values
 
-There are four ways to hand code to a function, and they differ in what the
+There are five ways to hand code to a function, and they differ in what the
 code may carry with it:
 
 | Written | Is | May capture |
@@ -442,7 +479,8 @@ code may carry with it:
 | `(x: i64) => i64` | a function value: code alone | nothing |
 | `&(x: i64) => i64` | a closure, lent for the call | what is around it, to read |
 | `&var (x: i64) => i64` | a closure, lent for the call | what is around it, to read and change |
-| `own<(x: i64) => i64>` | a closure that owns what it captured | its own copies, and outlives the call |
+| `own<(x: i64) => i64>` | a closure that owns what it captured | its own copies, to read, and outlives the call |
+| `own<var (x: i64) => i64>` | a closure that owns what it captured | its own copies, to read and change, from one call to the next |
 
 A lambda is written `(x) => body`, and its parameter types come from what is
 expected of it:
@@ -488,7 +526,12 @@ fn main() = {
 ```
 
 So is a variant of one field, the function from its field to its enum,
-`mapErr(HttpError::Io)` ([page 1](01-types.md#enums)).
+`mapErr(HttpError::Io)` ([page 1](01-types.md#enums)); and so is a
+projection that takes one reference, of a function type that lends a
+place, `(s: &var Settings) => &var bool`, whose call is the place it
+lends; a lambda whose body lends, `(s) => lend s.darkMode`; and a field's
+path, `.darkMode`, which is that lambda written short
+([page 7](07-references.md#a-function-value-that-lends-a-place)).
 
 A lambda that only calls a function with its parameters, in their order,
 each as it is or with the `&` that lends what it refers to, says no more
@@ -679,10 +722,14 @@ it is lent, and is a view of what the closure captured: `words.filter((w)
 => w.startsWith(prefix))` borrows `prefix`, and is used while that stays
 as it was, in its statement, its `val`'s block or its loop
 ([page 10](10-library.md)). A closure that must outlive the block it is
-written in — one a struct owns, or another thread runs — is written `own`:
-`Future::run(own () => …)`. A named function goes where either kind of
-closure is expected, a module's or a type's, generic or not, since it
-captures nothing: it is lent for a call, or owned with nothing to own. A
+written in — one a struct owns, or another thread runs — is written `own`
+where it captures something, since what it captured is moved to the heap:
+`Future::run(own () => compute(&input))`. One that captures nothing is an
+owned closure as it is written, `Future::run(() => 6 * 7)`, and has no
+environment to allocate; `own` before it is a warning, whose fix takes it
+away (E0489). A named function goes where either kind of closure is
+expected, a module's or a type's, generic or not, since it captures
+nothing: it is lent for a call, or owned with nothing to own. A
 generic one takes its type arguments from the closure's type, as a lambda
 takes its parameters' types, so `map(wrap)` for a generic `wrap` learns
 what it wraps from what is mapped:
@@ -703,6 +750,98 @@ fn main() = {
     assert(wrapped == [.Some(1), .Some(2)])
 }
 ```
+
+An owned closure holds no reference, since it may outlive the call that
+lent one. Plain data it names through a reference, a `for` binding, a
+`match` or `is` binding, or a `&` parameter, it copies where it is made,
+as it copies a local: a number, a handle, an enum or a struct of them.
+What owns memory or holds a view, a `String` or a slice, is refused there,
+and cloned into a local where a copy is meant. The copy is not the place,
+so the closure may not change it:
+
+```wip,run
+enum Pick {
+    Row(at: i64)
+}
+
+fn main() = {
+    var rows = [10, 20]
+    val shown: Vec<own<() => i64>> = [
+        for row in rows do
+            yield own () => row
+    ]
+    rows[0] = 11
+    assert(shown[0]() == 10, "the value where the closure was made")
+
+    val later = match Pick::Row(at: 1) {
+        .Row(at) => own () => at * 2
+    }
+    assert(later() == 2)
+}
+```
+
+An owned closure that changes what it captured is an `own<var (...) => R>`.
+What it captured is its own copy, kept from one call to the next: a
+count, a list moved into it, the state of the work a thread runs. Each
+call changes it, so it is called only through a place that may be
+written (a `var`, or a field or an element of one), as a `var fn` is,
+and lent only as a `&var (...) => R`. What owns memory is moved into it,
+its variable gone, and is the closure's to change; plain data is copied,
+and a copy it changes is of a variable declared `var`, since that
+variable is still there and a `val` never changes. An
+owned closure that only reads goes where one that writes is expected, and
+so does a named function, since neither changes anything; not the other
+way round:
+
+```wip,run
+fn counter(): own<var () => i64> = {
+    var count = 0
+    return own () => {
+        count += 1
+        return count
+    }
+}
+
+fn twice(step: &var () => i64): i64 = {
+    step()
+    return step()
+}
+
+fn main() = {
+    var next = counter()
+    assert(next() == 1 && next() == 2)
+    assert(twice(&var next) == 4)
+
+    // Moved in: the closure's to change, though it was a `val`.
+    val names: Vec<String> = []
+    var add: own<var (name: str) => i64> = own (name) => {
+        names.push(name)
+        return names.len()
+    }
+    add("ann")
+    assert(add("cy") == 2)
+}
+```
+
+```wip,error=E0412
+fn counter(): own<var () => i64> = {
+    var count = 0
+    return own () => {
+        count += 1
+        return count
+    }
+}
+
+fn main() = {
+    val next = counter()
+    next()
+}
+```
+
+An `own<(...) => R>` reads what it captured: assigning it is refused
+(E0304), and the message names the writing kind. What runs a closure it
+owns, `Future::run` and `Lazy::of`, takes the writing kind, so either is
+given.
 
 A variable that holds a function value is captured as any variable is: a
 closure reads it where it is, and one that writes may assign it.
@@ -741,6 +880,27 @@ fn double(x: i64): i64 = x * 2
 
 fn main() = {
     val kept: own<(x: i64) => i64> = own double
+}
+```
+
+The other way round, a closure is not handed to generic code as a
+reference to a value. Where a generic function takes `&T` or `&var T`,
+`T` is never a function type: a closure lives only as long as what it
+captured, and the generic code may copy what it is lent, as `clone` does.
+Behind `own<T>` it is an owned closure, which generic code may hold and
+pass on, and it is refused only where the code could be taken out of it:
+where `T` may be copied, or is taken or answered as a value, as `unbox`
+answers it; and generic code that unboxes one inside is refused where it
+unboxes, in the instance made for the closure. A closure goes where a
+closure parameter is declared, and a function value goes as `T` itself:
+
+```wip,error=E0450
+fn copied<T: Clone>(value: &T): T = value.clone()
+
+fn main() = {
+    val base = 41
+    val answer: own<() => i64> = own () => base + 1
+    val code = copied(&answer)
 }
 ```
 
@@ -862,6 +1022,46 @@ fn main() = {
     assert(numbers.len() == 3)
     val words = answer.read<Vec<String>>()
     assert(words.isErr())
+}
+```
+
+A method that answers its receiver's type — `Self`, or the type with its
+own parameters, as a builder's `move fn` that changes a field and hands
+the value on — passes what is expected of it to its receiver whole, before
+the receiver is checked, so it reaches the receiver's arguments as it
+would without the method: the calls in a list, a variant said with a dot.
+It does so through as many such methods as a chain has:
+
+```wip,run
+enum Act {
+    Add
+    Remove(id: i64)
+}
+
+struct Node<A> {
+    children: Vec<Node<A>> = Vec()
+    onPress: Option<A> = .None
+    key: i64 = -1
+}
+
+extend Node<A> {
+    move fn key(k: i64): Node<A> = Node(key: k, ..self)
+    move fn pressable(): Node<A> = Node(..self)
+}
+
+fn row<A>(children: Vec<Node<A>> = Vec()): Node<A> = Node(children:)
+
+fn button<A>(onPress: A): Node<A> = Node(onPress:)
+
+// `Act` is said by the result, and reaches `button` through `key` and the list.
+fn item(id: i64): Node<Act> = row(children: [
+    button(onPress: .Add),
+    button(onPress: .Remove(id:)).pressable(),
+]).pressable().key(id)
+
+fn main() = {
+    val node = item(7)
+    assert(node.key == 7 && node.children.len() == 2)
 }
 ```
 

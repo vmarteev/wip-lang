@@ -224,6 +224,38 @@ fn first(xs: &[i64]): i64 = match xs {
 }
 ```
 
+A buffer, `own<[T]>`, is matched as the slice it is, wherever it is met:
+the value matched, or a field inside a variant or a struct. An array whose
+length is a parameter, `[T; N]`, may be any length, so it is matched as a
+slice is, and a `match` on one covers every length:
+
+```wip,run
+enum Tree {
+    Leaf(value: i64)
+    Node(children: own<[Tree]>)
+}
+
+fn leaves(tree: &Tree): i64 = match tree {
+    .Leaf(..) => 1
+    .Node(children: []) => 0
+    .Node(children: [first, ..rest]) => leaves(&first) + rest.len()
+}
+
+fn firstOf<T: copy, val N>(items: [T; N]): Option<T> = match items {
+    [] => .None
+    [first, ..] => first
+}
+
+fn main() = {
+    val pair = Vec::of([Tree::Leaf(value: 1), Tree::Leaf(value: 2)])
+    val tree = Tree::Node(children: pair.intoBuffer())
+    assert(leaves(&tree) == 2)
+    assert(firstOf([4, 5]) == .Some(4))
+    val none: [i64; 0] = []
+    assert(firstOf(none).isNone())
+}
+```
+
 ## Guards
 
 `if` after a pattern is a guard: the arm matches where the pattern matches
@@ -488,6 +520,8 @@ fn main() = {
 A binding from a pattern is the place it matched, not a copy: writing
 through it writes into the value that was matched.
 A `var`'s are the exception, above: they are variables of their own.
+An owned closure that names one of plain data keeps a copy of it
+([page 3](03-functions.md#functions-as-values)).
 That is what `match` and `for` bindings are for:
 
 ```wip,run
@@ -503,6 +537,32 @@ fn main() = {
         .Stopped => {}
     }
     assert(counter is .Counting(2))
+}
+```
+
+A binding is written where what it matched can be. One matched through
+an element, `items[at]`, writes through the element's writing half, as
+`items[at].note = …` would, and then refers into the container to write,
+so the container is not changed while the binding may still be:
+
+```wip,run
+struct Note {
+    text: String = ""
+}
+
+struct Item {
+    note: Option<Note> = .None
+}
+
+fn exclaim(items: &var Vec<Item>, at: i64) = match items[at].note {
+    .Some(n) => n.text.push("!")
+    _ => {}
+}
+
+fn main() = {
+    var items: Vec<Item> = [Item(note: Note(text: "hi"))]
+    exclaim(&var items, 0)
+    assert(items[0].note is .Some(n) && n.text == "hi!")
 }
 ```
 
@@ -529,8 +589,9 @@ fn main() = {
 
 So does a binding borrowed where the borrow may be kept — in a view, or by
 a call whose answer borrows — since the borrow points into the place after
-the arm. One lent to a call that answers nothing that borrows is still a
-copy:
+the arm, and one another binding refers into while that one is a place:
+in `.Some(n) => match n.inner { .Some(p) => &p.chosen … }`, `n` is. One
+lent to a call that answers nothing that borrows is still a copy:
 
 ```wip,run
 enum Shape {

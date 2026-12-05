@@ -44,9 +44,26 @@ view struct Written {
 struct FieldInit {
 	name: ast::Name
 	value: ast::ExprId
+	/// Whether the name is written, `x: 1`, rather than given to a value by
+	/// its position.
+	labelled: bool = false
 }
 
 extend Lowerer {
+	/// The type of field `index` of a struct type, with the struct's type
+	/// arguments in place of its parameters: what `Program::fieldTy` finds
+	/// once the program is checked, made here where nothing may have made it
+	/// yet, as `&Wrapped<u16>` of a `Holder<u16>` whose signature is read.
+	var fn fieldTyOf(ty: Ty, index: u32): Ty = {
+		val .Struct(id, args) = self.kind(ty) else panic("fields of a type that is not a struct")
+		if index as i64 >= self.program.structs[id].fields.len() then
+			return self.program.fieldTy(ty, index)
+
+		val declared = self.program.structs[id].fields[index].ty
+		val given = self.program.types.list(args).toVec()
+		return self.program.types.subst(declared, &given)
+	}
+
 	var fn structLit(path: &[ast::Name], lit: StructLit): ExprId = {
 		val fields = lit.fields
 		val span = lit.span
@@ -143,10 +160,10 @@ extend Lowerer {
 		}
 		val .Struct(id, ..) = self.kind(ty) else panic("a struct literal's type is a struct")
 		for i in taken {
-			if !self.fieldSettable(id, i) then
+			if !self.fieldBuildable(id, i) then
 				continue
 
-			val fieldTy = self.program.fieldTy(ty, i as u32)
+			val fieldTy = self.fieldTyOf(ty, i as u32)
 			val read = self.alloc(.Field(base:, index: i as u32), fieldTy, restSpan)
 			self.state.body.restTaken.add(read)
 			fields.push((i, read))
@@ -211,6 +228,9 @@ extend Lowerer {
 				self.infer(f.value, .None)
 				continue
 			}
+			if f.labelled then
+				self.program.names.push((f.name.span, .Field(id:, index: i as u32)))
+
 			val context: Option<(Span, str)> = (decls[i].span, "field declared here")
 			val value = self.checkIn(f.value, decls[i].ty, context)
 			if n == 0 then
@@ -244,7 +264,8 @@ extend Lowerer {
 			val field = match named {
 				.Some(n) => {
 					self.nameSaidTwice(&n, value)
-					FieldInit(name: n, value:)
+					val labelled = i < written.names.len() && written.names[i].isSome()
+					FieldInit(name: n, value:, labelled:)
 				}
 				.None => {
 					if i >= self.program.structs[id].fields.len() {
@@ -348,8 +369,13 @@ extend Lowerer {
 			else self.preludeModule(name.sym).unwrapOr(module)
 		val id = match self.modules[found].types.get(&name.sym) {
 			.Some((.Struct(id), _)) => {
-				if !self.visible(found, self.program.structs[id].isPub) then
+				if !self.visible(
+					found,
+					self.program.structs[id].isPub,
+					self.program.structs[id].isPackage,
+				) {
 					self.privateItem(found, "struct", name)
+				}
 
 				id
 			}
@@ -386,6 +412,9 @@ extend Lowerer {
 		lit: StructLit,
 	): ExprId = {
 		val span = lit.span
+		// Whether the literal was refused as another module's to build, which
+		// is said once, at the first field it sets or leaves out.
+		var refusedBuild = false
 		// A generator its function names is made by calling the function,
 		// which is where what it holds begins.
 		if self.namedGeneratorOf(id) is .Some(function) {
@@ -500,13 +529,17 @@ extend Lowerer {
 					),
 				)
 
-			// Another module may set only what is `pub var`: a `pub` field is
-			// read out there and written here, and building a value is writing
-			// every one of its fields.
+			// Another module may set what it sees, where it sees every field;
+			// where one is hidden from it, the struct is its module's to build.
 			if !self.fieldVisible(id, i) then
 				self.privateField(id, i, f.name.span)
-			else if !self.fieldSettable(id, i) then
-				self.readonlyField(id, i, f.name.span, "set here")
+			else if !self.fieldBuildable(id, i) && !refusedBuild {
+				self.builtByItsModule(id, i, f.name.span, "set here")
+				refusedBuild = true
+			}
+
+			if f.labelled then
+				self.program.names.push((f.name.span, .Field(id:, index: i as u32)))
 
 			set[i] = true
 			targets.push((i, true))
@@ -523,7 +556,7 @@ extend Lowerer {
 			}
 			.None =>
 				if lit.typeArgs.isSome() then
-					self.explicitTypeArgs(name.sym, &generics, lit.typeArgs, nameSegment)
+					self.explicitTypeArgs(name.sym, &generics, 0, lit.typeArgs, nameSegment)
 				else self.expectedArgs(.Struct(id), lit.hint)
 		}
 		var inference = Inference::new(start)
@@ -572,7 +605,7 @@ extend Lowerer {
 		val ty = self.intern(.Struct(id:, args: list))
 		// `..value`: the fields the literal does not name are taken from a
 		// value that has them.
-		var held: Option<StmtId> = .None
+		var held: Vec<StmtId> = Vec()
 		if lit.rest is .Some(rest) {
 			val taken: Vec<i64> = [
 				for i in 0..decls.len() do
@@ -580,11 +613,31 @@ extend Lowerer {
 						yield i
 			]
 			val (fields, statement) = self.restFields(rest, ty, &taken, name)
+			// A value after `..` that is held is worked out before the literal
+			// is built, so the values named before it, as they are written, are
+			// kept in locals of the literal's own ahead of it.
+			if statement is .Some(holding) {
+				for i in written.clone() {
+					val .Some(value) = values[i] else continue
+					val valueTy = self.tyOf(value)
+					val at = self.state.body.exprs[value].span
+					val local = self.state.body.locals.add(Local(
+						name: decls[i].name,
+						ty: valueTy,
+						kind: .Var,
+						span: at,
+					))
+					held.push(
+						self.state.body.stmts.add(Stmt(kind: .Let(local:, init: value), span: at)),
+					)
+					values[i] = self.alloc(.Local(local), valueTy, at)
+				}
+				held.push(holding)
+			}
 			for (i, value) in fields {
 				values[i] = value
 				written.push(i as u32)
 			}
-			held = statement
 		}
 		// A field that is still not set takes its default, evaluated here. The
 		// value after `..` comes first: it is what the literal names, and a
@@ -617,14 +670,16 @@ extend Lowerer {
 		// the value has to be built where the field is seen.
 		var hidden: Vec<i64> = [
 			for i in 0..decls.len() do
-				if values[i].isNone() && !self.fieldSettable(id, i) then
+				if values[i].isNone() && !self.fieldBuildable(id, i) then
 					yield i
 		]
 		for i in hidden {
-			if self.fieldVisible(id, i) then
-				self.readonlyField(id, i, name.span, "not set here")
-			else
+			if !self.fieldVisible(id, i) then
 				self.privateField(id, i, name.span)
+			else if !refusedBuild {
+				self.builtByItsModule(id, i, name.span, "not set here")
+				refusedBuild = true
+			}
 
 			values[i] = self.errorExpr(span)
 			written.push(i as u32)
@@ -656,14 +711,8 @@ extend Lowerer {
 				}
 		]
 		val built = self.alloc(.Struct(id:, fields: fieldValues, order: orderOf(written)), ty, span)
-		return match held {
-			.Some(statement) => self.alloc(
-				.Block(Block(stmts: [statement], value: built, span:)),
-				ty,
-				span,
-			)
-			.None => built
-		}
+		return if held.isEmpty() then built
+		else self.alloc(.Block(Block(stmts: held, value: built, span:)), ty, span)
 	}
 
 	/// The enum and variant that `Enum::Variant` or `.Variant` names. Without
@@ -777,7 +826,7 @@ extend Lowerer {
 				return .None
 			}
 		}
-		if !self.visible(module, self.program.enums[id].isPub) {
+		if !self.visible(module, self.program.enums[id].isPub, self.program.enums[id].isPackage) {
 			self.privateItem(module, "enum", enumName)
 			return .None
 		}
@@ -802,6 +851,26 @@ extend Lowerer {
 
 			if self.isPoisoned(ty) then
 				return .None
+		}
+		// A path's `?`, matched as `.Some`: the step is no `Option`.
+		if self.ast.pathSteps.contains(&variant.span) {
+			val found = match expected {
+				.Some(ty) => self.tyName(ty)
+				.None => "not known"
+			}
+			self.report(
+				Diagnostic::error(
+					MISMATCHED_TYPES,
+					"a `?` in a path goes through an `Option`, and this step is \(found)",
+					variant.span,
+					"not an `Option`",
+				).withHelp(
+					"take out the `?`: a place that is always there is reached by its field",
+				).withNote(
+					"a path says with `?` where the place it names may be missing, and with a variant's name before it, `.Editing?.draft`, which variant it is in",
+				),
+			)
+			return .None
 		}
 		val name = self.text(variant.sym)
 		// A name in lower case is a function's: a type's, or a method of the
@@ -889,7 +958,7 @@ extend Lowerer {
 		val isView = self.program.enums[id].isView
 		val path = "\(self.text(enumSym))::\(self.text(variant.sym))"
 		val start: Vec<Option<Ty>> = if item.typeArgs.isSome() {
-			self.explicitTypeArgs(enumSym, &generics, item.typeArgs, item.nameSegment)
+			self.explicitTypeArgs(enumSym, &generics, 0, item.typeArgs, item.nameSegment)
 		} else {
 			val expected: Option<Ty> = hint.map((h) => self.underRefs(h))
 			self.expectedArgs(.Enum(id), expected)
@@ -983,16 +1052,53 @@ extend Lowerer {
 			ty,
 			span,
 		)
-		if enumName.isNone() &&
+		// Not in a waiting local's value, checked again against a type that
+		// is partly its own, which the value alone would not have.
+		if (enumName.isNone() || self.wrapperNamed(id, span, item.args)) &&
 			!self.inDerived() &&
+			self.state.rechecking == 0 &&
 			hint == ty &&
 			item.args is .Some(written) &&
 			written.len() == 1 &&
 			hirArgs.len() == 1 &&
 			self.saidByType(ty, index, written[0], hirArgs[0]) {
 			self.state.writtenSuccesses.add(made)
+			if enumName.isSome() {
+				val args =
+					if item.typeArgs.isSome() then
+						"<\(self.program.types.list(list).map((t) => self.program.tyName(t, self.interner)).join(", "))>"
+					else ""
+				self.state.writtenWrappers.put(made, "\(self.text(enumSym))\(args)::\(self.text(variant.sym))")
+			}
 		}
 		return made
+	}
+
+	/// Whether a variant written with its enum's name, `Option::Some(value)`,
+	/// is the prelude's wrapper that the short form is: of its `Option` or
+	/// its `Result`, and not where it begins a line and its value begins with
+	/// `.`, which written alone would continue the line above.
+	fn wrapperNamed(id: EnumId, span: Span, args: Option<&[ast::ExprId]>): bool = {
+		val known = &self.program.preludeItems
+		if known.enumeration(.Option) != id && known.enumeration(.Result) != id then
+			return false
+
+		if !self.ast.linePaths.contains(&span.lo) then
+			return true
+
+		val .Some(written) = args else return true
+		return written.len() != 1 || !self.beginsWithDot(written[0])
+	}
+
+	/// Whether an expression's text begins with `.`: a variant or a chain
+	/// written short, and what is built on one.
+	fn beginsWithDot(e: ast::ExprId): bool = match self.ast.exprs[e].kind {
+		.Path(leadingDot, ..) => leadingDot
+		.Call(callee: inner, ..) | .Field(base: inner, ..) | .Index(base: inner, ..) | .Try(inner) => self.beginsWithDot(
+			inner,
+		)
+		.Binary(lhs: inner, ..) => self.beginsWithDot(inner)
+		_ => false
 	}
 
 	/// A `.Variant` the `Option` or the `Result` expected does not have is

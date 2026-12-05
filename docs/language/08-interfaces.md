@@ -46,6 +46,26 @@ each is as visible as the interface, so none of them says `pub`. An
 `extend Type` block without an interface holds methods of the type's own
 ([page 3](03-functions.md)).
 
+Each method is declared as the interface declares it, with `Self` read as
+the type: the same receiver, parameters and result, and the same type
+parameters, asking no more of them. A call through the interface checks
+only what the interface asks, so an implementation's `fn show<T: Ord>`,
+where the interface's is `fn show<T>`, is refused (E0341):
+
+```wip,error=E0341
+interface Show {
+    fn show<T>(x: T): i64
+}
+
+struct Plain
+
+extend Plain: Show {
+    fn show<T: Ord>(x: T): i64 = if x < x then 1 else 2
+}
+
+fn main() = {}
+```
+
 Two defaults may each be written with the other, so that a type writes
 whichever is natural for it. `@oneOf` on the interface names them, and a
 type that writes none of them is refused, rather than calling one from
@@ -128,6 +148,37 @@ An interface may take types of its own — `From<T>`, `Items<Item>`,
 `Iterator<Item>` — and a constraint names them: `C: Items<i64>` above.
 Several are joined with `+`: `<K: Hash + Eq>`.
 
+A type may implement such an interface once for each set of its types,
+`From<ParseError>` beside `From<IoError>`, and never twice for one. Two
+implementations for a generic type whose types are the same for some
+choice of its parameters are refused where the second is declared
+(E0340), since both would be the one for that choice:
+
+```wip,error=E0340
+interface Conv<T> {
+    fn conv(x: T): i64
+}
+
+struct Wrapper<T> {
+    value: T
+}
+
+extend Wrapper<T>: Conv<T> {
+    fn conv(x: T): i64 = 1
+}
+
+// `Wrapper<i64>` would meet `Conv<i64>` through both.
+extend Wrapper<T>: Conv<i64> {
+    fn conv(x: i64): i64 = 2
+}
+
+fn main() = {}
+```
+
+The choice is one for both, since each block's `T` is the type's own:
+`Conv<T>` beside `Conv<Vec<T>>` is two implementations, as no
+`Wrapper<X>` makes `X` and `Vec<X>` the same.
+
 The last of an interface's types may have defaults, which may name `Self`,
 the type that implements it, and the types before them: the operators'
 interfaces are declared `interface Add<Rhs = Self, Out = Self>`, so
@@ -207,10 +258,73 @@ fn main() = {
 - **A type implements the interface once.** It is the same implementation
   whatever it decides, so a second, deciding another type, is refused where
   it is declared (E0340): which one applies is never in question.
-- **What is asked of it is said of a parameter.** A constraint is written
-  on a parameter, never on `S::Book`, so code that needs the element to be
-  something names it, `fn largest<I: Iterator<T>, T: Ord>(values: I)`,
-  where code that only passes it on reads `I::Item`.
+- **What every implementation has is said in the header.** A bound
+  written on a decided type, `type Book: Clone`, is checked where each
+  implementation decides the type, and is then known wherever the type is
+  read: `S::Book` of an `S: Shelf` meets it, and so does a parameter that
+  pins it, `B` of `S: Shelf<B>`, with nothing written beside `B`, since the
+  implementation chose it and was checked. Calling the interface's methods
+  through `S` asks nothing again. A bound is what a constraint on a
+  parameter may be: interfaces joined by `+`, with their arguments, and
+  `copy`.
+- **Anything more is said of a parameter.** A constraint is written on a
+  parameter, never on `S::Book`, so code that needs the element to be more
+  than the header promises names it, `fn largest<I: Iterator<T>, T:
+  Ord>(values: I)`, where code that only passes it on reads `I::Item`.
+
+```wip,run
+interface Shelf<type Book: Clone> {
+    fn first(): Book
+}
+
+struct Titles {
+    names: Vec<String>
+}
+
+extend Titles: Shelf<String> {
+    fn first(): String = self.names[0].clone()
+}
+
+// Every shelf's books clone, so any shelf's may be.
+fn twice<S: Shelf>(shelf: &S): (S::Book, S::Book) = {
+    val book = shelf.first()
+    return (book.clone(), book)
+}
+
+// Pinned, the parameter is the decided type, and clones too.
+fn pinned<S: Shelf<B>, B>(shelf: &S): (B, B) = {
+    val book = shelf.first()
+    return (book.clone(), book)
+}
+
+fn main() = {
+    val titles = Titles(names: ["Emma", "Persuasion"])
+    val (a, b) = twice(&titles)
+    val (c, _) = pinned(&titles)
+    assert(a == "Emma" && b == "Emma" && c == "Emma")
+}
+```
+
+An implementation whose decided type does not meet the bound is refused
+where it decides it:
+
+```wip,error=E0342
+interface Shelf<type Book: Clone> {
+    fn first(): Book
+}
+
+struct Owned {
+    name: String
+}
+
+struct Box
+
+extend Box: Shelf<Owned> {
+    fn first(): Owned = Owned(name: "box")
+}
+
+fn main() = {}
+```
 
 ```wip,error=E0340
 interface Shelf<type Book> {
@@ -233,7 +347,9 @@ fn main() = {}
 The prelude's `Iterator`, `Items`, `Sequence`, `IntoIterator` and
 `Index` decide their element, so what an adapter holds names only the
 iterator it was made from: `it.map(f)` is a `Mapped<I, U>`, with `f`
-taking an `I::Item`.
+taking an `I::Item`. `IntoIterator<type Iter: Iterator>` says that what it
+answers is an iterator, so a type that answers something else is refused
+where it says so.
 
 ## `@derive`
 
@@ -314,8 +430,9 @@ its fields need of them, worked out through each field's type: a
 field needs anything of is asked nothing, so an id of two numbers
 compares whatever it names. A use that does not meet what is asked is told
 which field asks it. A field whose type an implementation decides,
-`G::Texture`, needs what cannot be said of a parameter, and is reported
-where it is written:
+`G::Texture`, needs nothing where the interface's header promises what it
+needs, `type Texture: Clone`, and otherwise needs what cannot be said of a
+parameter, and is reported where it is written:
 
 ```wip,run
 import std::collections::{Map}
@@ -769,7 +886,7 @@ interface Measured {
 | `Destroy` | what to do when a value ends ([page 6](06-ownership.md)) |
 | `Items<type Item>` | a container walked as a slice: `for x in container` |
 | `Iterator<type Item>` | values one at a time, with the adapters ([page 10](10-library.md)) |
-| `IntoIterator<type Iter>` | a container that gives its elements up, as the iterator `Iter`: `for x in move container` ([page 4](04-expressions.md)) |
+| `IntoIterator<type Iter: Iterator>` | a container that gives its elements up, as the iterator `Iter`: `for x in move container` ([page 4](04-expressions.md)) |
 | `Sequence<type Item>` | `len()` and `at(i)`, both constant time: `x[i]` and `for` |
 | `Index<K, type V>` | a lookup whose key is not a position |
 | `Collect<T>` | a collection a list literal makes where one is expected ([page 1](01-types.md#arrays-and-slices)) |

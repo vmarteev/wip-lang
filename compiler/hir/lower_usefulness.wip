@@ -33,7 +33,8 @@ enum Ctor {
 	/// Of at least `prefix + suffix` elements, the first `prefix` and the
 	/// last `suffix` of which are its fields. A column of slices is cut into
 	/// the lengths below the longest a row names, and this for the rest, as
-	/// rustc does.
+	/// rustc does. An array's column is this where no row names every
+	/// element, so that the elements no row names are never columns.
 	AtLeast(prefix: u64, suffix: u64)
 }
 
@@ -125,8 +126,7 @@ fn seenThrough(program: &Program, start: Ty): Ty = {
 	var ty = start
 	while true {
 		match program.types.kind(ty) {
-			.Ref(inner, ..) => ty = inner
-			.Own(inner) if program.types.kind(inner) !is .Slice(..) => ty = inner
+			.Ref(inner, ..) | .Own(inner) => ty = inner
 			_ => return ty
 		}
 	}
@@ -178,16 +178,17 @@ fn columnVariantTys(program: &Program, ty: Ty, variant: u32): Vec<Ty> = {
 /// them: an array's one; a slice's lengths below the longest a pattern of
 /// `matrix`, or `head`, names, each on its own, and every length from there
 /// on as one, whose fields are the most any pattern names from the start
-/// and from the end. Nothing for any other type.
+/// and from the end. An array whose length is a parameter may be any
+/// length, as a slice may. Nothing for any other type.
 fn sliceLengths(
 	program: &Program,
 	ty: Ty,
 	matrix: &[Vec<Shape>],
 	head: Option<Ctor>,
 ): Option<Vec<Ctor>> = {
-	match program.types.kind(ty) {
-		.Array(len, ..) => return [Ctor::Length(len)]
-		.Slice(..) => {}
+	val fixed: Option<u64> = match program.types.kind(ty) {
+		.Array(len, ..) => len
+		.Slice(..) | .ArrayOf(..) => .None
 		_ => return .None
 	}
 	var prefix = 0
@@ -219,6 +220,15 @@ fn sliceLengths(
 			_ => {}
 		}
 	}
+	// An array has its one length, and the elements no pattern names are
+	// never columns: its fields are the most any pattern names from the
+	// start and from the end, or all of them where one names every element.
+	if fixed is .Some(len) {
+		if longest.isSome() || prefix + suffix >= len then
+			return [Ctor::Length(len)]
+
+		return [Ctor::AtLeast(prefix:, suffix:)]
+	}
 	// Every closed length is below where the open one starts.
 	if longest is .Some(n) && prefix + suffix <= n then
 		prefix = n + 1 - suffix
@@ -248,7 +258,6 @@ fn everyCtor(program: &Program, ty: Ty): Option<Vec<Ctor>> = match program.types
 	// as of a `str`'s.
 	.Struct(..) if program.isString(ty) => .None
 	.Struct(..) => [Ctor::Only]
-	.Array(len, ..) => [Ctor::Length(len)]
 	_ => .None
 }
 
@@ -313,6 +322,37 @@ fn writeFields(
 	return parts
 }
 
+/// The fields of a struct or a variant each by its name, `a: false`, with
+/// those that match anything left to a `..` at the end: empty where every
+/// field matches anything.
+fn writeNamed(
+	program: &Program,
+	fields: &[Shape],
+	tys: &[Ty],
+	names: &[Symbol],
+	interner: &Interner,
+): String = {
+	var parts: Vec<String> = Vec()
+	var passed = false
+	var i = 0
+	while i < fields.len() && i < tys.len() && i < names.len() {
+		val text = writeShape(&program, &fields[i], tys[i], &interner)
+		if text == "_" then
+			passed = true
+		else
+			parts.push("\(interner.resolve(names[i])): \(text)")
+
+		i += 1
+	}
+	if parts.isEmpty() then
+		return String()
+
+	if passed then
+		parts.push("..")
+
+	return parts.join(", ")
+}
+
 fn writeShape(program: &Program, shape: &Shape, ty: Ty, interner: &Interner): String = {
 	val .Ctor(ctor, fields) = shape else return "_"
 	return match ctor {
@@ -336,25 +376,40 @@ fn writeShape(program: &Program, shape: &Shape, ty: Ty, interner: &Interner): St
 				val tys = columnFieldTys(&program, ty)
 				"(\(writeFields(&program, &fields, &tys, &interner).join(", ")))"
 			}
+			// A struct is taken apart without its name, each field by its
+			// own: `(a: false, ..)`, and `_` where no field is tested.
 			.Struct(id, ..) => {
-				val name = interner.resolve(program.structs[id].name)
-				if fields.isEmpty() then
-					name
-				else {
-					val tys = columnFieldTys(&program, ty)
-					"\(name)(\(writeFields(&program, &fields, &tys, &interner).join(", ")))"
-				}
+				val tys = columnFieldTys(&program, ty)
+				val names: Vec<Symbol> = [
+					for field in program.structs[id].fields do
+						yield field.name
+				]
+				val named = writeNamed(&program, &fields, &tys, &names, &interner)
+				if named.isEmpty() then
+					"_"
+				else
+					"(\(named))"
 			}
 			_ => "_"
 		}
 		.Variant(variant) => {
 			val .Enum(id, ..) = program.types.kind(ty) else return "_"
-			val name = interner.resolve(program.enums[id].variants[variant].name)
+			val declared = &program.enums[id].variants[variant]
+			val name = interner.resolve(declared.name)
+			val tys = ctorTys(&program, ty, ctor)
+			// One field is given as it is, `.Some(_)`; more each by its
+			// name, `.V(a: false, ..)`, as a pattern of them says them.
 			if fields.isEmpty() then
 				".\(name)"
-			else {
-				val tys = ctorTys(&program, ty, ctor)
+			else if fields.len() == 1 then
 				".\(name)(\(writeFields(&program, &fields, &tys, &interner).join(", ")))"
+			else {
+				val names: Vec<Symbol> = [
+					for field in declared.fields do
+						yield field.name
+				]
+				val named = writeNamed(&program, &fields, &tys, &names, &interner)
+				".\(name)(\(if named.isEmpty() then ".." else named.toStr()))"
 			}
 		}
 	}
@@ -511,7 +566,7 @@ fn useful(program: &Program, matrix: &[Vec<Shape>], row: &[Shape], tys: &[Ty]): 
 		return .None
 	}
 	val flat = flattenRows(&matrix)
-	if head is .Ctor(ctor, fields) {
+	if head is .Ctor(ctor, ..) {
 		// A range is useful where one of the pieces the column cuts it into
 		// is.
 		val pieces: Vec<Ctor> = match ctor {
@@ -538,16 +593,17 @@ fn useful(program: &Program, matrix: &[Vec<Shape>], row: &[Shape], tys: &[Ty]): 
 					if specialize(&program, &r, piece, ty) is .Some(specialized) then
 						yield specialized
 			]
-			var next = fields.clone()
-			for s in rest do
-				next.push(s.clone())
-
+			// The row under the piece, as the rows above it are: a slice's
+			// elements spread to the piece's, with what is between them
+			// anything.
+			val .Some(next) = specialize(&program, &row, piece, ty) else continue
 			var tysBelow = ctorTys(&program, ty, piece)
+			val arity = tysBelow.len()
 			for t in below do
 				tysBelow.push(t)
 
 			if useful(&program, &narrowed, &next, &tysBelow) is .Some(witness) then
-				return rebuild(witness, piece, fields.len())
+				return rebuild(witness, piece, arity)
 		}
 		return .None
 	}

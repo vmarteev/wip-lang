@@ -213,6 +213,42 @@ extend Lowerer {
 		return if found.isEmpty() then .None else found[0]
 	}
 
+	/// Whether the method `name` of the type `ty` is of answers its
+	/// receiver's type: `Self`, or the type with its own parameters, as
+	/// `move fn key(k: i64): Node<A>` in `extend Node<A>`. What is expected
+	/// of its value is then what is expected of its receiver. Where an
+	/// `Option` or a `Result` of the value is expected, it is the method of
+	/// what it wraps, as a call's value is its `.Some` there.
+	fn answersItsReceiver(ty: Ty, name: Symbol): bool = {
+		if self.answersItsReceiverOf(ty, name) then
+			return true
+
+		return self.success(ty) is .Some((_, inner)) && self.answersItsReceiverOf(inner, name)
+	}
+
+	fn answersItsReceiverOf(ty: Ty, name: Symbol): bool = {
+		val owner = match self.kind(ty) {
+			.Struct(id, ..) => TypeDef::Struct(id)
+			.Enum(id, ..) => TypeDef::Enum(id)
+			_ => return false
+		}
+		val .Some(m) = self.methodOf(owner, name) else return false
+		val f = &self.program.fns[m]
+		if f.receiver.isNone() || f.params.isEmpty() then
+			return false
+
+		return f.ret == self.underRefs(f.params[0].ty)
+	}
+
+	/// Whether an expression is a call, a method's among them, perhaps in
+	/// parentheses: what its callee declares says its type before it is
+	/// checked.
+	fn isCallExpr(e: ast::ExprId): bool = match self.ast.exprs[e].kind {
+		.Call(..) => true
+		.Paren(inner) => self.isCallExpr(inner)
+		_ => false
+	}
+
 	/// The writing half of a lending pair, for a call to the reading one.
 	fn writingTwin(reader: FnId): Option<FnId> = {
 		// An interface's own declaration has no type to look in; what
@@ -307,13 +343,22 @@ extend Lowerer {
 			self.decideByMethod(local, base, name, &item)
 
 		// What the method's result is expected to be may say what the
-		// receiver is, where it is a call its own arguments do not settle.
-		if item.hint is .Some(h) && h != UNIT && !self.isPoisoned(h) then
-			self.state.wanted.put(base, Wanted::Through(method: name.sym, ty: h))
+		// receiver is, where it is a call its own arguments do not settle. A
+		// method that answers its receiver's type hands what is expected of
+		// it to the receiver, which takes it as any call does, before its
+		// arguments: `row(children: [text(t)]).key(id)`. Any other is settled
+		// once the call's arguments are, one step down.
+		var receiverHint: Option<Ty> = .None
+		if item.hint is .Some(h) && h != UNIT && !self.isPoisoned(h) {
+			if self.isCallExpr(base) && self.answersItsReceiver(h, name.sym) then
+				receiverHint = h
+			else
+				self.state.wanted.put(base, Wanted::Through(method: name.sym, ty: h))
+		}
 
 		// A receiver is lent where it is written, so a range of elements may
 		// be one: `window[at..at + n].copyFrom(&block)`.
-		val receiver = self.inferBorrowed(base, .None)
+		val receiver = self.inferBorrowed(base, receiverHint)
 		self.state.wanted.remove(&base)
 		val ty = self.tyOf(receiver)
 		// The receiver is already broken, and looking for a field of this name
@@ -572,10 +617,10 @@ extend Lowerer {
 			self.report(
 				Diagnostic::error(
 					PRIVATE_ITEM,
-					"`\(method)` of `\(typeName)` is not exported",
+					"`\(method)` of `\(typeName)` is \(self.notSeenAs(id))",
 					name.span,
 					"not `pub`",
-				).withNote("a method is used outside its module only if it is `pub`"),
+				).withNote(self.notSeenNote(id, "a method")),
 			)
 		}
 		// A slice's methods take `&[T]`, which an array lends.
@@ -673,6 +718,10 @@ extend Lowerer {
 			return self.giveUpItem(item)
 		}
 		val typeName = self.typeName(owner)
+		if self.lookupWithoutGet(name, &typeName) is .Some(refused) {
+			self.report(refused)
+			return self.giveUpItem(item)
+		}
 		val text = String::of(self.text(name.sym))
 		val names = self.memberNames(owner)
 		var diagnostic = Diagnostic::error(
@@ -693,6 +742,22 @@ extend Lowerer {
 
 		self.report(diagnostic)
 		return self.giveUpItem(item)
+	}
+
+	/// `x[k]?` of a container with no `get`, which is what it asks: said of
+	/// the lookup as written, not of a method nobody wrote.
+	fn lookupWithoutGet(name: ast::Name, typeName: &String): Option<Diagnostic> = {
+		if name.sym != Symbol::get() || !self.ast.lookupSteps.contains(&name.span) then
+			return .None
+
+		return Diagnostic::error(
+			NOT_A_METHOD,
+			"`\(typeName)` has no `get`, which an index that may find nothing asks",
+			name.span,
+			"asks `get`",
+		).withNote("`x[k]?` is `x.get(k)?`: the element, where the key finds one").withHelp(
+			"give it `fn get(key: K): Option<&V>`, or write `x[k]`, which panics where the key finds nothing",
+		)
 	}
 
 	/// `count` or `toVec` asked of a list, as an iterator is asked them,
@@ -856,6 +921,9 @@ extend Lowerer {
 			for slot in matched.named do
 				self.state.body.namedArguments.push((method, (slot + 1) as u32))
 
+			for (span, slot) in matched.labels do
+				self.program.names.push((span, .Param(id: method, index: (slot + 1) as u32)))
+
 			val sigSpan = self.program.fns[method].span
 			self.reportArgumentCount(&nameText, &slots, &matched, &names, sigSpan, item.span)
 		}
@@ -926,6 +994,11 @@ extend Lowerer {
 			)
 			return .None
 		}
+		// A `var fn` writes what the reference refers to: a closure that
+		// captured the reference writes through it.
+		if kind == .Var then
+			self.noteCaptureWritten(reference)
+
 		return reference
 	}
 
@@ -936,12 +1009,98 @@ extend Lowerer {
 		_ => false
 	}
 
-	/// The constraints of a type parameter.
-	fn constraintsOf(param: TyParam): Vec<Constraint> = {
-		if param.index >= self.typeParams.len() then
+	/// What `ty` is known to implement where it is no type of its own: a
+	/// type parameter's constraints, and what an interface's header promises
+	/// of a type its implementations decide, `V::Action` of `V: View`, read
+	/// with the arguments of the constraint it is reached through. Nothing
+	/// for any other type, whose implementations say.
+	fn constraintsOf(ty: Ty): Option<Vec<Constraint>> = match self.kind(ty) {
+		.Param(param) =>
+			if param.index < self.typeParams.len() then
+				self.typeParams[param.index].interfaces.clone()
+			else Vec()
+		.Assoc(base, interfaceId, index) => {
+			var found: Vec<Constraint> = Vec()
+			for c in self.constraintsOf(base).unwrapOr(Vec()) {
+				if c.interfaceId != interfaceId then
+					continue
+
+				for bound in self.decidedBounds(interfaceId, index, c.args) do
+					if !found.contains(&bound) then
+						found.push(bound)
+			}
+
+			found
+		}
+		_ => .None
+	}
+
+	/// What an interface's header promises of the type its implementations
+	/// decide at `index`, `type Action: Clone`, its own parameters read as
+	/// `args`, the arguments of the constraint it is reached through: as
+	/// `knowDecided` kept them.
+	fn decidedBounds(interfaceId: InterfaceId, index: u32, args: TyList): Vec<Constraint> = {
+		val key = (interfaceId, index, args)
+		return match self.program.decidedBounds.get(&key) {
+			.Some(bounds) => bounds.clone()
+			.None => Vec()
+		}
+	}
+
+	/// `decidedBounds`, worked out: the header's bounds on the type with
+	/// the interface's parameters read as `args`.
+	var fn boundsOfDecided(interfaceId: InterfaceId, index: u32, args: TyList): Vec<Constraint> = {
+		val generics = &self.program.interfaces[interfaceId].generics
+		if index as i64 >= generics.len() then
 			return Vec()
 
-		return self.typeParams[param.index].interfaces.clone()
+		val header = generics[index as i64].interfaces.clone()
+		val given = self.program.types.list(args).toVec()
+		var bounds: Vec<Constraint> = Vec()
+		for bound in header {
+			val read: Vec<Ty> = [
+				for arg in self.program.types.list(bound.args).toVec() do
+					yield self.program.types.subst(arg, &given)
+			]
+			bounds.push(Constraint(
+				interfaceId: bound.interfaceId,
+				args: self.program.types.internList(&read),
+			))
+		}
+		return bounds
+	}
+
+	/// Keeps what `decidedBounds` reads for a decided type, `V::Action`, and
+	/// for each it is reached through, `V::Iter::Item`'s `V::Iter`: worked
+	/// out where such a type is met, one step of it at a time, since a bound
+	/// may name its own interface, `type Child: Node`, and its types go on.
+	var fn knowDecided(ty: Ty) = {
+		if !self.program.types.any(ty, (kind) => kind is .Assoc(..)) then
+			return
+
+		val .Assoc(base, interfaceId, index) = self.kind(ty) else {
+			// One inside it, `Vec<G::Texture>`.
+			for part in self.program.types.parts(ty) do
+				self.knowDecided(part)
+
+			return
+		}
+		self.knowDecided(base)
+		for c in self.constraintsOf(base).unwrapOr(Vec()) {
+			val key = (interfaceId, index, c.args)
+			if c.interfaceId != interfaceId || self.program.decidedBounds.contains(&key) then
+				continue
+
+			val bounds = self.boundsOfDecided(interfaceId, index, c.args)
+			self.program.decidedBounds.put(key, bounds)
+		}
+	}
+
+	/// How a type known by its constraints is named in what is said of it:
+	/// a parameter by its name, and a decided type as it is written.
+	fn constrainedName(ty: Ty): String = match self.kind(ty) {
+		.Param(param) => self.text(param.name)
+		_ => self.program.tyName(ty, self.interner)
 	}
 
 	/// `x.m(…)` where `x` is a type parameter: the method of one of the
@@ -952,12 +1111,11 @@ extend Lowerer {
 		name: ast::Name,
 		item: ItemUse,
 	): Option<ExprId> = {
-		val .Param(param) = self.kind(self.underRefs(ty)) else return .None
-		val constraints = self.constraintsOf(param)
 		val subject = self.underRefs(ty)
+		val .Some(constraints) = self.constraintsOf(subject) else return .None
 		val (offered, missed) = self.offeredByConstraints(subject, &constraints, name.sym)
 		if distinctInterfaces(&offered) > 1 {
-			val paramName = String::of(self.text(param.name))
+			val paramName = self.constrainedName(subject)
 			self.ambiguousMethod(&offered, &paramName, name)
 			return self.giveUpItem(item)
 		}
@@ -966,7 +1124,7 @@ extend Lowerer {
 				return .None
 
 			if !missed.isEmpty() {
-				val paramName = String::of(self.text(param.name))
+				val paramName = self.constrainedName(subject)
 				self.unmetExtension(missed[0], &paramName, name)
 				return self.giveUpItem(item)
 			}
@@ -975,7 +1133,11 @@ extend Lowerer {
 					yield "`\(self.constraintName(c, self.underRefs(ty)))`"
 			]
 			val text = String::of(self.text(name.sym))
-			val paramName = String::of(self.text(param.name))
+			val paramName = self.constrainedName(subject)
+			if self.lookupWithoutGet(name, &paramName) is .Some(refused) {
+				self.report(refused)
+				return self.giveUpItem(item)
+			}
 			self.report(
 				Diagnostic::error(
 					NOT_A_METHOD,
@@ -1011,11 +1173,34 @@ extend Lowerer {
 	/// monomorphizer answers with a copy where the type has no
 	/// implementation of its own. Nothing where the value is not plain data.
 	var fn plainClone(receiver: ExprId, ty: Ty, name: ast::Name, item: ItemUse): Option<ExprId> = {
+		// A closure, a `&` or an `own` of a function type, holds what it
+		// captured beside its code, and is seen through to the code where it
+		// is named: it is not plain data, and has no clone.
+		if self.isClosure(receiver) {
+			self.report(
+				Diagnostic::error(
+					NOT_A_METHOD,
+					"no method `clone` on a closure",
+					name.span,
+					"a closure",
+				).withNote(
+					"a closure holds what it captured beside its code, and is lent for a call or owned in one place; what it captured is not copied with it",
+				),
+			)
+			return self.giveUpItem(item)
+		}
+
 		val held = self.underRefs(ty)
 		val interfaceId = self.program.preludeItems.interfaceOf(.Clone)?
 		completeType(&var self.program, held)
 		if self.isPoisoned(held) || !self.program.clonesByCopy(held) then
 			return .None
+
+		// A function value is copied as it is: lent to `clone` it would be a
+		// reference to a function type, which is a closure's type, not one to
+		// the value.
+		if self.kind(ty) is .Fn(..) then
+			return receiver
 
 		var found: Option<FnId> = .None
 		for m in self.program.interfaces[interfaceId].methods do
@@ -1032,10 +1217,36 @@ extend Lowerer {
 		return self.call(method, used)
 	}
 
+	/// Whether a value is a closure: of a `&` or an `own` of a function type,
+	/// or that seen through where it is named.
+	fn isClosure(value: ExprId): bool = {
+		if isClosurePointer(&self.program, self.tyOf(value)) then
+			return true
+
+		return self.state.body.exprs[value].kind is .Deref(inner) &&
+			isClosurePointer(&self.program, self.tyOf(inner))
+	}
+
 	/// Whether a method may be used here: its own module sees all of them,
 	/// another only what is `pub`.
-	fn methodIsVisible(id: FnId): bool =
-		self.program.fns[id].isPub || self.program.fns[id].module as i64 == self.current
+	fn methodIsVisible(id: FnId): bool = self.visible(
+		self.program.fns[id].module as i64,
+		self.program.fns[id].isPub,
+		self.program.fns[id].isPackage,
+	)
+
+	/// Why `what` is not seen here: it is another module's, or another
+	/// package's.
+	fn notSeenNote(id: FnId, what: str): String =
+		if self.program.fns[id].isPackage then
+			"\(what) that says `package` is used by the modules of its package, and by no other package's"
+		else "\(what) is used outside its module only if it is `pub`"
+
+	/// What a method or a function of a type is where it is not seen here:
+	/// not exported, or another package's own.
+	fn notSeenAs(id: FnId): String =
+		if self.program.fns[id].isPackage then self.packageOwn(self.program.fns[id].module as i64)
+		else "not exported"
 
 	/// The innermost `&` reference of a value that is a reference to a
 	/// reference: `&&T` read as the `&T` it holds.
@@ -1111,7 +1322,7 @@ extend Lowerer {
 					self.requireWritable(place, .Borrow)
 
 				val refTy = self.intern(.Ref(inner: ty, kind: refKind))
-				Option::Some(self.alloc(.Ref(place), refTy, span))
+				self.alloc(.Ref(place), refTy, span)
 			}
 			// A `move fn` takes the value itself; `own<T>` waits for a receiver
 			// of its own.
@@ -1131,7 +1342,7 @@ extend Lowerer {
 				if self.state.body.isPlace(receiver) && self.owns(start) then
 					return self.alloc(.Move(receiver), start, span)
 
-				Option::Some(receiver)
+				receiver
 			}
 			.Static => .None
 		}
@@ -1145,8 +1356,7 @@ extend Lowerer {
 		item: ItemUse,
 	): Option<ExprId> = {
 		val selfTy = self.typeParam(typeName.sym)?
-		val .Param(param) = self.kind(selfTy) else return .None
-		val constraints = self.constraintsOf(param)
+		val constraints = self.constraintsOf(selfTy)?
 		var method: Option<FnId> = .None
 		for constraint in constraints {
 			if method.isSome() then
@@ -1162,7 +1372,7 @@ extend Lowerer {
 		}
 		val .Some(found) = method else {
 			val text = String::of(self.text(member.sym))
-			val paramName = String::of(self.text(param.name))
+			val paramName = self.constrainedName(selfTy)
 			self.report(
 				Diagnostic::error(
 					NOT_A_METHOD,
@@ -1235,10 +1445,10 @@ extend Lowerer {
 			self.report(
 				Diagnostic::error(
 					PRIVATE_ITEM,
-					"`\(written)` is not exported",
+					"`\(written)` is \(self.notSeenAs(id))",
 					member.span,
 					"not `pub`",
-				).withNote("a function of a type is used outside its module only if it is `pub`"),
+				).withNote(self.notSeenNote(id, "a function of a type")),
 			)
 
 		return self.fnValue(id, item, written)
@@ -1252,7 +1462,7 @@ extend Lowerer {
 			.Ref(inner, ..) | .Own(inner) => inner
 			_ => hint
 		}
-		val .Fn(params: wantedParams, ret: wantedRet) = self.kind(wanted) else return false
+		val .Fn(params: wantedParams, ret: wantedRet, ..) = self.kind(wanted) else return false
 		val wantedList = self.program.types.list(wantedParams)
 		if def.params.len() != wantedList.len() then
 			return false
@@ -1407,10 +1617,10 @@ extend Lowerer {
 			self.report(
 				Diagnostic::error(
 					PRIVATE_ITEM,
-					"`\(method)` of `\(ownerName)` is not exported",
+					"`\(method)` of `\(ownerName)` is \(self.notSeenAs(id))",
 					member.span,
 					"not `pub`",
-				).withNote("a static function is used outside its module only if it is `pub`"),
+				).withNote(self.notSeenNote(id, "a static function")),
 			)
 		}
 		return self.call(id, item)

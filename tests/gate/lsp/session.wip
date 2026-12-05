@@ -6,7 +6,7 @@
 import std::json::{Json}
 import std::json
 import std::process::{Connected}
-import std::time::{Duration}
+import std::time::{Duration, Instant, sleep}
 import check::{Gate}
 
 /// How long an answer is waited for before the server counts as hung: a
@@ -19,14 +19,28 @@ struct Session {
 	next: i64
 	/// The diagnostics last published for each file, by its URI.
 	shown: Vec<(String, Json)>
+	/// Each request the server made to show a place, in order.
+	shows: Vec<Json> = Vec()
+	/// Whether the server has ended, as `end()` waits for it to.
+	ended: bool = false
 }
 
 /// The server of the `wip` the gate checks, with the cache `cache` where
-/// one is given, so that what it writes there can be looked at.
-fn start(gate: &Gate, root: str, cache: Option<str>): Result<Session, String> = {
+/// one is given, so that what it writes there can be looked at, and the
+/// user's runtime directory `runtime` where one is, whose requests to show
+/// a place it watches.
+fn start(
+	gate: &Gate,
+	root: str,
+	cache: Option<str>,
+	runtime: Option<str> = .None,
+): Result<Session, String> = {
 	var command = gate.command(root, ["lsp"])
 	if cache is .Some(dir) then
 		command = command.env("WIP_CACHE_DIR", dir)
+
+	if runtime is .Some(dir) then
+		command = command.env("XDG_RUNTIME_DIR", dir)
 
 	var server = match command.connect() {
 		.Ok(server) => server
@@ -101,7 +115,12 @@ extend Session {
 	/// One message, framed as the protocol frames it.
 	var fn send(message: str): Result<void, String> = {
 		val framed = "Content-Length: \(message.len())\r\n\r\n\(message)"
-		if self.server.writeText(framed) is .Err(error) then
+		return self.write(&framed)
+	}
+
+	/// `bytes` as they are, framed or not.
+	var fn write(bytes: &[u8]): Result<void, String> = {
+		if self.server.writeAll(&bytes) is .Err(error) then
 			return .Err("the server reads no more: \(error)")
 
 		return
@@ -131,20 +150,34 @@ extend Session {
 	}
 
 	/// The next message the server sends that `wanted` takes, keeping the
-	/// diagnostics published on the way.
+	/// diagnostics published on the way, and each request to show a place.
 	var fn wait(wanted: &(message: &Json) => bool): Result<Json, String> = {
 		while true {
 			val message = self.read()?
-			if textAt(&message, ["method"]) == "textDocument/publishDiagnostics" {
+			val method = textAt(&message, ["method"])
+			if method == "textDocument/publishDiagnostics" {
 				val file = String::of(textAt(&message, ["params", "uri"]))
 				val diagnostics = fieldOf(&message, ["params", "diagnostics"])
 				self.shown.retain((kept) => kept.0 != file)
 				self.shown.push((file, diagnostics))
 			}
+			if method == "window/showDocument" then
+				self.shows.push(message.clone())
+
 			if wanted(&message) then
 				return message
 		}
 		return .Err("unreachable")
+	}
+
+	/// The error the server answers next with no id, as it answers what it
+	/// cannot read as a request: its code must be `code`.
+	var fn refused(code: i64): Result<void, String> = {
+		val answer = self.wait((message) => message.get("id") == .Some(&Json::Null))?
+		if intAt(&answer, ["error", "code"]) != code then
+			return .Err("what is not a message is answered \(answer), not error \(code)")
+
+		return
 	}
 
 	/// The diagnostics published next for `file`.
@@ -195,7 +228,8 @@ extend Session {
 		}
 	}
 
-	/// Shuts the server down, and waits for it to end, as it must.
+	/// Shuts the server down, and waits for it to end, as it must, for
+	/// `PATIENCE` seconds at most.
 	move fn end(): Option<String> = {
 		var session = self
 		if session.request("shutdown", "null") is .Err(why) then
@@ -204,10 +238,28 @@ extend Session {
 		if session.notify("exit", "null") is .Err(why) then
 			return why.clone()
 
-		val exit = session.server.wait()
-		if !exit.success() then
-			return .Some("the server \(exit)")
+		session.server.closeInput()
+		val start = Instant::now()
+		while start.elapsed() < Duration::seconds(PATIENCE) {
+			if session.server.tryWait() is .Some(exit) {
+				session.ended = true
+				if !exit.success() then
+					return .Some("the server \(exit)")
 
-		return .None
+				return .None
+			}
+			sleep(Duration::millis(20))
+		}
+		return .Some("the server has not ended in \(PATIENCE) seconds, told to exit")
+	}
+}
+
+extend Session: Destroy {
+	/// A session left before its server ended, as a check that failed
+	/// leaves it, ends the server: one that hangs would not end of itself,
+	/// and what it is dropped with waits for it.
+	var fn destroy() = {
+		if !self.ended then
+			self.server.kill()
 	}
 }

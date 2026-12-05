@@ -14,18 +14,22 @@
 
 import std::collections::{Set}
 import std::io
-import hir::{FnDef, FnId, Layouts, Program, Ty, UNIT, nextMultiple}
+import hir::{FnDef, FnId, Layouts, Program, Ty, UNIT}
 import syntax::{Diagnostic, Interner, UNSUPPORTED}
 
 /// The rules C passes a struct by: the processor's, and on x86-64 the
 /// system's too.
 @derive(Text)
 pub enum Arch {
-	/// Linux arm64, and Windows': AAPCS64 as written.
+	/// Linux arm64: AAPCS64 as written.
 	Arm64
 	/// Apple arm64: AAPCS64, but with arguments on the stack packed at their
 	/// natural alignment rather than in eight-byte slots.
 	AppleArm64
+	/// Windows on arm64: AAPCS64, but a struct is aligned for its registers
+	/// by its own alignment, an `@align` on it included, where Linux takes
+	/// its fields'.
+	WindowsArm64
 	/// x86-64 by System V's rules, every system's but Windows'.
 	X86_64
 	/// Windows on x86-64: Microsoft's x64 convention.
@@ -33,9 +37,10 @@ pub enum Arch {
 }
 
 extend Arch {
-	/// Whether this is AAPCS64, Apple's or Linux's: the two agree on
-	/// registers and differ only on the stack.
-	pub fn isArm64(): bool = self is .Arm64 | .AppleArm64
+	/// Whether this is AAPCS64, Apple's, Linux's or Windows': they agree on
+	/// registers but for a struct aligned to sixteen bytes, and differ on the
+	/// stack.
+	pub fn isArm64(): bool = self is .Arm64 | .AppleArm64 | .WindowsArm64
 
 	/// The machine the compiler is running on, which is the machine it
 	/// compiles for. Nothing where the rules are not written.
@@ -62,12 +67,24 @@ pub struct Part {
 }
 
 /// What a piece is loaded as. An `F64` on x86-64 may be two `f32`s side by
-/// side, which is how System V puts them in one SSE register.
+/// side, which is how System V puts them in one SSE register. An `I128` is a
+/// pair of general registers that starts at an even one, as AAPCS64 passes a
+/// struct aligned to sixteen bytes.
 @derive(Text)
 pub enum Reg {
 	I64
+	I128
 	F32
 	F64
+}
+
+extend Reg {
+	/// The bytes of the struct a piece carries, at most.
+	pub fn size(): u32 = match self {
+		.F32 => 4
+		.I64 | .F64 => 8
+		.I128 => 16
+	}
 }
 
 /// How one parameter travels.
@@ -80,9 +97,9 @@ pub enum Pass {
 	Parts(parts: Vec<Part>)
 	/// A pointer to a copy the caller makes (arm64, over sixteen bytes).
 	Copy
-	/// The bytes themselves, on the stack, rounded up to eight (x86-64's
-	/// MEMORY class).
-	Stack(size: u32)
+	/// The bytes themselves, on the stack in a slot rounded up to eight and
+	/// aligned as the struct is, eight at least (x86-64's MEMORY class).
+	Stack(size: u32, align: u32)
 	/// On arm64, a struct the registers left cannot hold: zeros that fill the
 	/// rest of its class's registers, and then its pieces, which go on the
 	/// stack where C puts the struct (AAPCS64 C.3 and C.11).
@@ -215,11 +232,7 @@ fn classifiedOn(
 /// rounded up to eight, so it is eight-byte pieces of its bytes, carried as
 /// `f64` so that no general register left takes one.
 fn spilled(arch: Arch, size: u32, parts: Vec<Part>): Vec<Part> = {
-	var floating = true
-	for part in parts do
-		if part.reg == Reg::I64 then
-			floating = false
-
+	val floating = parts.all((part) => part.reg is .F32 | .F64)
 	if !floating || arch == Arch::AppleArm64 then
 		return parts
 
@@ -330,14 +343,32 @@ pub fn classify(
 				if layout.size == 0 then
 					return .None
 
+				val stacked = Pass::Stack(size: layout.size, align: layout.align.max(8))
 				match pieces(arch, layout.size, &leaves) {
-					.Some(parts) => {
-						var ints: u32 = 0
-						for p in parts do
-							if p.reg == Reg::I64 then
-								ints += 1
+					.Some(found) => {
+						// AAPCS64 C.8: a struct aligned to sixteen bytes starts at
+						// an even register, as one piece LLVM keeps together. On
+						// Linux it is its fields that align it, on Windows the
+						// struct's own alignment, and Apple's rules leave this out.
+						val aligned: u32 = match arch {
+							.Arm64 => naturalAlign(&program, &var layouts, ty)
+							.WindowsArm64 => layout.align
+							_ => 0
+						}
+						val paired = aligned == 16 && found.all((p) => p.reg == Reg::I64)
+						val parts = if paired then Vec::of([Part(offset: 0, reg: .I128)]) else found
+						if paired && regs.ints % 2 == 1 then
+							regs.ints -= 1
 
-						val floats = parts.len() as u32 - ints
+						var ints: u32 = 0
+						var floats: u32 = 0
+						for p in parts {
+							match p.reg {
+								.I64 => ints += 1
+								.I128 => ints += 2
+								.F32 | .F64 => floats += 1
+							}
+						}
 						when {
 							regs.ints >= ints && regs.floats >= floats => {
 								regs.ints -= ints
@@ -367,14 +398,14 @@ pub fn classify(
 							// "If there are no registers available for any eightbyte
 							// of an argument, the whole argument is passed on the
 							// stack", which is MEMORY, and uses no register.
-							else => Pass::Stack(nextMultiple(layout.size, 8))
+							else => stacked
 						}
 					}
 					.None if arch.isArm64() => {
 						regs.takeInt()
 						Pass::Copy
 					}
-					.None => Pass::Stack(nextMultiple(layout.size, 8))
+					.None => stacked
 				}
 			}
 			program.types.kind(ty) is .Float(..) => {
@@ -459,7 +490,7 @@ struct Registers {
 extend Registers {
 	static fn of(arch: Arch): Registers = match arch {
 		// x0–x7 and v0–v7.
-		.Arm64 | .AppleArm64 => Registers(ints: 8, floats: 8)
+		.Arm64 | .AppleArm64 | .WindowsArm64 => Registers(ints: 8, floats: 8)
 		// rdi, rsi, rdx, rcx, r8, r9; xmm0–xmm7.
 		.X86_64 => Registers(ints: 6, floats: 8)
 		// rcx, rdx, r8, r9, or xmm0–xmm3, by the argument's place: four in
@@ -545,9 +576,11 @@ fn pieces(arch: Arch, size: u32, leaves: &[(u32, u32, Leaf)]): Option<Vec<Part>>
 		// A homogeneous floating aggregate: every scalar in it `f32`, or every
 		// one `f64`, and one to four of that type in its size, each in a
 		// floating register of its own (AAPCS64 B.3 and C.2). It is counted by
-		// size rather than by member, which for a struct is the same thing —
-		// one of a single floating type has no padding — and for a union is
-		// the rule: its members overlap, and it holds as many as fit.
+		// size, each slot of that type in it holding a member at its start,
+		// rather than by member: for a union that is the rule, since its
+		// members overlap and it holds as many as fit; and a struct of one
+		// floating type padded by an `@align`, on it or on a field, is not
+		// one, and travels as its bytes, as C passes it.
 		if leaves.isEmpty() then
 			return .None
 
@@ -562,6 +595,11 @@ fn pieces(arch: Arch, size: u32, leaves: &[(u32, u32, Leaf)]): Option<Vec<Part>>
 			if leaf != first then
 				homogeneous = false
 
+		if homogeneous {
+			for i in 0..(size / unit) do
+				if !leaves.any((leaf) => leaf.0 == i * unit) then
+					homogeneous = false
+		}
 		var parts: Vec<Part> = Vec()
 		if homogeneous {
 			for i in 0..(size / unit) do
@@ -579,34 +617,65 @@ fn pieces(arch: Arch, size: u32, leaves: &[(u32, u32, Leaf)]): Option<Vec<Part>>
 
 		return parts
 	}
-	// Over sixteen bytes is MEMORY (System V 3.2.3, rule 1).
-	if size > 16 then
+	// Over sixteen bytes is MEMORY, and so is a struct with a field that is
+	// not at a multiple of its alignment, which only `@packed` makes
+	// (System V 3.2.3, rule 1).
+	if size > 16 || leaves.any((leaf) => leaf.0 % leaf.1.max(1) != 0) then
 		return .None
 
 	// Each eightbyte is INTEGER if anything in it is, and SSE if everything in
-	// it is floating.
+	// it is floating. One that holds nothing, only padding, is NO_CLASS, and
+	// travels in no register.
 	var parts: Vec<Part> = Vec()
 	for i in 0..((size + 7) / 8) {
 		val start = i * 8
 		val end = start + 8
 		var integer = false
+		var held = false
 		var used: u32 = 0
 		for (offset, length, leaf) in leaves {
 			if offset < start || offset >= end then
 				continue
 
+			held = true
 			if leaf == Leaf::Int then
 				integer = true
 
 			used = used.max(offset + length - start)
 		}
+		if !held then
+			continue
+
 		// An SSE eightbyte whose data ends in its low half is a `float`;
 		// otherwise the register's low 64 bits carry it — a `double`, or two
 		// `float`s side by side.
 		val reg: Reg = if integer then .I64 else if used <= 4 then .F32 else .F64
 		parts.push(Part(offset: start, reg: move reg))
 	}
+	if parts.isEmpty() then
+		return .None
+
 	return parts
+}
+
+/// A struct's alignment as its fields give it, leaving out an `@align` on
+/// the struct itself: what AAPCS64 aligns it by in choosing its registers.
+fn naturalAlign(program: &Program, layouts: &var Layouts, ty: Ty): u32 = {
+	val layout = layouts.of(&program, ty)
+	val .Struct(id, ..) = program.types.kind(ty) else return layout.align
+	val def = &program.structs[id]
+	if def.align.isNone() then
+		return layout.align
+
+	var align: u32 = 1
+	for (i, field) in program.fieldTys(ty).indexed() {
+		var fieldAlign = if def.packed then 1 else layouts.of(&program, field).align
+		if def.fields[i].align is .Some(n) then
+			fieldAlign = fieldAlign.max(n)
+
+		align = align.max(fieldAlign)
+	}
+	return align
 }
 
 /// The `@export("C")` functions this target cannot give C's signature: a

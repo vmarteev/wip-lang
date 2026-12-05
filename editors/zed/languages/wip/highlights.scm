@@ -72,8 +72,19 @@
 (variant_expression
   name: (identifier) @constructor)
 
+; `.darkMode`, `.items[at].done`: a dot and a name in lower case is a path to
+; a field of what a function that lends a place is given.
+((variant_expression
+  name: (identifier) @property)
+  (#match? @property "^[a-z]"))
+
 (variant_pattern
   name: (identifier) @constructor)
+
+; `.mode.Editing?.draft`: a path through a variant names it, then `?`.
+((field_expression
+  field: (field_identifier) @constructor)
+  (#match? @constructor "^[A-Z]"))
 
 (val_declaration
   name: (identifier) @constant)

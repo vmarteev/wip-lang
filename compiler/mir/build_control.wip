@@ -127,6 +127,23 @@ extend Builder {
 			.Yield(value) => self.yieldStmt(value, mark)
 			.Return(value) => {
 				match value {
+					// The value this `return` leaves may be half built in the
+					// result already, as `Item(name: n, count: f()?)` builds its
+					// name there before `?` returns: what it holds is dropped
+					// before the result is written again, so the new value is
+					// built aside first.
+					.Some(v) if self.ret is .Some(ret) &&
+						self.isAggregate(self.localTy(ret)) &&
+						self.temps.any((temp) => temp.0.local == ret) => {
+						val result = Place::of(ret)
+						val value = Place::of(self.temp(self.localTy(ret)))
+						self.storeExpr(v, value.clone())
+						self.dropTemps(mark)
+						self.dropPendingTemps()
+						self.dropAllScopes()
+						if !self.dead then
+							self.assign(result, .Use(.Copy(value)))
+					}
 					.Some(v) if self.ret is .Some(ret) && self.isAggregate(self.localTy(ret)) => {
 						self.storeExpr(v, Place::of(ret))
 						self.dropTemps(mark)
@@ -193,10 +210,10 @@ extend Builder {
 				if forever && !breaks then
 					self.dead = true
 			}
-			// A counter over the elements, whose number is read once; the
-			// binding holds each element's address.
+			// A counter over the elements, whose number is read once, with
+			// where they are; the binding holds each element's address.
 			.ForElements(binding, elements, body) => {
-				val (place, len) = self.elements(elements)
+				val (place, len) = self.elements(elements, false)
 				val i = self.temp(I64)
 				self.assign(Place::of(i), .Use(Builder::int(0, I64)))
 				val elemTy = match self.kind(self.ty(elements)) {
@@ -381,8 +398,8 @@ extend Builder {
 			return .None
 
 		return match move dest {
-			.Some(place) => Option::Some(place)
-			.None => Option::Some(Place::of(self.temp(ty)))
+			.Some(place) => place
+			.None => Place::of(self.temp(ty))
 		}
 	}
 
@@ -1066,6 +1083,10 @@ extend Builder {
 			// A slice's length, where it may be another, then what the elements
 			// hold.
 			.Slice(prefix, rest, suffix) => {
+				if self.missesArray(scrutineeTy, prefix.len() + suffix.len(), rest.isSome()) {
+					self.terminate(.Goto(next))
+					return
+				}
 				val (elements, len) = self.patternElements(&place, scrutineeTy)
 				if self.kind(scrutineeTy) is .Slice(..) {
 					val named = (prefix.len() + suffix.len()) as u128
@@ -1102,7 +1123,7 @@ extend Builder {
 			}
 			// What the box holds is tested, where it lies.
 			.Unbox(inner) => {
-				val contents = place.project(.Deref)
+				val contents = self.boxContents(&place, scrutineeTy)
 				self.testPattern(&inner, &contents, self.held(scrutineeTy), matched, next)
 			}
 			// Reported already; nothing reaches the arm.
@@ -1122,6 +1143,20 @@ extend Builder {
 
 		return (place.project(.Deref), pointee)
 	}
+
+	/// Whether a slice pattern that names `named` elements, with a `..` or
+	/// not, never matches an array of type `ty`: an array whose length was a
+	/// parameter where the pattern was checked has its length now, and may
+	/// have one the pattern does not.
+	fn missesArray(ty: Ty, named: i64, open: bool): bool = match self.kind(ty) {
+		.Array(len: n, ..) => if open then named as u64 > n else named as u64 != n
+		_ => false
+	}
+
+	/// The place of what a box at `place` holds: a buffer's elements are
+	/// the pointer and the length it is, as a slice's are.
+	fn boxContents(place: &Place, ty: Ty): Place =
+		if isSlicePointer(self.program, ty) then place.clone() else place.project(.Deref)
 
 	/// The type of what a box holds.
 	fn held(ty: Ty): Ty = {
@@ -1171,7 +1206,10 @@ extend Builder {
 		index: u64,
 		fromEnd: bool,
 	): Place = {
-		if self.kind(ty) is .Array(len: n, ..) {
+		// An element past an array's end is named only by a pattern that
+		// never matches it, as one whose length was a parameter may: it is
+		// reached as a slice's is, where nothing runs.
+		if self.kind(ty) is .Array(len: n, ..) && (if fromEnd then index <= n else index < n) {
 			val at = if fromEnd then n - index else index
 			return elements.project(.ConstIndex(at))
 		}
@@ -1294,7 +1332,7 @@ extend Builder {
 		}
 		// What it binds in the box, where it lies.
 		.Unbox(inner) => {
-			val contents = place.project(.Deref)
+			val contents = self.boxContents(&place, scrutineeTy)
 			self.bind(&inner, &contents, self.held(scrutineeTy))
 		}
 	}
@@ -1394,6 +1432,9 @@ extend Builder {
 			// slice is only ever lent.
 			.Slice(prefix, rest, suffix) => {
 				val .Array(elem, len: n) = self.kind(ty) else return
+				if self.missesArray(ty, prefix.len() + suffix.len(), rest.isSome()) then
+					return
+
 				if rest.isSome() {
 					for i in (prefix.len() as u64)..(n - suffix.len() as u64) {
 						val reached = place.project(.ConstIndex(i))
@@ -1416,7 +1457,7 @@ extend Builder {
 					self.dropPlace(&place, ty)
 					return
 				}
-				val contents = place.project(.Deref)
+				val contents = self.boxContents(&place, ty)
 				self.dropUntakenParts(&inner, &contents, held)
 				self.push(.Free(.Copy(place.clone())))
 				self.push(.Zero(place.clone()))

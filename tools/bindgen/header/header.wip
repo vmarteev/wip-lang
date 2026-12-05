@@ -4,9 +4,9 @@
 // runtime, so it is asked instead: `clang -Xclang -ast-dump=json` for the
 // declarations, and `cc -E -dD` for the constants a header `#define`s.
 
-import std::collections::{Set}
+import std::collections::{Map, Set}
+import std::fs
 import std::json::{Json}
-import std::path
 import clang
 import clang::{children, flag, inner, only, qualType, textOf, writtenType}
 import declared::{Header, Item, Reading, Typed}
@@ -27,6 +27,9 @@ pub fn read(
 	pointers: &[String],
 ): Result<Header, String> = {
 	val tree = syntaxTree(header, &reading)?
+	// The header as the system names it, which the files clang read are
+	// compared with to tell what is its own.
+	val named = fs::realPath(header).mapErr((why) => "cannot read `\(header)`: \(why)")?
 
 	var read = Header(include:, link:, defines: reading.defines.clone())
 
@@ -34,18 +37,21 @@ pub fn read(
 	// to one is a reference.
 	var known = Known()
 	definedRecords(&tree, &var known)
-	enumNames(&tree, &var known)
 	aliases(&tree, &var known)
+	var stored: Map<String, String> = Map()
+	enumNames(&tree, &var known, &var stored)
 	for mapping in mappings do
 		known.mapped.put(recordOf(&known, mapping.c), mapping.name())
 
 	for name in pointers do
 		known.pointers.add(name.clone())
 
-	declarations(&tree, path::name(header), &var known, &var read)
+	var statics: Vec<String> = Vec()
+	declarations(&tree, named, &reading, &var known, &var read, &var statics)
+	staticConstants(header, &reading, &statics, &var read)?
 	declaredElsewhere(&var read)
 	declaredAs(header, &reading, &known, &mappings, &var read)?
-	constants(header, &reading, &known, &var read)?
+	constants(header, named, &reading, &known, &var read)?
 
 	return read
 }
@@ -232,6 +238,7 @@ fn syntaxTree(header: str, reading: &Reading): Result<Json, String> = {
 /// is not also binding `INT8_MAX`.
 fn constants(
 	header: str,
+	named: str,
 	reading: &Reading,
 	known: &Known,
 	out: &var Header,
@@ -242,17 +249,27 @@ fn constants(
 	if !output.exit.success() then
 		return .Err("`\(cc)` could not read the header:\n\(output.stderr)")
 
-	val name = path::name(header)
 	var here = false
+	// The file the last marker named, which the next one often names again.
+	var marked = String()
 	// Each `#define`, in the header's order, and what a literal it is; the
-	// rest are asked of clang, all at once.
+	// rest are asked of clang, all at once. A macro defined again is the
+	// last definition, and one undefined, by any header, is gone: clang is
+	// asked at the end of the header, which is what a program sees.
 	var found: Vec<(String, Option<Constant>)> = Vec()
-	var asked: Vec<String> = Vec()
 
 	for line in output.stdout.lines() {
 		// `# 12 "shapes.h"`: what follows comes from that file.
 		if line.stripPrefix("# ") is .Some(marker) && quotedIn(marker) is .Some(quoted) {
-			here = quoted.endsWith(name)
+			if quoted != marked {
+				here = reading.owns(&quoted, named)
+				marked = quoted
+			}
+			continue
+		}
+
+		if line.stripPrefix("#undef ") is .Some(undefined) {
+			found.retain((entry) => entry.0 != undefined.trim())
 			continue
 		}
 
@@ -268,13 +285,15 @@ fn constants(
 		if defined.contains("(") || !types::isName(defined) || value.trim().isEmpty() then
 			continue
 
-		val literal = types::constant(defined, value.trim())
-		if literal.isNone() then
-			asked.push(defined)
-
-		found.push((defined, literal))
+		found.retain((entry) => entry.0 != defined)
+		found.push((defined, types::constant(defined, value.trim())))
 	}
 
+	val asked: Vec<String> = [
+		for (defined, literal) in found do
+			if literal.isNone() then
+				yield defined.clone()
+	]
 	var answers = probe::ask(header, &reading, &asked, &out.items, &known)?
 
 	for (_, literal) in move found {
@@ -291,13 +310,27 @@ fn constants(
 }
 
 /// What a line marker names, `shapes.h` of `12 "shapes.h" 2`: what comes
-/// after the first `"`, up to the next.
-fn quotedIn(marker: str): Option<str> = {
+/// after the first `"`, up to the next that is not escaped, with the
+/// escapes the preprocessor writes undone: `\\` is one `\`, as a path on
+/// Windows is written, and `\"` is a `"`.
+fn quotedIn(marker: str): Option<String> = {
 	val (_, rest) = marker.splitOnce("\"")?
-	return match rest.splitOnce("\"") {
-		.Some((quoted, _)) => quoted
-		.None => rest
+	var out = String()
+	var i = 0
+	while i < rest.len() {
+		val byte = rest[i]
+		if byte == b'"' then
+			break
+
+		if byte == b'\\' && i + 1 < rest.len() {
+			out.pushByte(rest[i + 1])
+			i += 2
+			continue
+		}
+		out.pushByte(byte)
+		i += 1
 	}
+	return out
 }
 
 /// The structs and unions this translation unit defines, anywhere in it:
@@ -316,23 +349,71 @@ fn definedRecords(node: &Json, known: &var Known) = {
 }
 
 /// The enums the translation unit names — `enum Color { … }`, and
-/// `typedef enum { … } Color;` — which a type that names one is read as
-/// `c_int`, as their enumerators are written.
-fn enumNames(node: &Json, known: &var Known) = {
-	if textOf(&node, "kind") == "EnumDecl" && textOf(&node, "name") is .Some(name) then
-		known.enums.add(name)
+/// `typedef enum { … } Color;` — each with the integer type it is stored
+/// as, which a type that names one is read as. `stored` holds the type of
+/// each enum met so far by clang's name for its declaration, which a
+/// `typedef` of one, named or not, refers to it by.
+fn enumNames(node: &Json, known: &var Known, stored: &var Map<String, String>) = {
+	if textOf(&node, "kind") == "EnumDecl" {
+		val ty = enumType(&node, &known)
+		if textOf(&node, "id") is .Some(id) then
+			stored.put(id, ty.clone())
+
+		if textOf(&node, "name") is .Some(name) && !name.isEmpty() then
+			known.enums.put(name, ty)
+	}
 
 	if textOf(&node, "kind") == "TypedefDecl" &&
 		textOf(&node, "name") is .Some(name) &&
 		writtenType(&node) is .Some(written) &&
 		written.trim().startsWith("enum ") {
-		known.enums.add(name)
+		val ty = match enumDeclared(&node).flatMap((id) => stored.get(&id)) {
+			.Some(ty) => ty.clone()
+			.None => "c_int"
+		}
+		known.enums.put(name, ty)
 	}
 
 	if inner(&node) is .Some(children) {
 		for child in children.items() do
-			enumNames(&child, &var known)
+			enumNames(&child, &var known, &var stored)
 	}
+}
+
+/// The declaration of the enum a `typedef` names, by clang's name for it:
+/// the `decl` of the `EnumType` inside it.
+fn enumDeclared(node: &Json): Option<String> = {
+	if textOf(&node, "kind") == "EnumType" then
+		return String::of(textOf(node.get("decl")?, "id")?)
+
+	for child in inner(&node)?.items() do
+		if enumDeclared(&child) is .Some(id) then
+			return id
+
+	return .None
+}
+
+/// The integer type C stores an enum as, which its enumerators have: the
+/// one it was declared with, `enum Small : unsigned char`; or else an
+/// `int`, unless one of its enumerators is past one, and then the enum's
+/// own, which that one has. A clang before C23's rule gives the others
+/// `int` still, so the one past it decides for all, whichever clang is
+/// asked.
+fn enumType(node: &Json, known: &Known): String = {
+	if node.get("fixedUnderlyingType").flatMap((fixed) => textOf(&fixed, "qualType")) is .Some(
+		written,
+	) &&
+		types::at(written, .Field, &known) is .Some(.Named(scalar)) {
+		return scalar.clone()
+	}
+	var ty = String::of("c_int")
+	for constant in children(&node, "EnumConstantDecl") {
+		if types::at(qualType(&constant), .Field, &known) is .Some(.Named(scalar)) &&
+			scalar != "c_int" {
+			ty = scalar.clone()
+		}
+	}
+	return ty
 }
 
 /// `typedef Texture Texture2D;`: a second name for a type the header
@@ -366,30 +447,85 @@ fn aliases(node: &Json, known: &var Known) = {
 }
 
 /// Walks the translation unit, keeping what the named header declared.
-/// clang writes a declaration's file only when it changes, so the file it
-/// last named is the one that holds what follows.
-fn declarations(tree: &Json, header: str, known: &var Known, out: &var Header) = {
+/// clang writes a location's file only where it changes from the last it
+/// wrote, of any node, so every location is followed in the order clang
+/// writes them, and the file it last named is the one that holds what
+/// names none. A declaration is the header's own where its location is,
+/// as a macro's is where the macro is used: `DECLARE(name)` in another
+/// header is that header's, whichever header defines `DECLARE`.
+fn declarations(
+	tree: &Json,
+	header: str,
+	reading: &Reading,
+	known: &var Known,
+	out: &var Header,
+	statics: &var Vec<String>,
+) = {
 	val .Some(nodes) = inner(&tree) else return
 
 	var file = String()
+	var checked = String()
+	var ours = false
 
 	for node in nodes.items() {
-		if node.get("loc").flatMap((loc) => textOf(&loc, "file")) is .Some(named) then
-			file = named
+		if node.get("loc") is .Some(loc) then
+			located(&loc, &var file)
 
-		if !file.endsWith(header) || flag(&node, "isImplicit") then
+		if file != checked {
+			ours = reading.owns(&file, header)
+			checked = file.clone()
+		}
+
+		// The rest of its locations, and those of what is inside it, which
+		// clang writes before the next declaration's.
+		withinNode(&node, &var file)
+
+		if !ours || flag(&node, "isImplicit") then
 			continue
 
 		match textOf(&node, "kind") {
 			.Some("FunctionDecl") => function(&node, &known, &var out)
 			.Some("RecordDecl") => record(&node, &var known, &var out)
-			.Some("VarDecl") => variable(&node, &known, &var out)
+			.Some("VarDecl") => variable(&node, &known, &var out, &var statics)
 			.Some("EnumDecl") => enumeration(&node, &known, &var out)
 			// A typedef of a struct is the struct, which is declared beside
 			// it; a typedef of a scalar is a name for a type Wip has.
 			.Some("TypedefDecl" | "EmptyDecl" | "StaticAssertDecl") => {}
 			.Some(kind) => out.skipped.push("a \(kind) the tool does not read")
 			.None => {}
+		}
+	}
+}
+
+/// The file a location of clang's names, written into `file` where it names
+/// one. A location in a macro is two, where the macro's text is written and
+/// where it is used, which clang writes in that order, so `file` is left the
+/// second's.
+fn located(loc: &Json, file: &var String) = {
+	val places: Vec<&Json> = match (loc.get("spellingLoc"), loc.get("expansionLoc")) {
+		(.Some(spelling), .Some(expansion)) => [spelling, expansion]
+		_ => [loc]
+	}
+	for place in places do
+		if textOf(&place, "file") is .Some(named) then
+			file = named
+}
+
+/// The locations of `node` after its own, where its text begins and ends,
+/// and then those of each node inside it, in the order clang writes them,
+/// each followed into `file`.
+fn withinNode(node: &Json, file: &var String) = {
+	if node.get("range") is .Some(range) {
+		for end in ["begin", "end"] do
+			if range.get(end) is .Some(loc) then
+				located(&loc, &var file)
+	}
+	if inner(&node) is .Some(children) {
+		for child in children.items() {
+			if child.get("loc") is .Some(loc) then
+				located(&loc, &var file)
+
+			withinNode(&child, &var file)
 		}
 	}
 }
@@ -406,8 +542,8 @@ fn function(node: &Json, known: &Known, out: &var Header) = {
 	val signature = qualType(&node)
 	val variadic = flag(&node, "variadic")
 
-	val found = match signature.splitOnce("(") {
-		.Some((before, _)) => types::at(before.trim(), .Field, &known)
+	val found = match resultOf(signature) {
+		.Some(result) => types::at(&result, .Field, &known)
 		.None => .None
 	}
 
@@ -457,7 +593,9 @@ fn function(node: &Json, known: &Known, out: &var Header) = {
 		i += 1
 	}
 
-	val result: Option<Ty> = if ret.isVoid() then .None else ret
+	// A function pointer it answers may be null, as `vkGetInstanceProcAddr`
+	// answers for a name it does not know.
+	val result: Option<Ty> = if ret.isVoid() then .None else types::nullable(ret)
 	// A block is `std::c`'s.
 	val blocks = String::of("std::c")
 	if params.any((param) =>
@@ -469,22 +607,80 @@ fn function(node: &Json, known: &Known, out: &var Header) = {
 	out.items.push(.Function(name:, params:, ret: result, variadic:, inline:))
 }
 
+/// The result a function's type says it answers: what is left of the type
+/// once the function's own parameters, and the attributes C writes after
+/// them, are taken out. They are the first parenthesis that does not hold
+/// a declarator, `(*` or `(^`: `void (*)(int)` of `void (*(int))(int)`,
+/// a function answering a function pointer, and `int` of
+/// `int (int) __attribute__((noreturn))`.
+fn resultOf(signature: str): Option<String> = {
+	var open = 0
+	while open < signature.len() {
+		if signature[open] == b'(' &&
+			!signature[open + 1..].trimStart().startsWith("*") &&
+			!signature[open + 1..].trimStart().startsWith("^") {
+			break
+		}
+		open += 1
+	}
+	var end = closing(signature, open)?
+	while signature[end..].trimStart().startsWith("__attribute__") {
+		val at = signature.len() - signature[end..].trimStart().len() + "__attribute__".len()
+		end = closing(signature, at)?
+	}
+	val result = "\(signature[0..open])\(signature[end..])"
+	return String::of(result.trim())
+}
+
+/// Where the parenthesis that opens at `open` has closed: just after the
+/// `)` that matches it.
+fn closing(text: str, open: i64): Option<i64> = {
+	if text.get(open) != b'(' then
+		return .None
+
+	var depth = 0
+	for i in open..text.len() {
+		match text[i] {
+			b'(' => depth += 1
+			b')' => {
+				depth -= 1
+				if depth == 0 then
+					return i + 1
+			}
+			_ => {}
+		}
+	}
+	return .None
+}
+
 fn record(node: &Json, known: &var Known, out: &var Header) = {
 	val .Some(name) = textOf(&node, "name") else {
-		// An anonymous struct or union is a field's type, and needs a name
-		// of its own before Wip can write it.
+		// A struct or union with no name, which is no field's type: there is
+		// nothing to call it by.
 		out.skipped.push("an anonymous struct or union, which needs a name")
 		return
 	}
+	named(&node, name, &var known, &var out)
+}
 
+/// The struct or union `node` declared as `name`: its own, or, where it has
+/// none, the name it is given as a field's type.
+fn named(node: &Json, name: str, known: &var Known, out: &var Header) = {
 	val isUnion = textOf(&node, "tagUsed") == "union"
 
 	// `struct sqlite3;` with no body: a type whose contents Wip does not
-	// know.
+	// know, where nothing has said them; a struct is often named before it
+	// is defined, in one header or another of a library.
 	if !flag(&node, "completeDefinition") {
-		out.items.push(.Opaque(name))
+		val said = out.items.any((item) =>
+			item is .Record(name: known, ..) | .Opaque(name: known) && known == name)
+		if !said then
+			out.items.push(.Opaque(name))
+
 		return
 	}
+	// Defined, where it was named before: the definition says it.
+	out.items.retain((item) => !(item is .Opaque(name: known) && known == name))
 
 	var fields: Vec<Typed> = Vec()
 	var opaque = false
@@ -496,24 +692,71 @@ fn record(node: &Json, known: &var Known, out: &var Header) = {
 	val packed = !children(&node, "PackedAttr").isEmpty()
 	val align = alignment(&node)
 
-	for field in children(&node, "FieldDecl") {
+	// A struct or union with no name written in place as a field's type,
+	// which clang's tree puts just before the field: it is named after its
+	// holder and the field, `Shape_body` of `union { … } body` in `Shape`.
+	// Fields declared together, `struct { … } x, y`, share it, under the
+	// name the first gave it, found by where clang says it is written.
+	var unnamed: Option<&Json> = .None
+	var given: Map<String, String> = Map()
+	val none: Vec<Json> = Vec()
+	val members = inner(&node).unwrapOr(&none)
+	for field in members.items() {
+		val kind = textOf(&field, "kind")
+		if kind == "RecordDecl" {
+			// A struct or union with a name, written in place, is declared
+			// as C declares it, beside its holder, before the fields that
+			// use it.
+			match textOf(&field, "name") {
+				.Some(inPlace) => named(&field, inPlace, &var known, &var out)
+				.None => unnamed = &field
+			}
+		}
+
+		if kind != "FieldDecl" then
+			continue
+
 		// A bitfield's place in the storage unit differs between ABIs, so
 		// Wip lays the struct out not at all.
 		if flag(&field, "isBitfield") then
 			opaque = true
 
-		val written = qualType(&field)
-		val given = textOf(&field, "name").unwrapOr("")
-		val found = types::at(written, .Field, &known)
+		var written = String::of(qualType(&field))
+		val fieldName = textOf(&field, "name").unwrapOr("")
+		if unnamedAt(&written) is .Some((start, end)) {
+			val at = written[start..end].toString()
+			if given.get(&at) is .Some(inPlace) then
+				written = "\(written[0..start])\(inPlace)\(written[end..])"
+			else if unnamed is .Some(declared) {
+				// A member with no name at all, whose fields are its holder's
+				// own: a Wip struct has no way to say them in place.
+				if fieldName.isEmpty() {
+					out.skipped.push("`\(name)`, whose member with no name holds fields of its holder's own")
+					known.left.add(name)
+					return
+				}
+				val inPlace = "\(name)_\(fieldName)"
+				known.records.add(inPlace.clone())
+				named(&declared, &inPlace, &var known, &var out)
+				written = "\(written[0..start])\(inPlace)\(written[end..])"
+				given.put(at, inPlace)
+				unnamed = .None
+			}
+		}
+		val found = types::at(&written, .Field, &known)
 
-		if given.isEmpty() || found.isNone() {
-			out.skipped.push("`\(name)`, whose field `\(given)` is `\(written)`")
+		if fieldName.isEmpty() || found.isNone() {
+			out.skipped.push("`\(name)`, whose field `\(fieldName)` is `\(written)`")
 			// What uses it is left out too: the type is not in the file.
 			known.left.add(name)
 			return
 		}
 
-		fields.push(Typed(name: given, ty: types::stored(found.unwrap()), align: alignment(&field)))
+		fields.push(Typed(
+			name: fieldName,
+			ty: types::nullable(found.unwrap()),
+			align: alignment(&field),
+		))
 	}
 
 	// A layout C keeps to itself says nothing of how it is packed.
@@ -527,6 +770,16 @@ fn record(node: &Json, known: &var Known, out: &var Header) = {
 	))
 }
 
+/// Where clang names a struct or union by where it is written, as it does
+/// one with no name: the bytes of `(unnamed union at shapes.h:3:5)` in
+/// `union (unnamed union at shapes.h:3:5)[4]`, or of `(anonymous …)`, as
+/// some versions write it.
+fn unnamedAt(written: str): Option<(i64, i64)> = {
+	val start = written.indexOf("(unnamed ").orElse(() => written.indexOf("(anonymous "))?
+	val length = written[start..].indexOf(")")?
+	return (start, start + length + 1)
+}
+
 /// What an `__attribute__((aligned(n)))` or an `alignas(n)` on the
 /// declaration says `n` is, where it says one: the value clang worked out.
 fn alignment(node: &Json): Option<i64> = {
@@ -537,61 +790,125 @@ fn alignment(node: &Json): Option<i64> = {
 	return .None
 }
 
-fn variable(node: &Json, known: &Known, out: &var Header) = {
+/// A variable the header declares. A `static const` number is a constant
+/// instead, as a `#define` is: Vulkan's 64-bit flags are written so, being
+/// past what an enum holds. A float's value is written as its initializer
+/// is, where Wip works it out as C does; a whole number's is clang's, which
+/// `statics` names it to be asked of, its constant written once it is.
+fn variable(node: &Json, known: &Known, out: &var Header, statics: &var Vec<String>) = {
 	val .Some(name) = textOf(&node, "name") else return
 
 	val written = qualType(&node)
 	val found = types::at(written, .Field, &known)
 
-	// A `static const` number the header gives a value is a constant, as a
-	// `#define` is: Vulkan's 64-bit flags are written so, being past what
-	// an enum holds.
 	if textOf(&node, "storageClass") == "static" &&
 		written.startsWith("const ") &&
 		found is .Some(.Named(scalar)) &&
 		scalar != "cstring" &&
 		scalar != "bool" &&
-		probe::evaluatedText(&node) is .Some(value) {
-		out.items.push(.Constant(constant: Constant(name:, ty: scalar.clone(), value:)))
+		only(&node) is .Some(initializer) {
+		if scalar == "f32" || scalar == "f64" {
+			match probe::floatText(&initializer) {
+				.Some(value) => out.items.push(.Constant(constant: Constant(
+					name:,
+					ty: scalar.clone(),
+					value:,
+				)))
+				.None => out.skipped.push("`\(name)`, a `static const` whose value is not one Wip works out as C does")
+			}
+		} else {
+			out.items.push(.Constant(constant: Constant(
+				name:,
+				ty: scalar.clone(),
+				value: String(),
+			)))
+			statics.push(name)
+		}
 		return
 	}
 
 	if found.all((ty) => !ty.isVoid()) && found.isSome() then
-		out.items.push(.Variable(name:, ty: types::stored(found.unwrap())))
+		out.items.push(.Variable(name:, ty: types::nullable(found.unwrap())))
 	else
 		out.skipped.push("`\(name)`, a variable of type `\(written)`")
+}
+
+/// The value of each `static const` whole number `statics` names, as clang
+/// works it out, written into its constant; one clang does not work out is
+/// left out, with a line saying so.
+fn staticConstants(
+	header: str,
+	reading: &Reading,
+	statics: &Vec<String>,
+	out: &var Header,
+): Result<void, String> = {
+	if statics.isEmpty() then
+		return
+
+	val worked = probe::worth(header, &reading, &statics.items())?
+	var values: Map<String, Option<String>> = Map()
+	for i in 0..statics.len() do
+		values.put(statics[i].clone(), worked[i].clone())
+
+	var unworked: Vec<String> = Vec()
+	for item in out.items {
+		if item is .Constant(constant) &&
+			constant.value.isEmpty() &&
+			values.get(&constant.name) is .Some(value) {
+			match value {
+				.Some(text) => constant.value = text.clone()
+				.None => unworked.push(constant.name.clone())
+			}
+		}
+	}
+	for name in unworked do
+		out.skipped.push("`\(name)`, a `static const` whose value clang did not work out")
+
+	out.items.retain((item) => !(item is .Constant(constant) && constant.value.isEmpty()))
 }
 
 /// `value` as an enumerator of type `ty` holds it: what clang works out is
 /// the initializer's own value, before it is made the enum's type — under
 /// Microsoft's rules, which keep every enum an `int`, `0x80000000u` is
 /// `-2147483648` — so it keeps the low 32 bits of an `int` or an `unsigned
-/// int`, as C does.
-fn asEnumerator(value: i64, ty: str): i64 = match ty {
+/// int`, as C does. An `i128` holds every value C's integers do.
+fn asEnumerator(value: i128, ty: str): i128 = match ty {
 	"c_int" => ((value + 0x8000_0000) & 0xFFFF_FFFF) - 0x8000_0000
 	"c_uint" => value & 0xFFFF_FFFF
 	_ => value
 }
 
 /// C's enums are integers, and a value outside the listed ones is legal
-/// C, so each enumerator becomes a constant rather than a Wip enum.
+/// C, so each enumerator becomes a constant rather than a Wip enum. It is
+/// worth what clang worked out, or one more than the one before where it
+/// has no initializer. One whose value the tool cannot read is left out,
+/// with a line saying so, and so is each after it that counts on from it,
+/// rather than written with a value C does not give it.
 fn enumeration(node: &Json, known: &Known, out: &var Header) = {
-	// The type C gives the enumerators: an `int`, unless one of the enum's
-	// is past one, and then the enum's own, which that one has. A clang
-	// before C23's rule gives the others `int` still, so the one past it
-	// decides for all, whichever clang is asked.
-	var ty = String::of("c_int")
-	for constant in children(&node, "EnumConstantDecl") {
-		if types::at(qualType(&constant), .Field, &known) is .Some(.Named(scalar)) &&
-			scalar != "c_int" {
-			ty = scalar.clone()
-		}
-	}
-	var next = 0
+	val ty = enumType(&node, &known)
+	var next: Option<i128> = .Some(0)
 	for constant in children(&node, "EnumConstantDecl") {
 		val .Some(name) = textOf(&constant, "name") else continue
-		val value = asEnumerator(probe::evaluated(&constant).unwrapOr(next), &ty)
-		next = value + 1
+		val worked = match probe::evaluatedText(&constant) {
+			.Some(text) => {
+				val read = text.toI128().toOption()
+				if read.isNone() then
+					out.skipped.push("`\(name)`, an enumerator worth `\(text)`, which the tool does not read")
+
+				read
+			}
+			.None => {
+				if next.isNone() then
+					out.skipped.push("`\(name)`, an enumerator that counts on from one left out")
+
+				next
+			}
+		}
+		val .Some(value) = worked.map((value) => asEnumerator(value, &ty)) else {
+			next = .None
+			continue
+		}
+		next = .Some(value + 1)
 		out.items.push(.Constant(constant: types::enumerator(name, value, ty.clone())))
 	}
 }

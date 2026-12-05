@@ -580,7 +580,11 @@ is what a program reading a number asks, and `isAsciiLetter()` `a` to `z`
 and `A` to `Z`; `isAsciiAlphanumeric()`, `isAsciiUppercase()`,
 `isAsciiLowercase()` and `isHexDigit()` are what a lexer asks of ASCII.
 `digitValue(radix)` is what a character is worth as a digit, `0` to `9`
-and then `a` to `z`, or nothing.
+and then `a` to `z`, or nothing. `presentsAsEmoji()` is whether a
+character is shown as an emoji where nothing says otherwise, as Unicode's
+Emoji_Presentation says: `🎉` is, and `♥`, which a font of letters draws
+too, is text unless U+FE0F follows it, as U+FE0E after one that is asks
+for text.
 
 ```wip,run
 fn main() = {
@@ -588,6 +592,8 @@ fn main() = {
     assert('٣'.isNumeric() && !'٣'.isDigit())
     assert("année2".chars().all((c) => c.isAlphanumeric()))
     assert('f'.digitValue(16) == 15 && 'g'.digitValue(16) == .None)
+    assert('🎉'.presentsAsEmoji() && !'♥'.presentsAsEmoji())
+    assert(!'#'.presentsAsEmoji(), "a keycap's first character is ASCII")
 }
 ```
 
@@ -851,6 +857,26 @@ fn main() = {
 }
 ```
 
+A float's order is the machine's `<`, and a NaN comes before nothing and
+after nothing: it compares `Same` with every value, though it equals none.
+So floats that hold a NaN sort, search and answer `min`, `max`,
+`minIndex` and `maxIndex` in no order worth the name — sorted, `3`, NaN,
+`1` stays `3`, NaN, `1` and says it is sorted, and a search may find what
+it seeks at the NaN. Where a NaN may come, take it out first, or sort by
+an order that places it; `f64`'s own `min` and `max` pass over one:
+
+```wip,run
+fn main() = {
+    var numbers: Vec<f64> = [3.0, f64::NAN, 1.0]
+    numbers.sort()
+    assert(numbers.isSorted() && numbers[0] == 3.0)
+    numbers.retain((x) => !x.isNaN())
+    numbers.sort()
+    assert(numbers == [1.0, 3.0])
+    assert(f64::NAN.min(2.0) == 2.0)
+}
+```
+
 `count()` is an iterator's, and counts every element; a slice's length is
 `len()`. Where its element adds up, an iterator has `sum`, where it
 multiplies `product`, and where it is ordered `min` and `max`, the first
@@ -1059,6 +1085,36 @@ may write as it goes, and removes the rest: a collector's sweep. `clear()`
 makes every handle stale, and `clone()` copies the values under the same
 handles. A handle is not tied to its arena: one from another arena of the
 same type may name a value there.
+
+A handle encodes as its slot and its generation, and an arena whose
+values encode as its slots, its free slots and its values, each beside
+its handle: read back, it is the same arena, so a struct that holds
+handles derives `Encode` and `Decode`, and the handles it is read back
+with name, in the arena read back with it, what they named. An arena that
+disagrees with itself — a slot that names another's value, a free list
+that does not end — is refused as it is read:
+
+```wip,run
+import std::collections::{Arena, Handle}
+import std::json
+
+@derive(Encode, Decode)
+struct Shelf {
+    books: Arena<String>
+    favourite: Handle<String>
+}
+
+fn main() = {
+    var books: Arena<String> = Arena()
+    val first = books.add("Dune")
+    val favourite = books.add("Emma")
+    books.remove(first)
+    val shelf = Shelf(books:, favourite:)
+    val written = json::encode(&shelf)
+    val back = json::decode<Shelf>(&written).unwrap()
+    assert(back.books[back.favourite] == "Emma" && back.books.len() == 1)
+}
+```
 
 What holds an arena may need one of its values and itself at once, to
 change a value with the rest at hand: a part of a program's state, which
@@ -1282,6 +1338,8 @@ Each of `std`'s modules, and the page that describes it:
 | `std::digest` | `sha256(bytes)`, `sha512(bytes)` and `sha1(bytes)`, digests of bytes in hand, and `Sha256`, `Sha512` and `Sha1`, written in pieces and then finished; `hmacSha256`, `hmacSha512` and `hmacSha1`, a digest under a key; `crc32(bytes)` and `adler32(bytes)`, the checksums gzip, zip, PNG and zlib end their data with, and `Crc32` and `Adler32`, written in pieces and read after any | [10.3](10-library-formats.md) |
 | `std::c` | a value lent to C as a callback's `void *`, and had back in the callback; `Pinned`, a value C holds until it lets go; a slice's address for C to read; C's `sizeof` and `_Alignof` | [11](11-c.md) |
 | `std::embed` | a file's bytes or text, read when the program is compiled, as a constant | [10.2](10-library-system.md) |
+| `std::editor` | a program asks the editor, through the language server, to show a place in it | [10.2](10-library-system.md) |
+| `std::rerun` | a program `wip run` started built again and run once more, handed what it kept | [10.2](10-library-system.md) |
 | `std::watch` | `Watcher`: which files and directories changed, as the system tells | [10.2](10-library-system.md) |
 | `std::sync` | `Atomic<T>` and `Mutex<T>`: what several threads may change at once, with waits that give up and a lock only tried; `Lazy<T>`, a value made once, by the first thread that asks; `ring`, its `Filler` and `Drainer`: values handed between two threads without waiting | [10.1](10-library-threads.md) |
 | `std::future` | `Future`, work run on a thread of its own and waited for; `both`, `each` and `map`, work that borrows, across threads; `Pool`, threads started once for them; `channel`, its `Sender` and `Receiver` | [10.1](10-library-threads.md) |

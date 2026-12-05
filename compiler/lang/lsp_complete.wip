@@ -36,11 +36,6 @@ pub enum Asked {
 	Scope
 }
 
-/// Whether a word is one of Wip's keywords, which no name may be.
-pub fn isKeyword(word: str): bool = {
-	return KEYWORDS.any((keyword) => keyword == word)
-}
-
 /// What is asked at `cursor` in `text`.
 pub fn asked(text: str, cursor: i64): Asked = {
 	val before = text[0..cursor]
@@ -83,7 +78,11 @@ val COMPLETE_ENUM_MEMBER = 20
 val COMPLETE_CONSTANT = 21
 val COMPLETE_STRUCT = 22
 
-val KEYWORDS: [str; 40] = [
+/// The words completion offers as keywords: those the lexer reserves, but
+/// for the two it reserves only to say what Wip writes instead, `let` and
+/// `impl`; and the words that are keywords only where they are written, as
+/// `from` after a signature.
+val KEYWORDS: [str; 43] = [
 	"fn",
 	"val",
 	"var",
@@ -108,6 +107,7 @@ val KEYWORDS: [str; 40] = [
 	"extern",
 	"type",
 	"pub",
+	"package",
 	"is",
 	"as",
 	"own",
@@ -124,6 +124,8 @@ val KEYWORDS: [str; 40] = [
 	"null",
 	"static",
 	"dyn",
+	"yield",
+	"self",
 ]
 
 view struct Candidates {
@@ -131,6 +133,9 @@ view struct Candidates {
 	interner: &Interner
 	/// The module the cursor is in, which sees what it does not export.
 	module: u32
+	/// Each module's package, by its root, which sees what its modules keep
+	/// to it.
+	roots: Vec<Option<String>>
 	/// Where each item was declared, and the file the cursor is in: a test
 	/// file's names are its own, and its `pub` ones its module's test files'.
 	sources: &Sources
@@ -162,14 +167,24 @@ extend Candidates {
 
 	fn name(sym: Symbol): String = self.interner.resolve(sym)
 
-	fn sees(module: u32, isPub: bool): bool = isPub || module == self.module
+	/// Whether an item of `module` is seen where the cursor is: its own
+	/// module's, its package's where it says `package`, everyone's where it
+	/// says `pub`.
+	fn sees(module: u32, isPub: bool, isPackage: bool): bool =
+		isPub || module == self.module || (isPackage && self.samePackage(module))
+
+	/// Whether `module` is of the cursor's package.
+	fn samePackage(module: u32): bool =
+		(module as i64) < self.roots.len() &&
+		(self.module as i64) < self.roots.len() &&
+		self.roots[module as i64] == self.roots[self.module as i64]
 
 	/// Whether an item of `module`, exported or not as `isPub` says and
 	/// declared at `span`, may be named where the cursor is: one of a test
 	/// file in that file alone, or, where it is `pub`, in its module's test
 	/// files; never in a module's own file, nor in another module.
-	fn seesAt(module: u32, isPub: bool, span: Span): bool = {
-		if !self.sees(module, isPub) then
+	fn seesAt(module: u32, isPub: bool, isPackage: bool, span: Span): bool = {
+		if !self.sees(module, isPub, isPackage) then
 			return false
 
 		val .Some((declared, _, _)) = self.sources.of(span) else return true
@@ -196,7 +211,7 @@ extend Candidates {
 		if kind is .Struct(id, ..) {
 			val def = &p.structs[id]
 			for (i, field) in def.fields.indexed() do
-				if self.sees(def.module, field.isPub) then
+				if self.sees(def.module, field.isPub, field.isPackage) then
 					self.push(
 						&var out,
 						self.name(field.name),
@@ -228,7 +243,7 @@ extend Candidates {
 			if def.receiver is .None | .Some(.Static) then
 				continue
 
-			if self.sees(def.module, def.isPub) then
+			if self.sees(def.module, def.isPub, def.isPackage) then
 				self.push(&var out, self.name(def.name), COMPLETE_METHOD, .Fn(id))
 		}
 	}
@@ -240,8 +255,10 @@ extend Candidates {
 		for i in 0..p.typeConsts.len() {
 			val (of, _) = p.typeConsts.keyAt(i)
 			val id = p.typeConsts.valueAt(i)
-			if of == owner && self.sees(p.consts[id].module, p.consts[id].isPub) then
+			if of == owner &&
+				self.sees(p.consts[id].module, p.consts[id].isPub, p.consts[id].isPackage) {
 				self.push(&var out, self.name(p.consts[id].name), COMPLETE_CONSTANT, .Const(id))
+			}
 		}
 		if owner is .Enum(id) then
 			self.variants(id, &var out)
@@ -288,7 +305,7 @@ extend Candidates {
 		}
 		val found: Vec<FnId> = [for id in methods {
 			val def = &p.fns[id]
-			if def.receiver == .Static && self.sees(def.module, def.isPub) then
+			if def.receiver == .Static && self.sees(def.module, def.isPub, def.isPackage) then
 				yield id
 		}]
 		return found
@@ -304,7 +321,7 @@ extend Candidates {
 			if free &&
 				def.instanceOf.isNone() &&
 				def.module == module &&
-				self.seesAt(module, def.isPub, def.nameSpan) {
+				self.seesAt(module, def.isPub, def.isPackage, def.nameSpan) {
 				self.push(&var out, self.name(def.name), COMPLETE_FUNCTION, .Fn(id))
 			}
 		}
@@ -313,7 +330,7 @@ extend Candidates {
 			// What the compiler made — a closure's environment, a generator —
 			// has no name to write.
 			if def.module == module &&
-				self.seesAt(module, def.isPub, def.span) &&
+				self.seesAt(module, def.isPub, def.isPackage, def.span) &&
 				!def.isEnv &&
 				!def.isTuple &&
 				def.generator.isNone() {
@@ -322,24 +339,24 @@ extend Candidates {
 		}
 		for id in p.enums.ids() {
 			val def = &p.enums[id]
-			if def.module == module && self.seesAt(module, def.isPub, def.span) then
+			if def.module == module && self.seesAt(module, def.isPub, def.isPackage, def.span) then
 				self.push(&var out, self.name(def.name), COMPLETE_ENUM, .Enum(id))
 		}
 		for def in p.interfaces do
-			if def.module == module && self.seesAt(module, def.isPub, def.span) then
+			if def.module == module && self.seesAt(module, def.isPub, def.isPackage, def.span) then
 				self.push(&var out, self.name(def.name), COMPLETE_INTERFACE, .None)
 
 		for id in p.consts.ids() {
 			val def = &p.consts[id]
 			if def.module == module &&
 				def.owner.isNone() &&
-				self.seesAt(module, def.isPub, def.span) {
+				self.seesAt(module, def.isPub, def.isPackage, def.span) {
 				self.push(&var out, self.name(def.name), COMPLETE_CONSTANT, .Const(id))
 			}
 		}
 		for id in p.globals.ids() {
 			val def = &p.globals[id]
-			if def.module == module && self.seesAt(module, def.isPub, def.span) then
+			if def.module == module && self.seesAt(module, def.isPub, def.isPackage, def.span) then
 				self.push(&var out, self.name(def.name), COMPLETE_VARIABLE, .Global(id))
 		}
 	}
@@ -349,13 +366,17 @@ extend Candidates {
 		val p = &self.program
 		var found: Vec<(u32, TypeDef)> = [for id in p.structs.ids() {
 			val d = &p.structs[id]
-			if self.interner.resolve(d.name) == name && self.seesAt(d.module, d.isPub, d.span) then
+			if self.interner.resolve(d.name) == name &&
+				self.seesAt(d.module, d.isPub, d.isPackage, d.span) {
 				yield (d.module, .Struct(id))
+			}
 		}]
 		for id in p.enums.ids() {
 			val d = &p.enums[id]
-			if self.interner.resolve(d.name) == name && self.seesAt(d.module, d.isPub, d.span) then
+			if self.interner.resolve(d.name) == name &&
+				self.seesAt(d.module, d.isPub, d.isPackage, d.span) {
 				found.push((d.module, .Enum(id)))
+			}
 		}
 		for (module, def) in found do
 			if module == self.module then
@@ -473,6 +494,7 @@ pub fn completionItems(
 		program: &program,
 		interner: &loaded.interner,
 		module:,
+		roots: loaded.modules.map((m) => m.root.clone()),
 		sources: &loaded.sources,
 		file: cursorFile,
 	)

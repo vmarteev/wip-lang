@@ -17,42 +17,76 @@ had without lifetime annotations:
   run time unless a program shares a value and says so.
 
 ```wip,run
-struct Board {
-    cells: Vec<i64>
+import std::text::{ParseError}
+
+struct Item {
+    name: String
+    count: i64
+    price: f64
+
+    fn cost(): f64 = self.count as f64 * self.price
 }
 
-extend Board {
-    static fn of(size: i64): Board = Board(cells: Vec::filled(size, 0))
+enum Problem {
+    TooShort(line: i64)
+    NotANumber(why: String)
+}
 
-    // One body, two halves: `board.at(i)` reads, and `board.at(i) = x`
-    // writes.
-    lend fn at(index: i64): &i64 = lend self.cells[index]
+// `?` converts one error into another only where the program says how.
+extend Problem: From<ParseError> {
+    static fn from(error: ParseError): Problem = .NotANumber(why: "\(error)")
+}
 
-    fn firstEmpty(): Option<i64> = {
-        var i = 0
-        while i < self.cells.len() {
-            if self.cells[i] == 0 then
-                return i
-
-            i += 1
-        }
-        return .None
+/// A line of a receipt, `"tea 2 3.50"`, as an item: a count of one may be
+/// left out.
+fn itemOf(line: str, at: i64): Result<Item, Problem> = {
+    val words = line.split(" ").toVec()
+    val (count, price) = match words.len() {
+        3 => (words[1].toInt()?, words[2].toFloat()?)
+        2 => (1, words[1].toFloat()?)
+        _ => return .Err(.TooShort(line: at))
     }
+    return Item(name: words[0].toString(), count:, price:)
+}
+
+/// Every line read, or the first problem with one.
+fn read(receipt: str): Result<Vec<Item>, Problem> = [
+    for (at, line) in receipt.lines().enumerate() do
+        yield itemOf(line, at + 1)?
+]
+
+/// A reference into `items`, returned with no lifetime written: the
+/// compiler sees where it came from.
+fn dearest(items: &[Item]): Option<&Item> = items.maxBy(Item::cost)
+
+/// Lent for writing, for this call only.
+fn discount(items: &var [Item], percent: f64) = {
+    for item in items do
+        item.price *= 1 - percent / 100
 }
 
 fn main() = {
-    var board = Board::of(9)
-    board.at(0) = 7
-    assert(board.at(0) == 7)
+    val receipt = "tea 2 3.50\nbread 2.25\ncheese 6.80"
+    var .Ok(items) = read(receipt) else panic("a good receipt")
+    discount(&var items, percent: 50)
+    assert(items[0].price == 1.75)
 
-    val .Some(free) = board.firstEmpty() else panic("a fresh board has room")
-    assert(free == 1)
+    val .Some(top) = dearest(&items) else panic("a receipt with items")
+    assert("\(top.name) at \(top.cost())" == "tea at 3.5")
+
+    val said: String = match read("tea two 3.50") {
+        .Ok(_) => "fine"
+        .Err(.TooShort(line)) => "line \(line) is too short"
+        .Err(.NotANumber(why)) => "not a number: \(why)"
+    }
+    assert(said == "not a number: not a digit at 0")
 }
 ```
 
 ## Features
 
-- **Borrow checking without lifetimes**, as above.
+- **Borrow checking without lifetimes**, as `dearest` and `discount`
+  show above.
 - **Ownership without a garbage collector.** A value is freed where its
   owner ends, decided at compile time; `Destroy` says what else to do. A
   value with several owners is a `std::shared::Shared<T>`, counted only

@@ -12,8 +12,20 @@
 // constant, with the calls that led to them.
 
 import std::collections::{Map, Set}
+import std::mem
 import std::shared::{Shared}
-import hir::{BOOL, ConstId, ConstValue, FnId, InterfaceId, Layouts, Program, Ty, isAggregate}
+import hir::{
+	BOOL,
+	ConstId,
+	ConstValue,
+	FnId,
+	InterfaceId,
+	Layouts,
+	LocationNames,
+	Program,
+	Ty,
+	isAggregate
+}
 import syntax::{
 	ASSERTION_FAILED,
 	BinaryOp,
@@ -21,6 +33,7 @@ import syntax::{
 	Diagnostic,
 	EVALUATION_TOO_LONG,
 	Interner,
+	NOT_A_CONSTANT,
 	NOT_RUN_AT_COMPILE_TIME,
 	Span,
 	Symbol,
@@ -91,6 +104,7 @@ pub fn evaluateWithin(
 
 	var diagnostics: Vec<Diagnostic> = Vec()
 	var values: Vec<(ConstId, Built)> = Vec()
+	var names = program.locationNames.clone()
 	{
 		var machine = Machine::new(&program, &interner, locate, steps)
 		for id in ids {
@@ -144,7 +158,7 @@ pub fn evaluateWithin(
 			val check = &program.templateChecks[index]
 			val texts: Vec<Option<Symbol>> = [
 				for piece in check.pieces do
-					yield if piece is .Some((symbol, _)) then Option::Some(symbol) else .None
+					yield if piece is .Some((symbol, _)) then symbol else .None
 			]
 			val key = (check.refusal, texts, check.joined.clone())
 			val answer: Option<Refused> = match asked.get(&key) {
@@ -168,7 +182,11 @@ pub fn evaluateWithin(
 			if answer is .Some(refused) then
 				diagnostics.push(machine.refused(index, &refused, written))
 		}
+		names = mem::replace(&var machine.names, LocationNames::new())
 	}
+	// What a constant keeps of a `Location` is numbers, which the program's
+	// table of names says as the machine's did.
+	program.locationNames = names
 	for (id, built) in move values do
 		program.consts[id].value = built.intoValue(&var interner)
 
@@ -186,6 +204,8 @@ enum Built {
 	Array(parts: Vec<Built>)
 	Struct(parts: Vec<Built>)
 	Variant(variant: u32, fields: Vec<Built>)
+	/// What an `own`, a buffer or a vector's slots point at.
+	Block(parts: Vec<Built>)
 }
 
 extend Built {
@@ -197,6 +217,7 @@ extend Built {
 		.Array(parts) => .Array(allValues(&parts, &var interner))
 		.Struct(parts) => .Struct(allValues(&parts, &var interner))
 		.Variant(variant, fields) => .Variant(variant:, fields: allValues(&fields, &var interner))
+		.Block(parts) => .Block(allValues(&parts, &var interner))
 	}
 }
 
@@ -234,6 +255,8 @@ enum Stop {
 	Panic(message: String, at: Span)
 	/// Something that cannot be done while the program is compiled.
 	Cannot(why: String)
+	/// What a constant's code built that the constant cannot keep.
+	Unkept(why: String)
 	/// The budget of steps or of memory ran out.
 	Budget(what: String)
 	/// A constant it needed had failed, which was reported there.
@@ -284,6 +307,9 @@ view struct Machine {
 	/// `Location` filled at a call names.
 	locate: &(at: Span) => (String, u32, u32)
 	layouts: Layouts
+	/// The names a `Location` filled so far holds the numbers of: the
+	/// program's, and those met here.
+	names: LocationNames
 	memory: Vec<u8>
 	free: Map<u64, Vec<u64>>
 	bodies: Map<Callable, Shared<Body>>
@@ -317,6 +343,7 @@ extend Machine {
 			interner: &interner,
 			locate:,
 			layouts: Layouts::new(),
+			names: program.locationNames.clone(),
 			memory: .filled(BASE as i64, 0),
 			free: Map(),
 			bodies: Map(),
@@ -370,7 +397,7 @@ extend Machine {
 			.Ok(address) => {
 				self.calls.truncate(depth)
 				self.tables.put(id, address)
-				Result::Ok(address)
+				address
 			}
 			.Err(stop) => {
 				val calls = self.stack()
@@ -505,6 +532,18 @@ extend Machine {
 			).withNote(
 				"what runs while the program is compiled is the program's own code; C, the time, files and threads are not there until the program runs",
 			)
+			.Unkept(why) => Diagnostic::error(
+				NOT_A_CONSTANT,
+				match subject {
+					.Constant(id) =>
+						"`\(self.interner.resolve(self.program.consts[id].name))` cannot keep what its code built"
+					_ => "\(working) built what a constant cannot keep"
+				},
+				span,
+				why.clone(),
+			).withNote(
+				"a constant keeps what its code built where the program reads it, never written and never freed: numbers, text, and what an `own` and a `Vec` hold, but nothing that points where only the compiler's run knew, nor what is changed through a `&`",
+			)
 			.Budget(what) => Diagnostic::error(
 				EVALUATION_TOO_LONG,
 				"\(working) took too \(what)",
@@ -599,15 +638,12 @@ extend Machine {
 		}
 		return .Ok(
 			when {
-				variant == 0 && numbers.len() == 1 => Option::Some(Refused::Hole(
-					index: numbers[0],
-					why:,
-				))
-				variant == 1 && numbers.len() == 2 => Option::Some(Refused::Text(
+				variant == 0 && numbers.len() == 1 => Refused::Hole(index: numbers[0], why:)
+				variant == 1 && numbers.len() == 2 => Refused::Text(
 					piece: numbers[0],
 					at: numbers[1],
 					why:,
-				))
+				)
 				else => .None
 			},
 		)
@@ -744,14 +780,49 @@ extend Machine {
 					val length = self.strlen(pointer)?
 					Built::Str(self.text(pointer, length)?)
 				}
-				.Array(elem, len: count) => {
-					val stride = self.layouts.of(&program, elem).stride() as u64
+				.Array(elem, len: count) => .Array(self.elements(address, elem, count)?)
+				// A vector: the slots that hold values, the first `len`, and how
+				// many; what is past them holds nothing, and is not kept.
+				.Struct(id, ..) if program.preludeItems.structure(.Vec) == id => {
+					val fields = program.fieldTys(ty)
 					var parts: Vec<Built> = Vec()
-					for i in 0..count {
-						parts.push(self.built(address + i * stride, elem)?)
+					var length: u64 = 0
+					for (i, field) in fields.indexed() do
+						if program.types.kind(field) !is .Slots(..) then
+							length =
+								self.readWord(
+									address + self.layouts.fieldOffset(&program, ty, i as u32),
+								)?
+
+					for (i, field) in fields.indexed() {
+						val at = address + self.layouts.fieldOffset(&program, ty, i as u32)
+						parts.push(
+							match program.types.kind(field) {
+								.Slots(elem) => Built::Block(
+									self.elements(self.readWord(at)?, elem, length)?,
+								)
+								_ => self.built(at, field)?
+							},
+						)
 					}
-					.Array(parts)
+					.Struct(parts)
 				}
+				// Slots in place: the first `len` hold values, and the rest
+				// nothing, which is left zero.
+				.Struct(..) if program.isInlineSlots(ty) => {
+					val fields = program.fieldTys(ty)
+					val lengthAt = address + self.layouts.fieldOffset(&program, ty, 1)
+					val length = self.readWord(lengthAt)?
+					val .Array(elem, ..) = program.types.kind(fields[0]) else {
+						panic("slots in place are an array")
+					}
+					val itemsAt = address + self.layouts.fieldOffset(&program, ty, 0)
+					val items = Built::Array(self.elements(itemsAt, elem, length)?)
+					Built::Struct([items, self.built(lengthAt, fields[1])?])
+				}
+				.Struct(id, ..) if program.structs[id].isIntrinsic => return .Err(
+					.Unkept("a constant cannot hold `\(program.tyName(ty, self.interner))`, which is changed through a `&`, and a constant is kept where nothing writes"),
+				)
 				.Struct(..) => {
 					val fields = program.fieldTys(ty)
 					var parts: Vec<Built> = Vec()
@@ -772,12 +843,49 @@ extend Machine {
 					.Variant(variant:, fields:)
 				}
 				.Ptr(..) if self.readWord(address)? == 0 => .Int(0)
+				// What an `own` points at, kept with the constant.
+				.Own(inner) => match program.types.kind(inner) {
+					.Slice(elem) => {
+						val length = self.readWord(address + 8)?
+						Built::Block(self.elements(self.readWord(address)?, elem, length)?)
+					}
+					.Dyn(..) => return .Err(.Unkept(self.dynHeld(ty)))
+					.Str | .Cstring => return .Err(
+						.Unkept("a constant cannot hold `\(program.tyName(ty, self.interner))`; a `String` is what it keeps text as"),
+					)
+					_ => Built::Block([self.built(self.readWord(address)?, inner)?])
+				}
+				.Ref(inner, ..) if program.types.kind(inner) is .Dyn(..) => return .Err(
+					.Unkept(self.dynHeld(ty)),
+				)
+				.Fn(..) => return .Err(
+					.Unkept("a constant cannot hold `\(program.tyName(ty, self.interner))`, a function value, whose code is where only the compiler's run knew"),
+				)
+				.Slots(..) => return .Err(
+					.Unkept("a constant cannot hold `\(program.tyName(ty, self.interner))` but in a `Vec`, whose length says which slots hold values"),
+				)
 				_ => return .Err(
-					.Cannot("a constant cannot hold \(program.tyName(ty, self.interner)), which points into memory that is gone once the program is compiled"),
+					.Unkept("a constant cannot hold `\(program.tyName(ty, self.interner))`, which points into memory that is gone once the program is compiled"),
 				)
 			},
 		)
 	}
+
+	/// `count` values of type `elem`, one after another from `address`.
+	var fn elements(address: u64, elem: Ty, count: u64): Result<Vec<Built>, Stop> = {
+		val program = self.program
+		val stride = self.layouts.of(&program, elem).stride() as u64
+		var parts: Vec<Built> = Vec::withCapacity(count as i64)
+		for i in 0..count do
+			parts.push(self.built(address + i * stride, elem)?)
+
+		return parts
+	}
+
+	/// Why a constant cannot hold a `dyn`.
+	fn dynHeld(
+		ty: Ty,
+	): String = "a constant cannot hold `\(self.program.tyName(ty, self.interner))`, whose table of methods is where only the compiler's run knew"
 
 	// --- Calls -----------------------------------------------------------
 
@@ -1009,11 +1117,10 @@ extend Machine {
 			}
 			.CheckMoved(place, at) => {
 				val ty = placeTy(&program, &body, &place)
-				val size = self.size(ty).min(8)
-				if size > 0 {
+				if self.layouts.writtenBytes(&program, ty) is .Some((offset, size)) {
 					val address = self.place(&frame, &place)?
-					val first = self.readInt(address, size)?
-					val pattern = POISON & mask(size as u32 * 8)
+					val first = self.readInt(address + offset as u64, size as u64)?
+					val pattern = POISON & mask(size * 8)
 					if first == pattern then
 						return .Err(.Panic(
 							message: "a value was dropped after it was moved away",
@@ -1096,12 +1203,12 @@ extend Machine {
 					.Add | .Subtract => {
 						val amount = self.atomicOperand(&frame, &value)?
 						self.store(at, ty, atomicSum(&program, ty, op == .Add, before, amount))?
-						Option::Some(before)
+						before
 					}
 					.Swap => {
 						val stored = self.atomicOperand(&frame, &value)?
 						self.store(at, ty, stored & mask(bits))?
-						Option::Some(before)
+						before
 					}
 					// It answers whether it swapped: the bits held were the
 					// bits expected.
@@ -1221,6 +1328,9 @@ extend Machine {
 			}
 			"realloc" => {
 				val old = word(&args, 0)
+				if old != 0 && (old < BASE || old >= self.memory.len() as u64) then
+					return .Err(.Cannot("reallocates memory at \(hex(old)), which is no value's"))
+
 				val size = word(&args, 1).max(1)
 				val pointer = self.alloc(size)?
 				if old != 0 {
@@ -1331,6 +1441,12 @@ extend Machine {
 				.Ok(address) => address
 				.Err(failure) => return .Err(failure.stop.clone())
 			}
+			.CVariable(id, ..) => {
+				val written = self.interner.resolve(self.program.globals[id].name)
+				return .Err(
+					.Cannot("points at `\(written)`, which is C's, and C is not there while the program is compiled"),
+				)
+			}
 			.Fn(id, ..) => self.codeAddress(.Fn(id))
 			.DropFn(ty) => self.codeAddress(.Drop(ty))
 			.VTable(interfaceId, ty) => self.vtable(interfaceId, ty, false)?
@@ -1338,12 +1454,10 @@ extend Machine {
 			.RuntimeWords => self.runtimeWords()?
 			// One thread computes a constant: its words are the program's.
 			.ThreadWords => self.threadWords()?
-			// A constant computes what the program would where it is not
-			// optimised.
-			.DebugBuild => 1
 			.FrameTables => return .Err(
 				.Cannot("reads the tables a panic walks, which the program has only once it runs"),
 			)
+			.LocationNames => self.locationNames()? as u128
 			.SizeOf(of, ..) => self.layouts.of(self.program, of).stride()
 			.AlignOf(of, ..) => self.layouts.of(self.program, of).align
 			.OffsetOf(of, index, ..) => self.layouts.fieldOffset(self.program, of, index)
@@ -1357,12 +1471,10 @@ extend Machine {
 					.None => String()
 				}
 				match part {
-					.File => self.copied(&file)?
-					.FileLength => file.len() as u128
 					.Line => line as u128
 					.Column => column as u128
-					.Function => self.copied(&name)?
-					.FunctionLength => name.len() as u128
+					.File => self.names.number(file) as u128
+					.Function => self.names.number(name) as u128
 				}
 			}
 		},
@@ -1585,13 +1697,24 @@ extend Machine {
 		return address
 	}
 
-	/// A string's bytes, with a NUL after them, kept once.
-	/// The address of a copy of `text`, followed by a NUL, as a string
-	/// literal's is: a place's file or function, made once each time.
-	var fn copied(text: str): Result<u128, Stop> = {
-		val address = self.alloc(text.len() as u64 + 1)?
-		self.writeBytes(address, &text)?
-		return address as u128
+	/// The address of the table of the names a `Location` holds the numbers
+	/// of, as the program's is: how many it holds, then each one's number
+	/// and its text, in the order of their numbers. It is made afresh from
+	/// those met so far, since a later `Location` may add one.
+	var fn locationNames(): Result<u64, Stop> = {
+		val sorted = self.names.sorted()
+		val count = sorted.len() as u64
+		val table = self.alloc((count + 1) * 24)?
+		self.writeWord(table, count)?
+		for (index, (number, name)) in sorted.indexed() {
+			val entry = table + (index as u64 + 1) * 24
+			val address = self.alloc(name.len() as u64 + 1)?
+			self.writeBytes(address, &name)?
+			self.writeWord(entry, number as u64)?
+			self.writeWord(entry + 8, address)?
+			self.writeWord(entry + 16, name.len() as u64)?
+		}
+		return table
 	}
 
 	var fn string(sym: Symbol): Result<u64, Stop> = {
@@ -1611,6 +1734,11 @@ extend Machine {
 
 	/// Memory for `size` bytes, zeroed, aligned for anything.
 	var fn alloc(size: u64): Result<u64, Stop> = {
+		// Refused before it is rounded, which a size near the largest number
+		// would take past it.
+		if size > BYTES then
+			return .Err(.Budget("much memory"))
+
 		val rounded = roundUp(size)
 		if self.free.contains(&rounded) {
 			if self.free.at(&rounded).pop() is .Some(address) {

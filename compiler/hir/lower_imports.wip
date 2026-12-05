@@ -18,15 +18,23 @@ import syntax::{
 /// A function that `files` declare under `sym`: its name, whether it is
 /// exported, and whether it is a C function. A C declaration is exported
 /// when it says `pub`, so that bindings are a module people share.
-fn declaredFn(files: &[&ast::Ast], sym: Symbol): Option<(ast::Name, bool, bool)> = {
+fn declaredFn(files: &[&ast::Ast], sym: Symbol): Option<(ast::Name, Seen, bool)> = {
 	for file in files {
 		for item in file.items {
 			match item {
-				.Fn(f) if f.sig.name.sym == sym => return (f.sig.name, f.isPub, false)
+				.Fn(f) if f.sig.name.sym == sym => return (
+					f.sig.name,
+					Seen(isPub: f.isPub, isPackage: f.isPackage),
+					false,
+				)
 				.Extern(e) => {
 					for declared in e.fns do
 						if declared.sig.name.sym == sym then
-							return (declared.sig.name, declared.isPub, true)
+							return (
+								declared.sig.name,
+								Seen(isPub: declared.isPub, isPackage: declared.isPackage),
+								true,
+							)
 				}
 				_ => {}
 			}
@@ -38,11 +46,11 @@ fn declaredFn(files: &[&ast::Ast], sym: Symbol): Option<(ast::Name, bool, bool)>
 /// A top-level `val` of these files, and whether it is exported: read from
 /// the files, since a module's constants are declared after the imports that
 /// name them are checked.
-fn declaredVal(files: &[&ast::Ast], sym: Symbol): Option<(ast::Name, bool)> = {
+fn declaredVal(files: &[&ast::Ast], sym: Symbol): Option<(ast::Name, Seen)> = {
 	for file in files {
 		for item in file.items do
 			if item is .Val(v) && v.name.sym == sym then
-				return (v.name, v.isPub)
+				return (v.name, Seen(isPub: v.isPub, isPackage: v.isPackage))
 	}
 	return .None
 }
@@ -50,28 +58,47 @@ fn declaredVal(files: &[&ast::Ast], sym: Symbol): Option<(ast::Name, bool)> = {
 /// A variable C owns, declared in an `extern "C"` block of these files, and
 /// whether it is exported: a `pub val` or `pub var` is imported by name as a
 /// function or a constant is.
-fn declaredGlobal(files: &[&ast::Ast], sym: Symbol): Option<(ast::Name, bool)> = {
+fn declaredGlobal(files: &[&ast::Ast], sym: Symbol): Option<(ast::Name, Seen)> = {
 	for file in files {
 		for item in file.items {
 			val .Extern(e) = item else continue
 			for declared in e.globals do
 				if declared.name.sym == sym then
-					return (declared.name, declared.isPub)
+					return (
+						declared.name,
+						Seen(isPub: declared.isPub, isPackage: declared.isPackage),
+					)
 		}
 	}
 	return .None
 }
 
+/// Who an item is seen by: everyone, where it says `pub`; its package's
+/// modules, where it says `package`; and otherwise its module alone.
+struct Seen {
+	isPub: bool
+	isPackage: bool
+}
+
 extend Lowerer {
 	/// The module a path written in the current module means: one of `std`'s,
-	/// one of a dependency's — whose name begins the path — or one of this
-	/// package's own, named from the package's root.
+	/// one of a dependency's, whose name begins the path, or one of this
+	/// package's own, named from the package's root, or by the package's
+	/// name before it, as a dependent writes it.
 	fn moduleMeant(written: str): String = {
 		val scope = &self.modules[self.current]
-		val first = match written.splitOnce("::") {
-			.Some((first, _)) => first
-			.None => written
+		val (first, rest) = match written.splitOnce("::") {
+			.Some((first, rest)) => (first, rest)
+			.None => (written, "")
 		}
+		// The package's own name is its root, as a dependent names it.
+		if scope.named is .Some(name) && first == name.toStr() then
+			return when {
+				scope.prefix.isEmpty() => rest
+				rest.isEmpty() => scope.prefix.clone()
+				else => "\(scope.prefix)::\(rest)"
+			}
+
 		var depended = false
 		for d in scope.depends do
 			if d == first then
@@ -234,35 +261,67 @@ extend Lowerer {
 	): bool = {
 		val text = String::of(self.text(name.sym))
 		val path = self.modules[module].path.clone()
+		// Each kind of item it may be, and whether it is seen here.
 		var ty: Option<(str, bool)> = match self.modules[module].types.get(&name.sym) {
 			.Some((def, _)) => match def {
-				.Struct(id) => ("struct", self.program.structs[id].isPub)
-				.Enum(id) => ("enum", self.program.enums[id].isPub)
+				.Struct(id) => (
+					"struct",
+					self.visible(
+						module,
+						self.program.structs[id].isPub,
+						self.program.structs[id].isPackage,
+					),
+				)
+				.Enum(id) => (
+					"enum",
+					self.visible(
+						module,
+						self.program.enums[id].isPub,
+						self.program.enums[id].isPackage,
+					),
+				)
 				.Builtin(..) => ("type", false)
 			}
 			.None => .None
 		}
 		// A type alias, which `pub` exports as any item, a C type, seen only
 		// through `ptr`, and an interface.
-		if ty.isNone() && self.modules[module].interfaces.get(&name.sym) is .Some((id, _)) then
-			ty = ("interface", self.program.interfaces[id].isPub)
-
+		if ty.isNone() && self.modules[module].interfaces.get(&name.sym) is .Some((id, _)) {
+			val declared = &self.program.interfaces[id]
+			ty = ("interface", self.visible(module, declared.isPub, declared.isPackage))
+		}
 		if ty.isNone() && self.modules[module].aliases.get(&name.sym) is .Some(alias) then
-			ty = ("type alias", alias.isPub)
+			ty = ("type alias", self.visible(module, alias.isPub, alias.isPackage))
 
-		if ty.isNone() && self.modules[module].opaques.get(&name.sym) is .Some(id) then
-			ty = ("C type", self.program.opaques[id].isPub)
-
+		if ty.isNone() && self.modules[module].opaques.get(&name.sym) is .Some(id) {
+			val declared = &self.program.opaques[id]
+			ty = ("C type", self.visible(module, declared.isPub, declared.isPackage))
+		}
 		// Another module's own files: its tests' items are its tests' alone.
 		val (itsOwn, _) = modules[module].seenFiles(.None)
-		val func = declaredFn(&itsOwn, name.sym)
+		// What the module's files say of a function, a constant or a variable
+		// C owns, which are declared after the imports are checked.
+		var package = false
+		val func: Option<(ast::Name, bool, bool)> = match declaredFn(&itsOwn, name.sym) {
+			.Some((at, seen, isC)) => {
+				package = seen.isPackage
+				(at, self.visible(module, seen.isPub, seen.isPackage), isC)
+			}
+			.None => .None
+		}
 		// A top-level `val` is an item too.
 		val konst: Option<bool> = match declaredVal(&itsOwn, name.sym) {
-			.Some((_, isPub)) => isPub
+			.Some((_, seen)) => {
+				package = package || seen.isPackage
+				self.visible(module, seen.isPub, seen.isPackage)
+			}
 			.None => .None
 		}
 		val global: Option<bool> = match declaredGlobal(&itsOwn, name.sym) {
-			.Some((_, isPub)) => isPub
+			.Some((_, seen)) => {
+				package = package || seen.isPackage
+				self.visible(module, seen.isPub, seen.isPackage)
+			}
 			.None => .None
 		}
 		val exported =
@@ -270,6 +329,10 @@ extend Lowerer {
 			(func is .Some((_, true, _))) ||
 			konst == true ||
 			global == true
+		if !exported && package {
+			self.packageItem(module, if func.isSome() then "fn" else "val", name)
+			return false
+		}
 		if !exported {
 			match (ty, func) {
 				(.None, .None) if konst == false => self.privateItem(module, "val", name)
@@ -293,24 +356,42 @@ extend Lowerer {
 					val types = &self.modules[module].types
 					for i in 0..types.len() {
 						val exportedType = match types.valueAt(i).0 {
-							.Struct(id) => self.program.structs[id].isPub
-							.Enum(id) => self.program.enums[id].isPub
+							.Struct(id) => self.visible(
+								module,
+								self.program.structs[id].isPub,
+								self.program.structs[id].isPackage,
+							)
+							.Enum(id) => self.visible(
+								module,
+								self.program.enums[id].isPub,
+								self.program.enums[id].isPackage,
+							)
 							.Builtin(..) => false
 						}
 						if exportedType then
 							candidates.push(self.text(types.keyAt(i)))
 					}
 					val interfaces = &self.modules[module].interfaces
-					for i in 0..interfaces.len() do
-						if self.program.interfaces[interfaces.valueAt(i).0].isPub then
+					for i in 0..interfaces.len() {
+						val listed = &self.program.interfaces[interfaces.valueAt(i).0]
+						if self.visible(module, listed.isPub, listed.isPackage) then
 							candidates.push(self.text(interfaces.keyAt(i)))
+					}
 
 					val (itsOwn, _) = modules[module].seenFiles(.None)
 					for file in itsOwn {
 						for item in file.items {
 							match item {
-								.Fn(f) if f.isPub => candidates.push(self.text(f.sig.name.sym))
-								.Val(v) if v.isPub => candidates.push(self.text(v.name.sym))
+								.Fn(f) if self.visible(
+									module,
+									f.isPub,
+									f.isPackage,
+								) => candidates.push(self.text(f.sig.name.sym))
+								.Val(v) if self.visible(
+									module,
+									v.isPub,
+									v.isPackage,
+								) => candidates.push(self.text(v.name.sym))
 								_ => {}
 							}
 						}
@@ -344,11 +425,17 @@ extend Lowerer {
 		if declared.isNone() && declaredVal(&seen, bound.sym) is .Some((found, _)) then
 			declared = found.span
 
-		if declared.isNone() && declaredFn(&others, bound.sym) is .Some((found, true, _)) then
+		if declared.isNone() &&
+			declaredFn(&others, bound.sym) is .Some((found, seen, _)) &&
+			seen.isPub {
 			declared = found.span
+		}
 
-		if declared.isNone() && declaredVal(&others, bound.sym) is .Some((found, true)) then
+		if declared.isNone() &&
+			declaredVal(&others, bound.sym) is .Some((found, seen)) &&
+			seen.isPub {
 			declared = found.span
+		}
 
 		if declared is .Some(declared) {
 			val boundText = String::of(self.text(bound.sym))
@@ -389,13 +476,108 @@ extend Lowerer {
 	}
 
 	/// Whether an item of `module` may be named here: a module sees all of
-	/// its own declarations, and only what other modules export.
-	fn visible(module: i64, isPub: bool): bool = self.moduleOf(module) == self.current || isPub
+	/// its own declarations, its package's modules what it says `package`,
+	/// and everyone what it says `pub`.
+	fn visible(module: i64, isPub: bool, isPackage: bool): bool =
+		isPub || self.moduleOf(module) == self.current || (isPackage && self.inPackage(module))
 
-	/// Reports an item that another module keeps to itself.
+	/// Whether `module` is of the package of the module being checked: the
+	/// two have one root, which the standard library's modules share by
+	/// having none.
+	fn inPackage(module: i64): bool =
+		self.modules[self.moduleOf(module)].root == self.modules[self.current].root
+
+	/// "package `ui`'s own": what a `package` item of `module` is, said
+	/// where another package names it.
+	fn packageOwn(module: i64): String = match self.modules[self.moduleOf(module)].named {
+		.Some(name) => "package `\(name)`'s own"
+		.None => "its package's own"
+	}
+
+	/// Whether what `module` declares as `sym` says `package`.
+	fn saysPackage(module: i64, sym: Symbol): bool = {
+		val scope = &self.modules[module]
+		if scope.types.get(&sym) is .Some((def, _)) then
+			return match def {
+				.Struct(id) => self.program.structs[id].isPackage
+				.Enum(id) => self.program.enums[id].isPackage
+				.Builtin(..) => false
+			}
+
+		if scope.interfaces.get(&sym) is .Some((id, _)) then
+			return self.program.interfaces[id].isPackage
+
+		if scope.aliases.get(&sym) is .Some(alias) then
+			return alias.isPackage
+
+		if scope.opaques.get(&sym) is .Some(id) then
+			return self.program.opaques[id].isPackage
+
+		if scope.consts.get(&sym) is .Some(id) then
+			return self.program.consts[id].isPackage
+
+		if scope.globals.get(&sym) is .Some(id) then
+			return self.program.globals[id].isPackage
+
+		if scope.fns.get(&sym) is .Some(id) then
+			return self.program.fns[id].isPackage
+
+		return false
+	}
+
+	/// Reports what a test file says `package`: a test's names are its
+	/// module's tests', and `pub` is what shares one among them.
+	var fn noPackageInTest() = {
+		if self.names == self.current then
+			return
+
+		for item in self.ast.items {
+			val named: Option<ast::Name> = match item {
+				.Fn(f) if f.isPackage => f.sig.name
+				.Struct(s) if s.isPackage => s.name
+				.Enum(e) if e.isPackage => e.name
+				.Interface(d) if d.isPackage => d.name
+				.Val(v) if v.isPackage => v.name
+				.Type(alias) if alias.isPackage => alias.name
+				_ => .None
+			}
+			if named is .Some(name) then
+				self.report(
+					Diagnostic::error(
+						PRIVATE_ITEM,
+						"`\(self.text(name.sym))` is a test file's, which `package` says nothing of",
+						name.span,
+						"declared `package`",
+					).withHelp(
+						"write `pub` to share it with the module's other test files",
+					).withNote(
+						"what a test file declares is its tests' alone, or with `pub` its module's other test files'",
+					),
+				)
+		}
+	}
+
+	/// Reports an item another package keeps to itself.
+	var fn packageItem(module: i64, what: str, name: ast::Name) = self.report(
+		Diagnostic::error(
+			PRIVATE_ITEM,
+			"`\(self.text(name.sym))` is \(self.packageOwn(module))",
+			name.span,
+			"a `package` \(what)",
+		).withNote(
+			"what says `package` is seen by the modules of its package, and by no other package's",
+		),
+	)
+
+	/// Reports an item that another module keeps to itself, or another
+	/// package to its own.
 	var fn privateItem(module: i64, what: str, name: ast::Name) = {
 		val text = String::of(self.text(name.sym))
 		val path = self.modules[module].path.clone()
+		if self.saysPackage(module, name.sym) {
+			self.packageItem(module, what, name)
+			return
+		}
 		// A C type is declared `type name` inside an extern block, and an
 		// alias `type name = …`, so that is what the help says to write.
 		val declared = if what is "C type" | "type alias" then "type" else what

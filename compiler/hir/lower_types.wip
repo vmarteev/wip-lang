@@ -8,7 +8,9 @@ import syntax::{
 	CANNOT_INLINE,
 	LENGTH,
 	DECIDED_TYPE,
+	FN_TYPE_SYNTAX,
 	Diagnostic,
+	INTEGER_OUT_OF_RANGE,
 	Edit,
 	IMPL_TARGET,
 	OPAQUE_VALUE,
@@ -22,6 +24,13 @@ import syntax::{
 	UNKNOWN_NAME,
 	UNKNOWN_TYPE
 }
+
+/// The longest an array may be: a length is an `i64`, as an index is and
+/// a length parameter.
+val MOST_LENGTH: u64 = 0x7FFF_FFFF_FFFF_FFFF
+
+/// Why a length past that is refused.
+val LENGTH_NOTE: str = "a length is an `i64`, as an index is, so it is at most 9223372036854775807"
 
 extend Lowerer {
 	/// The type `id` writes. Where it names one, the name is recorded with
@@ -210,9 +219,18 @@ extend Lowerer {
 					val arg = dynArgs[i]
 					val argTy = self.typeArg(arg)
 					self.checkCopy(argTy, &generics[i], self.ast.types[arg].span)
-					self.checkConstraints(argTy, &generics[i], self.ast.types[arg].span)
 					args.push(argTy)
 				}
+				// What the interface's own constraints name of its other
+				// parameters are the arguments beside it.
+				for i in 0..dynArgs.len() do
+					self.checkConstraintsIn(
+						args[i],
+						&generics[i],
+						self.ast.types[dynArgs[i]].span,
+						&args,
+					)
+
 				val list = self.program.types.internList(&args)
 				self.intern(.Dyn(interfaceId:, args: list))
 			}
@@ -231,7 +249,7 @@ extend Lowerer {
 									"no type here",
 								).withNote("`Self` is the type a method belongs to"),
 							)
-							Option::Some(ERROR)
+							ERROR
 						}
 					}
 
@@ -328,6 +346,9 @@ extend Lowerer {
 						for (n, _) in BUILTIN_TYPES do
 							candidates.push(n)
 
+						for n in C_TARGET_TYPES do
+							candidates.push(n)
+
 						var diagnostic = Diagnostic::error(
 							UNKNOWN_TYPE,
 							"cannot find type `\(text)`",
@@ -349,9 +370,92 @@ extend Lowerer {
 			}
 			// `own` of a view is a view, kept where a view is, as a `Vec` of
 			// one is: a tree of views holds one child in it.
-			.Own(inner) => {
+			.Own(inner, writes) => {
 				val innerTy = self.resolveTy(inner)
+				// `own<var (...) => R>`: an owned closure that changes what it
+				// captured. Only a closure has anything of its own to change
+				// as it is called.
+				if writes {
+					if self.hasError(innerTy) then
+						return ERROR
+
+					val .Fn(params, ret, ..) = self.kind(innerTy) else {
+						self.report(
+							Diagnostic::error(
+								FN_TYPE_SYNTAX,
+								"`var` in `own<...>` is written before a function type",
+								self.ast.types[inner].span,
+								"not a function type",
+							).withNote(
+								"`own<var (...) => R>` is an owned closure that may change what it captured each time it is called; an `own<T>` of anything else is changed through the place that holds it",
+							),
+						)
+						return ERROR
+					}
+					return self.intern(.Own(self.intern(.Fn(params:, ret:, writes: true))))
+				}
+				// `own<lend (…) => &T>`: both halves owned closures.
+				if self.lendingHalves(innerTy) is .Some((read, write)) then
+					return self.lendingPair(self.intern(.Own(read)), self.intern(.Own(write)))
+
 				self.intern(.Own(innerTy))
+			}
+			// `lend (s: &S) => &T`: the half that reads, and the one that
+			// writes made of it, as a `lend fn`'s writing half is.
+			.LendFn(inner) => {
+				val read = self.resolveTy(inner)
+				if self.hasError(read) then
+					return ERROR
+
+				val .Fn(params, ret, ..) = self.kind(read) else {
+					self.report(
+						Diagnostic::error(
+							FN_TYPE_SYNTAX,
+							"`lend` is written before a function type",
+							self.ast.types[inner].span,
+							"not a function type",
+						).withHelp("write the half that reads: `lend (s: &S) => &T`"),
+					)
+					return ERROR
+				}
+				// A place that may not be there is read as a view that may be
+				// nothing, `Option<&T>`.
+				val reads =
+					self.kind(ret) is .Ref(kind: .Shared, ..) || self.maybePlace(ret).isSome()
+				var shared = true
+				for p in self.program.types.list(params) do
+					if self.kind(p) is .Ref(kind: .Var, ..) then
+						shared = false
+
+				if !reads || !shared {
+					self.report(
+						Diagnostic::error(
+							REF_OUTSIDE_PARAMETER,
+							"a lending pair is written as the half that reads",
+							self.ast.types[inner].span,
+							when {
+								reads => "takes a `&var`"
+								self.kind(ret) is .Ref(..) => "lends a `&var` place"
+								else => "answers a value, not a place"
+							},
+						).withNote(
+							"`lend (s: &S) => &T` is both halves: the one written, and the one that takes a `&var` and lends a `&var` place; `lend (s: &S) => Option<&T>` is the same of a place that may not be there",
+						).withHelp("write the reference it takes and the place it lends with `&`"),
+					)
+					return ERROR
+				}
+				// One whose place may not be there lends from one reference,
+				// as one whose place is always there does.
+				if self.maybePlace(ret).isSome() {
+					val span = match self.ast.types[inner].kind {
+						.Fn(ret: written, ..) => self.ast.types[written].span
+						_ => self.ast.types[inner].span
+					}
+					val list = self.program.types.list(params).toVec()
+					if self.lentFrom(&list, span).isNone() then
+						return ERROR
+				}
+				self.lendingPair(read, self.writingHalf(read))
 			}
 			// `&(…) => R` and `&var (…) => R` are closures lent for one call.
 			.Ref(isVar, inner) => {
@@ -362,9 +466,10 @@ extend Lowerer {
 				))
 			}
 			// `(a: A, b: B) => R`. Its parameters follow the rules for a
-			// function's parameters; its result cannot lend a place. The
-			// names only document it.
-			.Fn(params, ret) => {
+			// function's parameters; a result that is a reference lends a
+			// place in its one reference parameter. The names only document
+			// it.
+			.Fn(params, ret, ..) => {
 				var seen: Map<Symbol, Span> = Map()
 				var tys: Vec<Ty> = Vec()
 				for param in params {
@@ -376,18 +481,14 @@ extend Lowerer {
 					tys.push(self.paramTy(paramTy, param.ty))
 				}
 				val retTy = self.resolveTy(ret)
-				val whole = self.kind(retTy) is .Ref(..)
+				// A result that is a reference lends a place, as a projection
+				// does, from the one reference parameter there is.
 				val refused =
-					(whole &&
-						self.noRef(
-							retTy,
-							ret,
-							"a function value's result cannot be a reference",
-							"a projection lends a place, and cannot be a value yet",
-						)) ||
-					self.noVarRef(retTy, ret, "a function value's result") ||
-					self.bareDyn(retTy, ret) ||
-					self.bareSlice(retTy, ret, false)
+					if self.kind(retTy) is .Ref(inner, kind) then
+						self.lendsBadly(&tys, &params, inner, kind, ret)
+					else self.noVarRef(retTy, ret, "a function value's result") ||
+						self.bareDyn(retTy, ret) ||
+						self.bareSlice(retTy, ret, false)
 				val result = if refused then ERROR else retTy
 				var broken = self.hasError(result)
 				for t in tys do
@@ -408,6 +509,9 @@ extend Lowerer {
 			}
 			.Array(elem, len) => {
 				val elemTy = self.resolveTy(elem)
+				if len is .Int(value, ..) && !self.lengthFits(value, ty.span) then
+					return ERROR
+
 				match self.arrayLen(len) {
 					.Some(n) => self.intern(.Array(elem: elemTy, len: n))
 					.None => ERROR
@@ -547,7 +651,7 @@ extend Lowerer {
 
 		if self.imported(name) is .Some(.Item(module, name: item)) &&
 			self.modules[module].consts.get(&item.sym) is .Some(id) &&
-			self.program.consts[id].isPub {
+			self.visible(module, self.program.consts[id].isPub, self.program.consts[id].isPackage) {
 			return id
 		}
 		return self.preludeConst(name.sym)
@@ -555,9 +659,26 @@ extend Lowerer {
 
 	/// An array's length, where it is one; nothing where it is not, which was
 	/// reported, so that what uses the array says nothing more of it.
+	/// Whether `value`, a length written at `span`, fits one; reported where
+	/// it does not.
+	var fn lengthFits(value: u64, span: Span): bool = {
+		if value <= MOST_LENGTH then
+			return true
+
+		self.report(
+			Diagnostic::error(
+				INTEGER_OUT_OF_RANGE,
+				"`\(value)` is too large for a length",
+				span,
+				"more than a length holds",
+			).withNote(LENGTH_NOTE),
+		)
+		return false
+	}
+
 	var fn arrayLen(len: ast::ArrayLen): Option<u64> = {
 		val name = match len {
-			.Int(n) => return n
+			.Int(value, ..) => return value
 			.Name(name) => name
 		}
 		val text = String::of(self.text(name.sym))
@@ -600,14 +721,14 @@ extend Lowerer {
 						)
 						Option::None
 					}
-					written > 0xFFFF_FFFF_FFFF_FFFF => {
+					written > MOST_LENGTH as i128 => {
 						self.report(
 							Diagnostic::error(
-								UNKNOWN_NAME,
+								INTEGER_OUT_OF_RANGE,
 								"`\(text)` is too large for an array's length",
 								name.span,
 								"a length that does not fit",
-							),
+							).withNote(LENGTH_NOTE),
 						)
 						Option::None
 					}

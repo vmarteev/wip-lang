@@ -4,6 +4,7 @@
 import syntax as ast
 import syntax::{
 	BYTE_CAST,
+	CANNOT_BORROW_VAR,
 	BinaryOp,
 	CANNOT_INFER,
 	DROP_RULES,
@@ -13,6 +14,7 @@ import syntax::{
 	INTEGER_OUT_OF_RANGE,
 	INVALID_CAST,
 	INVALID_OPERANDS,
+	MISMATCHED_TYPES,
 	MOVE_INFERRED,
 	MOVE_NOT_A_PLACE,
 	NOTHING_TO_WRAP,
@@ -60,12 +62,61 @@ extend Lowerer {
 		if self.checkedEarly(id) is .Some(checked) then
 			return checked
 
+		// A path that works an index out where it is written: the block that
+		// keeps its value, whose own value is the path.
+		if self.ast.keptPaths.get(&id) is .Some(kept) then
+			return self.infer(kept.block, given)
+
 		// An `if`, a `match` or a block of number literals, a float among
 		// them, is a float where nothing says its type.
 		val hint = match self.literalHint(id, given) {
 			.Some(ty) => .Some(ty)
 			.None => self.floatAmong([id])
 		}
+		// A path where a pair whose place may not be there is expected: the
+		// two halves the parser built beside the chain.
+		if self.ast.maybePaths.get(&id) is .Some(maybe) &&
+			hint is .Some(pair) &&
+			self.partialPair(pair) {
+			return self.halvesPair(maybe.read, maybe.write, pair, false, self.ast.exprs[id].span)
+		}
+
+		if self.maybeWhereAlwaysThere(id, hint) is .Some(refused) then
+			return refused
+
+		// `.items[at].done` where a function that lends a place is expected:
+		// the lambda that lends it, which the parser built beside the chain.
+		if self.ast.paths.get(&id) is .Some(lambda) && self.lendingExpected(hint) {
+			val span = self.ast.exprs[id].span
+			if hint is .Some(pair) && self.lendingHalves(pair).isSome() then
+				return self.lambdaPair(lambda, pair, false, span)
+
+			return self.lambda(lambda, hint, false, span)
+		}
+
+		// One that names fields and indices, with nothing expected of it,
+		// could be a path or a variant, and the type expected says which.
+		if hint.isNone() &&
+			(self.ast.paths.contains(&id) || self.ast.maybePaths.contains(&id)) &&
+			self.ast.exprs[id].kind is .Field(..) | .Index(..) | .Try(..) {
+			val span = self.ast.exprs[id].span
+			self.report(
+				Diagnostic::error(
+					CANNOT_INFER,
+					"a path takes its type from what is expected of it",
+					span,
+					"nothing is expected here",
+				).withNote(
+					"a chain that begins with a dot is a place of what a function that lends one is given, where such a function is expected",
+				).withHelp(
+					if self.ast.maybePaths.get(&id) is .Some(maybe) && maybe.missing then
+						"give it where one is expected, or say the type: `val at: lend (s: &S) => Option<&T> = …`"
+					else "give it where one is expected, or say the type: `val at: (s: &var S) => &var T = …`",
+				),
+			)
+			return self.errorExpr(span)
+		}
+
 		if self.variantUnderExpression(id, hint) is .Some(refused) then
 			return refused
 
@@ -85,8 +136,24 @@ extend Lowerer {
 				hint,
 				span,
 			)
-			.Try(value) => self.tryExpr(value, hint, span)
+			// `documents[id]?` asks what it stands for, `documents.get(id)`.
+			.Try(value) => {
+				val .Some(asked) = self.ast.lookups.get(&id) else {
+					return self.tryExpr(value, hint, span)
+				}
+				val answered = self.tryExpr(asked, hint, span)
+				self.state.lookedUp.add(answered)
+				answered
+			}
 			.Assert(cond, note, message) => self.assertion(cond, note, message, span)
+			.Lambda(..) if hint is .Some(pair) && self.partialPair(pair) => self.chainPair(
+				id,
+				pair,
+				false,
+				span,
+			)
+			.Lambda(..) if hint is .Some(pair) &&
+				self.lendingHalves(pair).isSome() => self.lambdaPair(id, pair, false, span)
 			.Lambda(..) => self.lambda(id, hint, false, span)
 			.Cast(expr: inner, ty, op, wrapping) => self.cast(inner, ty, op, wrapping, span)
 			// Literals take the type expected of them.
@@ -146,7 +213,12 @@ extend Lowerer {
 				span,
 			)
 			.Array(elems) => self.arrayLit(&elems, hint, span)
-			.ArrayRepeat(elem, count: .Literal(count)) => self.arrayRepeat(elem, count, hint, span)
+			.ArrayRepeat(elem, count: .Literal(count, ..)) => {
+				if !self.lengthFits(count, span) then
+					return self.errorExpr(span)
+
+				self.arrayRepeat(elem, count, hint, span)
+			}
 			// `[x; N]` of a length parameter: an array of its length, which each
 			// instance knows.
 			.ArrayRepeat(elem, count: .Expr(count)) if self.lengthCount(count).isSome() => {
@@ -221,7 +293,8 @@ extend Lowerer {
 			.Call(callee, args, names, rest) => {
 				val wanted = self.state.wanted.remove(&id)
 				self.listOnlyWalked(id)
-				self.callExpr(callee, &args, &names, rest, hint, wanted, span)
+				val chain = self.ast.chainCalls.contains(&id)
+				self.callExpr(callee, &args, &names, rest, hint, wanted, chain, span)
 			}
 			.Index(base, index) => self.index(base, index, span)
 			.SubSlice(base, lo, hi, inclusive) => self.subSlice(
@@ -344,8 +417,7 @@ extend Lowerer {
 		)
 		val note =
 			if negative && !t.signed() then "`\(name)` is unsigned, so it has no negative values"
-			else if t.signed() then "`\(name)` holds -\(t.minMagnitude()) to \(t.max())"
-			else "`\(name)` holds 0 to \(t.max())"
+			else holdsNote(t)
 		self.report(diagnostic.withNote(note))
 		return 0
 	}
@@ -442,9 +514,7 @@ extend Lowerer {
 		return match self.kind(ty) {
 			.Array(elem, ..) | .ArrayOf(elem, ..) => {
 				val slice = self.intern(.Slice(elem))
-				Option::Some(
-					(self.alloc(.SubSlice(base: e, lo: .None, hi: .None), slice, span), elem),
-				)
+				(self.alloc(.SubSlice(base: e, lo: .None, hi: .None), slice, span), elem)
 			}
 			.Slice(elem) => (e, elem)
 			.Own(inner) | .Ref(inner, ..) => match self.kind(inner) {
@@ -555,7 +625,11 @@ extend Lowerer {
 		}
 		// A top-level `val`: the value it was worked out to.
 		if self.modules[module].consts.get(&item) is .Some(id) {
-			if self.program.consts[id].isPub || self.moduleOf(module) == self.current {
+			if self.visible(
+				module,
+				self.program.consts[id].isPub,
+				self.program.consts[id].isPackage,
+			) {
 				val value = self.constUse(id, span)
 				return self.referent(value, hint, span)
 			}
@@ -563,7 +637,11 @@ extend Lowerer {
 		// A variable C owns: reading it is a call to the accessor the compiler
 		// declared for it.
 		if self.modules[module].globals.get(&item) is .Some(id) {
-			if self.program.globals[id].isPub || self.moduleOf(module) == self.current {
+			if self.visible(
+				module,
+				self.program.globals[id].isPub,
+				self.program.globals[id].isPackage,
+			) {
 				val getter = self.program.globals[id].getter
 				val ty = self.program.globals[id].ty
 				return self.alloc(
@@ -1028,8 +1106,30 @@ extend Lowerer {
 
 		// `own (x) => …`: an owned closure, whose environment holds what it
 		// captured on the heap.
+		// An owned lending pair, `own<lend …>`: two owned closures.
+		if hint is .Some(pair) &&
+			self.partialPair(pair) &&
+			file.maybePaths.get(&operand) is .Some(maybe) {
+			return self.halvesPair(maybe.read, maybe.write, pair, true, span)
+		}
+
+		if self.maybeWhereAlwaysThere(operand, hint) is .Some(refused) then
+			return refused
+
+		if hint is .Some(pair) && self.lendingHalves(pair).isSome() {
+			if file.paths.get(&operand) is .Some(lambda) then
+				return self.lambdaPair(lambda, pair, true, span)
+
+			if file.exprs[operand].kind is .Lambda(..) then
+				return if self.partialPair(pair) then self.chainPair(operand, pair, true, span)
+				else self.lambdaPair(operand, pair, true, span)
+		}
 		if file.exprs[operand].kind is .Lambda(..) then
 			return self.lambda(operand, hint, true, span)
+
+		// `own .items[at].done`: an owned path, which keeps its index.
+		if file.paths.get(&operand) is .Some(lambda) && self.lendingExpected(hint) then
+			return self.lambda(lambda, hint, true, span)
 
 		var innerHint: Option<Ty> = .None
 		if hint is .Some(h) && self.kind(h) is .Own(t) then
@@ -1416,8 +1516,11 @@ extend Lowerer {
 			return self.errorExpr(span)
 		}
 		val hintShared = hint is .Some(h) && self.kind(h) is .Ref(kind: .Shared, ..)
+		// What is expected was refused already, as a variable of C's declared
+		// as a reference is: that error is the one to read.
+		val hintRefused = hint is .Some(h) && self.hasError(h)
 		val expected = kind == .Shared && (local || hintShared)
-		if !argument && !expected {
+		if !argument && !expected && !hintRefused {
 			val (message, note, help) =
 				if kind == .Var then
 					(
@@ -1436,6 +1539,13 @@ extend Lowerer {
 				).withHelp(help),
 			)
 		}
+		// A variable C owns, at its symbol's address.
+		if self.state.body.exprs[e].kind is .Call(callee, args, ..) &&
+			args.isEmpty() &&
+			self.program.fns[callee].accesses is .Some(.Global(id)) {
+			return self.cVariableRef(id, kind, span)
+		}
+
 		if kind == .Var then
 			self.requireWritable(e, .Borrow)
 
@@ -1463,11 +1573,61 @@ extend Lowerer {
 		// An owned closure, or an owned `dyn`, lends itself, as an `own<T>`
 		// lends a `&T`: the same pair, seen as one lent for a call.
 		if self.lendsAnOwnedPair(inner) && self.kind(inner) is .Own(held) {
-			val ty = self.intern(.Ref(inner: held, kind:))
+			// One that changes what it captured is lent to write, `&var (...) =>
+			// R`: a closure lent to read may be called by two at once.
+			if self.kind(held) is .Fn(writes: true, ..) && kind == .Shared {
+				self.report(
+					Diagnostic::error(MISMATCHED_TYPES, "a closure that changes what it captured is lent with `&var`", span, "\(self.tyName(inner)) lent with `&`").withNote(
+						"each call of it changes what it holds, so it is lent as a `&var (...) => R`, as a place that is written is",
+					).withFix("write `&var`", [
+						Edit::replace(Span::new(span.lo, span.lo + 1), "&var "),
+					]),
+				)
+				return self.errorExpr(span)
+			}
+			val lent = self.readingFn(held)
+			val ty = self.intern(.Ref(inner: lent, kind:))
 			return self.alloc(.LendPair(e), ty, span)
 		}
 		val ty = self.intern(.Ref(inner:, kind:))
 		return self.alloc(.Ref(e), ty, span)
+	}
+
+	/// `&name` or `&var name` of `id`, a variable C owns: its symbol's
+	/// address, a `&T` or a `&var T` that lives as long as the program. One
+	/// behind its own `@header` may be a macro, as `errno` is, which has no
+	/// address; and a `val` is lent to be read alone.
+	var fn cVariableRef(id: GlobalId, kind: RefKind, span: Span): ExprId = {
+		val global = &self.program.globals[id]
+		val name = String::of(self.text(global.name))
+		if global.header.isSome() {
+			self.report(
+				Diagnostic::error(
+					REF_NOT_A_PLACE,
+					"`\(name)` has no address Wip can take",
+					span,
+					"C reaches it through its header",
+				).withSecondary(global.span, "declared with `@header` here").withNote(
+					"a variable behind its own `@header` may be a macro, as `errno` is, which has no address; one declared without it is a symbol, whose address the linker gives",
+				),
+			)
+			return self.errorExpr(span)
+		}
+		if kind == .Var && !global.isMut {
+			self.report(
+				Diagnostic::error(
+					CANNOT_BORROW_VAR,
+					"cannot borrow `\(name)`, C's `val`, as `&var`",
+					span,
+					"lent to be written",
+				).withSecondary(global.span, "declared `val` here").withHelp(
+					"declare it `var` where C lets it change, or lend it with `&`",
+				),
+			)
+			return self.errorExpr(span)
+		}
+		val ty = self.intern(.Ref(inner: global.ty, kind:))
+		return self.alloc(.CVariable(id), ty, span)
 	}
 
 	/// `-x` or `!x` as the call it stands for, with the operand lent.
@@ -1501,11 +1661,8 @@ extend Lowerer {
 	/// a type of a program's own.
 	fn interfaceMethod(which: KnownInterface, ty: Ty): Option<FnId> = {
 		val interfaceId = self.program.preludeItems.interfaceOf(which)?
-		if self.kind(ty) is .Param(param) {
-			if param.index >= self.typeParams.len() then
-				return .None
-
-			for c in self.typeParams[param.index as i64].interfaces do
+		if self.constraintsOf(ty) is .Some(constraints) {
+			for c in constraints do
 				if c.interfaceId == interfaceId then
 					return self.program.interfaces[interfaceId].methods[0].id
 
@@ -1521,12 +1678,9 @@ extend Lowerer {
 	/// implementation for `f32`.
 	var fn operatorImpl(which: KnownInterface, lt: Ty, rt: Ty): Option<OperatorImpl> = {
 		val interfaceId = self.program.preludeItems.interfaceOf(which)?
-		if self.kind(lt) is .Param(param) {
-			if param.index >= self.typeParams.len() then
-				return .None
-
+		if self.constraintsOf(lt) is .Some(constraints) {
 			var found: Option<Constraint> = .None
-			for c in self.typeParams[param.index].interfaces {
+			for c in constraints {
 				val list = self.program.types.list(c.args)
 				if found.isNone() &&
 					c.interfaceId == interfaceId &&
@@ -1583,11 +1737,8 @@ extend Lowerer {
 	var fn operatorRhsTys(which: KnownInterface, lt: Ty): Vec<Ty> = {
 		var found: Vec<Ty> = Vec()
 		val .Some(interfaceId) = self.program.preludeItems.interfaceOf(which) else return found
-		if self.kind(lt) is .Param(param) {
-			if param.index >= self.typeParams.len() then
-				return found
-
-			for c in self.typeParams[param.index as i64].interfaces {
+		if self.constraintsOf(lt) is .Some(constraints) {
+			for c in constraints {
 				val list = self.program.types.list(c.args)
 				if c.interfaceId == interfaceId && !list.isEmpty() then
 					found.push(list[0])
@@ -1723,6 +1874,13 @@ extend Lowerer {
 		return if op == .Ne then self.alloc(.Unary(op: .Not, operand: call), BOOL, span) else call
 	}
 
+	/// Whether a lookup, `slots[at]?`, answered an element that is an
+	/// `Option`.
+	fn lookupOfAnOption(e: ExprId): bool = match self.state.body.exprs[e].kind {
+		.Deref(inner) => self.lookupOfAnOption(inner)
+		_ => self.state.lookedUp.contains(&e) && self.isOption(self.underRefs(self.tyOf(e)))
+	}
+
 	/// Whether a type is a struct or an enum: a type of a program's own.
 	fn declaredType(ty: Ty): bool = self.kind(ty) is .Struct(..) | .Enum(..)
 
@@ -1784,6 +1942,16 @@ extend Lowerer {
 		// A number literal's local that kept its own type, beside another.
 		if lt != rt then
 			diagnostic = self.withKeptOwn(self.withKeptOwn(diagnostic, l, rt), r, lt)
+
+		// A lookup whose element is an `Option`, read as what it holds.
+		if self.lookupOfAnOption(l) || self.lookupOfAnOption(r) {
+			self.report(
+				diagnostic.withHelp(
+					"`x[k]?` answers the element, here an `Option`; a second `?` goes through it, `x[k]??`",
+				),
+			)
+			return
+		}
 
 		// A type of a program's own answers an arithmetic operator by
 		// implementing its interface, with the type on the other side its
@@ -1954,8 +2122,8 @@ extend Lowerer {
 		if wrapping then
 			return self.wrappingCast(e, from, target, op, span)
 
-		if self.program.types.isInteger(target) then
-			self.constantNarrowed(e, target, op, span)
+		if self.program.types.isInteger(target) && self.constantNarrowed(e, target, op, span) then
+			return self.errorExpr(span)
 
 		val types = &self.program.types
 		if types.isNumeric(from) && types.isNumeric(target) then
@@ -2153,26 +2321,19 @@ extend Lowerer {
 	/// Refuses `e as target` of a constant that `target` does not hold: what
 	/// the conversion would do when the program runs is panic, and that is
 	/// known now. `as%` keeps the low bits, where that is what is meant.
-	var fn constantNarrowed(e: ExprId, target: Ty, op: Span, span: Span) = {
-		val .Some(to) = self.program.types.intTy(target) else return
-		val .Some((negative, magnitude)) = self.constantValue(e) else return
+	/// Whether it was refused.
+	var fn constantNarrowed(e: ExprId, target: Ty, op: Span, span: Span): bool = {
+		val .Some(to) = self.program.types.intTy(target) else return false
+		val .Some((negative, magnitude)) = self.constantValue(e) else return false
 		if holdsValue(to, negative, magnitude) then
-			return
+			return false
 
-		val text = if negative then "-\(magnitude)" else "\(magnitude)"
-		val name = to.name()
-		val note =
-			if negative && !to.signed() then "`\(name)` is unsigned, so it has no negative values"
-			else if to.signed() then "`\(name)` holds -\(to.minMagnitude()) to \(to.max())"
-			else "`\(name)` holds 0 to \(to.max())"
 		self.report(
-			Diagnostic::error(
-				INTEGER_OUT_OF_RANGE,
-				"this constant is \(text), which does not fit in `\(name)`",
-				span,
-				"does not fit in `\(name)`",
-			).withNote(note).withFix("keep its low bits", [Edit::replace(op, "as%")]),
+			outOfRange(to, negative, magnitude, span).withFix("keep its low bits", [
+				Edit::replace(op, "as%"),
+			]),
 		)
+		return true
 	}
 
 	/// Refuses an enum of names made an integer type that does not hold the
@@ -2193,6 +2354,31 @@ extend Lowerer {
 				"its last variant does not fit in `\(to.name())`",
 			).withNote("`\(to.name())` holds up to \(to.max())"),
 		)
+	}
+
+	/// A path that says with `?` that its place may not be there, where a
+	/// function that lends a place that always is is expected: refused, the
+	/// help saying what to expect instead.
+	var fn maybeWhereAlwaysThere(id: ast::ExprId, hint: Option<Ty>): Option<ExprId> = {
+		val .Some(maybe) = self.ast.maybePaths.get(&id) else return .None
+		if !maybe.missing ||
+			!self.lendingExpected(hint) ||
+			hint is .Some(pair) && self.partialPair(pair) {
+			return .None
+		}
+
+		val span = self.ast.exprs[id].span
+		self.report(
+			Diagnostic::error(
+				MISMATCHED_TYPES,
+				"this path's place may not be there, and \(self.tyName(hint.unwrap())) lends one that always is",
+				span,
+				"may not be there",
+			).withHelp(
+				"expect a pair whose place may not be there: `lend (s: &S) => Option<&T>`",
+			).withNote("a `?` in a path says where the place it names may be missing"),
+		)
+		return self.errorExpr(span)
 	}
 
 	/// Whether no variant of an enum carries anything.
@@ -2260,6 +2446,27 @@ extend Lowerer {
 /// Whether the integer type `t` holds the value of that sign and magnitude.
 fn holdsValue(t: IntTy, negative: bool, magnitude: u128): bool =
 	if negative then magnitude <= t.minMagnitude() else magnitude <= t.max()
+
+/// What the integer type holds, said as a note does.
+fn holdsNote(t: IntTy): String =
+	if t.signed() then "`\(t.name())` holds -\(t.minMagnitude()) to \(t.max())"
+	else "`\(t.name())` holds 0 to \(t.max())"
+
+/// The error for a constant made an integer type that does not hold it,
+/// which the program would panic on where it runs.
+fn outOfRange(to: IntTy, negative: bool, magnitude: u128, span: Span): Diagnostic = {
+	val text = if negative then "-\(magnitude)" else "\(magnitude)"
+	val name = to.name()
+	val note =
+		if negative && !to.signed() then "`\(name)` is unsigned, so it has no negative values"
+		else holdsNote(to)
+	return Diagnostic::error(
+		INTEGER_OUT_OF_RANGE,
+		"this constant is \(text), which does not fit in `\(name)`",
+		span,
+		"does not fit in `\(name)`",
+	).withNote(note)
+}
 
 /// A byte as a byte literal writes it between its quotes: an escape where
 /// the character has one or is not printable.

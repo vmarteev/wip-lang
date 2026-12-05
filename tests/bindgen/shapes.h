@@ -83,6 +83,43 @@ struct Pair {
 };
 #pragma pack(pop)
 
+/* Structs and unions with no name written in place as a field's type,
+   each named after its holder and the field: a union, as a tagged value's
+   payload is written, holding one more; and an array of a struct. */
+struct Shape {
+    int kind;
+    union {
+        struct {
+            float width;
+            float height;
+        } size;
+        float radius;
+    } body;
+    struct {
+        int x;
+        int y;
+    } corners[4];
+};
+
+/* Fields declared together, of one struct with no name: both are of the
+   struct named after the first. */
+struct Span {
+    struct {
+        int line;
+        int column;
+    } from, to;
+};
+
+/* A member with no name, whose fields are its holder's own, which a Wip
+   struct has no way to say. */
+struct Tagged {
+    int tag;
+    union {
+        int whole;
+        float part;
+    };
+};
+
 enum Corner { TOP_LEFT, TOP_RIGHT, BOTTOM_LEFT = 10, BOTTOM_RIGHT };
 
 // An enumerator past an `int` makes the enum's `unsigned int` on a Unix,

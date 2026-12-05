@@ -21,7 +21,7 @@ import syntax::{
 /// The code a place that cannot be written is reported with.
 fn writingCode(how: Writing): Code = match how {
 	.Assign => INVALID_ASSIGNMENT
-	.Borrow => CANNOT_BORROW_VAR
+	.Borrow | .Call => CANNOT_BORROW_VAR
 }
 
 extend Lowerer {
@@ -84,7 +84,8 @@ extend Lowerer {
 	}
 
 	/// The field of this place that another module may read and not write,
-	/// if it goes through one.
+	/// if it goes through one: a binding that refers into such a field goes
+	/// through it, and is where it is said.
 	fn readonlyStep(
 		id: ExprId,
 	): Option<(StructId, i64, Span)> = match self.state.body.exprs[id].kind {
@@ -95,7 +96,15 @@ extend Lowerer {
 
 			self.readonlyStep(base)
 		}
-		.Index(base, ..) | .SubSlice(base, ..) | .Deref(base) => self.readonlyStep(base)
+		.Deref(base) => {
+			if self.state.body.exprs[base].kind is .Local(local) &&
+				self.state.body.aliases.get(&local) is .Some(source) {
+				val (owner, index, _) = self.readonlyStep(source)?
+				return (owner, index, self.state.body.exprs[id].span)
+			}
+			self.readonlyStep(base)
+		}
+		.Index(base, ..) | .SubSlice(base, ..) => self.readonlyStep(base)
 		_ => .None
 	}
 
@@ -122,6 +131,7 @@ extend Lowerer {
 			val what = match how {
 				.Assign => "assigned here"
 				.Borrow => "borrowed `&var` here"
+				.Call => "called here, which changes what it captured"
 			}
 			self.readonlyField(owner, index, span, what)
 			return
@@ -134,9 +144,36 @@ extend Lowerer {
 	}
 
 	/// Whether a place may be written, giving a lending accessor the chance
-	/// to be its writing twin first.
+	/// to be its writing twin first, and a binding of a place matched
+	/// through one the chance to refer into the twin's.
 	var fn writableForWriting(place: ExprId): bool =
-		self.writable(place) || (self.retargetToWriter(place) && self.writable(place))
+		self.writable(place) ||
+		(self.retargetToWriter(place) && self.writable(place)) ||
+		self.bindingForWriting(place)
+
+	/// A binding of a matched place that was reached through an accessor
+	/// that reads, written through: the accessor's writing twin takes its
+	/// place in what was matched, and the binding refers into that to
+	/// write, as `items[at].note = …` would write it. A binding is written
+	/// where what it refers to can be; only where it is written is the
+	/// match a `&var` borrow.
+	var fn bindingForWriting(place: ExprId): bool = {
+		val .Some(binding) = self.throughBinding(place) else return false
+		val .Some(source) = self.state.body.aliases.get(&binding) else return false
+		val .Ref(inner, kind: .Shared) = self.kind(self.state.body.locals[binding].ty) else {
+			return false
+		}
+		if !self.writableForWriting(source) then
+			return false
+
+		val written = self.intern(.Ref(inner:, kind: .Var))
+		self.state.body.locals[binding].ty = written
+		for id in self.state.body.exprs.ids() do
+			if self.state.body.exprs[id].kind is .Local(local) && local == binding then
+				self.state.body.exprs[id].ty = written
+
+		return self.writable(place)
+	}
 
 	/// The call that lends a place, if one does.
 	fn lendingCall(place: ExprId): Option<ExprId> = {
@@ -229,6 +266,75 @@ extend Lowerer {
 		return true
 	}
 
+	/// A place lent through a lending pair's half that reads, where the body
+	/// lends it for writing: the pair's half that writes takes its place, and
+	/// the argument it lends from is lent `&var`, through pairs and accessors
+	/// in turn. Only where a body lends; elsewhere a pair is called as its
+	/// reference argument is written.
+	var fn pairsWriteLent(place: ExprId): bool = {
+		val .Some(call) = self.valueLendingCall(place) else return false
+		val (callee, args) = match self.state.body.exprs[call].kind.clone() {
+			.CallValue(callee, args) | .CallClosure(callee, args, ..) => (callee, args)
+			_ => return false
+		}
+		// The half that reads, lent for its call where it is an owned closure
+		// that changes what it captured.
+		val half = if self.state.body.exprs[callee].kind is .Ref(inner) then inner else callee
+		val .Field(base: pair, index: 0) = self.state.body.exprs[half].kind else return false
+		val .Some((_, write)) = self.lendingHalves(self.tyOf(pair)) else return false
+		val .Some(at) = self.program.types.lentParam(write) else return false
+		if at >= args.len() then
+			return false
+
+		val arg = args[at]
+		val .Ref(inner) = self.state.body.exprs[arg].kind else return false
+		if !self.writableForWriting(inner) && !self.pairsWriteLent(inner) then
+			return false
+
+		if !self.writable(inner) then
+			return false
+
+		val innerTy = self.tyOf(inner)
+		self.state.body.exprs[arg].ty = self.intern(.Ref(inner: innerTy, kind: .Var))
+		self.state.body.exprs[half].kind = .Field(base: pair, index: 1)
+		self.state.body.exprs[half].ty = write
+		if half != callee && self.kind(self.tyOf(callee)) is .Ref(kind, ..) then
+			self.state.body.exprs[callee].ty = self.intern(.Ref(inner: write, kind:))
+
+		val .Ref(inner: pointee, ..) = self.kind(self.tyOf(call)) else return false
+		self.state.body.exprs[call].ty = self.intern(.Ref(inner: pointee, kind: .Var))
+		// A closure's code takes what it captured first, then the arguments of
+		// the half it now is.
+		if self.state.body.exprs[call].kind is .CallClosure(..) {
+			var code = write
+			while self.kind(code) is .Ref(inner: c, ..) | .Own(inner: c) do
+				code = c
+
+			val .Fn(params, ret, ..) = self.kind(code) else return false
+			val codeTy = self.codeTyOf(params, ret)
+			self.state.body.exprs[call].kind = .CallClosure(callee:, args:, codeTy:)
+		}
+		return true
+	}
+
+	/// The call of a function value that lends a place, if one does.
+	fn valueLendingCall(place: ExprId): Option<ExprId> = {
+		var e = place
+		while true {
+			match self.state.body.exprs[e].kind {
+				.Field(base, ..) | .Index(base, ..) | .SubSlice(base, ..) => e = base
+				.Deref(base) => {
+					if self.state.body.exprs[base].kind is .CallValue(..) | .CallClosure(..) then
+						return base
+
+					e = base
+				}
+				_ => return .None
+			}
+		}
+		return .None
+	}
+
 	/// Why `place` cannot be assigned, or borrowed as `&var`, if it cannot.
 	fn notWritable(place: ExprId, how: Writing): Option<Diagnostic> = {
 		if self.noWritingTwin(place, how) is .Some(diagnostic) then
@@ -255,17 +361,18 @@ extend Lowerer {
 				val message = match how {
 					.Assign => "cannot assign to `\(name)`, a constant"
 					.Borrow => "cannot borrow `\(name)`, a constant, as `&var`"
+					.Call => "cannot call `\(name)`, a constant, which changes what it captured"
 				}
-				Option::Some(
-					Diagnostic::error(
-						code,
-						message,
-						span,
-						"a constant cannot change",
-					).withSecondary(self.program.consts[id].span, "declared here")
-						.withNote("a top-level `val` is kept once, in memory nothing writes")
-						.withHelp("to change a copy of it, copy it first: `var copy = \(name)`"),
+				Diagnostic::error(code, message, span, "a constant cannot change").withSecondary(
+					self.program.consts[id].span,
+					"declared here",
 				)
+					.withNote("a top-level `val` is kept once, in memory nothing writes")
+					.withHelp(
+						if !self.program.clonesByCopy(self.program.consts[id].ty) then
+							"to change a copy of it, clone it first: `var copy = \(name).clone()`"
+						else "to change a copy of it, copy it first: `var copy = \(name)`",
+					)
 			}
 			.Local(id) => self.unwritableLocal(id, how, span)
 			.ThroughRef => self.unwritableThroughRef(place, how, span)
@@ -281,6 +388,7 @@ extend Lowerer {
 		val (message, label) = match how {
 			.Assign => ("cannot assign to `\(name)`", "cannot be assigned")
 			.Borrow => ("cannot borrow `\(name)` as `&var`", "cannot be written")
+			.Call => ("cannot call `\(name)`, which changes what it captured", "cannot be written")
 		}
 		val diagnostic = Diagnostic::error(writingCode(how), message, span, label)
 		return match local.kind {
@@ -321,13 +429,31 @@ extend Lowerer {
 				if at >= 0 && at < self.state.captures.len() then
 					String::of(self.text(self.state.captures[at].name))
 				else "what this closure captured"
+			// A copy of what a reference refers to is never written, by a closure
+			// that reads or one that writes.
+			if at >= 0 && at < self.state.captures.len() && self.state.captures[at].copied then
+				return Diagnostic::error(
+					code,
+					"an owned closure cannot change `\(name)`, a copy of what a reference refers to",
+					span,
+					"a copy, taken where the closure was made",
+				).withNote(
+					"writing it would change the copy and never what the reference refers to",
+				).withHelp(
+					"declare a `var` copy of it before the closure, where a copy of its own is meant",
+				)
+
 			val message = match how {
 				.Assign => "cannot assign to `\(name)`, which this closure captured"
 				.Borrow => "cannot borrow `\(name)`, which this closure captured, as `&var`"
+				.Call =>
+					"cannot call `\(name)`, which changes what it holds, from a closure that reads what it captured"
 			}
 			return Diagnostic::error(code, message, span, "captured by value").withNote(
-				"an owned closure holds what it captured and reads it; whether it may change it is left for later",
-			).withHelp("take what changes as a parameter of the closure")
+				"an owned closure of type `own<(...) => R>` reads what it captured; one that changes it is an `own<var (...) => R>`",
+			).withHelp(
+				"expect an `own<var (...) => R>` where the closure is given, or take what changes as a parameter of it",
+			)
 		}
 		// What a closure that reads captured: one lent as `&(…) => R`.
 		if self.state.body.exprs[place].kind is .Deref(field) &&
@@ -343,6 +469,8 @@ extend Lowerer {
 			val message = match how {
 				.Assign => "cannot assign to \(name), which this closure only reads"
 				.Borrow => "cannot borrow \(name), which this closure only reads, as `&var`"
+				.Call =>
+					"cannot call \(name), which this closure only reads, and which changes what it captured"
 			}
 			return Diagnostic::error(code, message, span, "captured to read").withNote(
 				"a closure lent as `&(…) => R` reads what it captures; one that changes it is a `&var (…) => R`, lent for the call it is written in, or kept in a `val` it is the whole value of",
@@ -356,6 +484,7 @@ extend Lowerer {
 			val message = match how {
 				.Assign => "cannot assign through a binding"
 				.Borrow => "cannot borrow through a binding as `&var`"
+				.Call => "cannot call through a binding a closure that changes what it captured"
 			}
 			return Diagnostic::error(code, message, span, "`\(name)` refers to part of a place that cannot be written").withSecondary(
 				local.span,
@@ -367,6 +496,7 @@ extend Lowerer {
 		val message = match how {
 			.Assign => "cannot assign through a `&` reference"
 			.Borrow => "cannot borrow through a `&` reference as `&var`"
+			.Call => "cannot call through a `&` reference a closure that changes what it captured"
 		}
 		return Diagnostic::error(
 			code,
@@ -383,11 +513,15 @@ extend Lowerer {
 			if kind is .Len(..) then "the length of an array or string cannot be changed"
 			else match how {
 				.Assign => "cannot assign to this expression"
-				.Borrow => "`&var` needs a variable, field or element"
+				.Borrow | .Call => "`&var` needs a variable, field or element"
 			}
 		// A variable C owns is read as a copy, so there is nothing here to
-		// point at.
-		val global: Option<Access> = match kind {
+		// point at: the place, or the one a field or an element is of.
+		var root = place
+		while self.state.body.exprs[root].kind is .Field(base, ..) | .Index(base, ..) do
+			root = base
+
+		val global: Option<Access> = match self.state.body.exprs[root].kind {
 			.Call(callee, ..) => self.program.fns[callee].accesses
 			_ => .None
 		}
@@ -400,10 +534,13 @@ extend Lowerer {
 		return match global {
 			.Some(.Global(id)) => {
 				val name = String::of(self.text(self.program.globals[id].name))
-				diagnostic.withSecondary(
-					self.program.globals[id].span,
-					"declared here",
-				).withNote("`\(name)` is C's variable, read as a copy of what C holds, so Wip has no address for it; pass the copy, or write it back with `\(name) = …`")
+				val note =
+					if self.program.globals[id].header.isSome() then
+						"`\(name)` is C's variable, read as a copy of what C holds, and behind its header, which may be a macro, it has no address; pass the copy, or write it back with `\(name) = ...`"
+					else "`\(name)` is C's variable, read as a copy of what C holds; lend C's own with `&var \(name)`, or write it back whole with `\(name) = ...`"
+				diagnostic.withSecondary(self.program.globals[id].span, "declared here").withNote(
+					note,
+				)
 			}
 			// A field of a struct C lays out, read the same way.
 			.Some(.Field(id, index)) => {
@@ -656,8 +793,8 @@ extend Lowerer {
 			.None => {}
 		}
 		val id = self.modules[module].globals.get(&item)?
-		return if self.program.globals[id].isPub || self.moduleOf(module) == self.current then id
-		else .None
+		val global = &self.program.globals[id]
+		return if self.visible(module, global.isPub, global.isPackage) then id else .None
 	}
 
 	/// `errno = 0`, and `count += 1`, which reads it and writes it back.
@@ -1027,7 +1164,7 @@ extend Lowerer {
 				item,
 			)
 			// A type parameter, where the constraint says it.
-			.None if self.kind(ty) is .Param(..) => self.constrainedCall(base, ty, name, item)
+			.None if self.constraintsOf(ty).isSome() => self.constrainedCall(base, ty, name, item)
 			_ => .None
 		}
 	}

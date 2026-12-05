@@ -1,6 +1,7 @@
 // Windows' environment and waits: the environment Windows keeps, which a
 // program started is given, and a descriptor's handle waited on as its
-// kind needs — a console's until a key comes, a pipe's until bytes do, a
+// kind needs: a console's until a key that types comes, whose line the
+// read then takes as the console edits it; a pipe's until bytes do; a
 // file's never.
 //
 // The C library keeps a copy of the environment, which its `getenv` reads
@@ -9,6 +10,7 @@
 // cannot, since there an empty value takes the variable out.
 
 import std::libc
+import std::time::{Instant}
 
 /// Sets the variable `key` to `value`: whether it could be. The C
 /// library's copy is changed first, since taking a variable out of it, as
@@ -38,6 +40,9 @@ val ENVVAR_NOT_FOUND: u32 = 203
 fn variable(key: &var String): Option<String> = {
 	var room: Vec<u8> = .filled(256, 0)
 	while true {
+		// 0 is also what a variable set to the empty text answers, which
+		// leaves the last error as it was: an earlier lookup's.
+		libc::SetLastError(0)
 		val got =
 			libc::GetEnvironmentVariableA(
 				key.toCstring(),
@@ -96,6 +101,8 @@ pub fn systemError(code: u32): IoError = match code {
 	80 | 183 => .AlreadyExists
 	109 | 232 | 10058 => .BrokenPipe
 	50 | 10045 | 10047 => .Unsupported
+	// A parameter refused, Windows' own and Winsock's.
+	87 | 10022 => .InvalidInput
 	258 | 1460 | 10060 => .TimedOut
 	10004 => .Interrupted
 	10035 => .WouldBlock
@@ -109,7 +116,27 @@ pub fn systemError(code: u32): IoError = match code {
 @link("kernel32")
 extern "C" {
 	fn GetFileType(handle: i64): u32
+	/// The next of a console's input records, left there.
+	fn PeekConsoleInputW(handle: i64, record: &var InputRecord, length: u32, read: &var u32): c_int
+	/// The next of a console's input records, taken out.
+	fn ReadConsoleInputW(handle: i64, record: &var InputRecord, length: u32, read: &var u32): c_int
 }
+
+/// `INPUT_RECORD`, as a key's record has it: what kind it is, then whether
+/// the key went down and the character it types, 0 for none. Records of
+/// other kinds hold other things there.
+extern struct InputRecord {
+	kind: u16 = 0
+	down: i32 = 0
+	repeats: u16 = 0
+	virtualKey: u16 = 0
+	scanCode: u16 = 0
+	character: u16 = 0
+	controlKeys: u32 = 0
+}
+
+/// `INPUT_RECORD`'s kind: a key's.
+val KEY_EVENT: u16 = 1
 
 /// `GetFileType`: a console.
 val FILE_TYPE_CHAR: u32 = 2
@@ -117,34 +144,67 @@ val FILE_TYPE_CHAR: u32 = 2
 val FILE_TYPE_PIPE: u32 = 3
 
 /// Whether something comes to be read on `fd`, or its input ends, within
-/// `millis`, -1 waiting as long as it takes. A pipe tells nothing of what
-/// comes, so it is looked at each millisecond.
+/// `millis`, -1 waiting as long as it takes.
 fn readyWithin(fd: i32, millis: i64): Result<bool, IoError> = {
 	val handle = libc::handleOf(fd)
 	val kind = GetFileType(handle)
 	return when {
-		kind == FILE_TYPE_CHAR => {
-			val wait = if millis < 0 then libc::INFINITE else millis.min(0xFFFFFFFE) as u32
-			Result::Ok(libc::WaitForSingleObject(handle, wait) == 0)
-		}
-		kind == FILE_TYPE_PIPE => {
-			var waited = 0
-			while true {
-				var available: u32 = 0
-				// A pipe whose writer is gone answers 0: its end is there to be
-				// read.
-				if libc::PeekNamedPipe(handle, null, 0, null, &var available, null) == 0 ||
-					available > 0 {
-					return true
-				}
-				if millis >= 0 && waited >= millis then
-					return false
-
-				libc::Sleep(1)
-				waited += 1
-			}
-			Result::Ok(false)
-		}
-		else => Result::Ok(true)
+		kind == FILE_TYPE_CHAR => consoleReady(handle, millis)
+		kind == FILE_TYPE_PIPE => pipeReady(handle, millis)
+		else => true
 	}
+}
+
+/// How many of `millis` are left since `started`, -1 for as long as it
+/// takes.
+fn leftOf(millis: i64, started: &Instant): i64 =
+	if millis < 0 then -1 else (millis - started.elapsed().asMillis()).max(0)
+
+/// Whether a key that types comes to the console `handle` within
+/// `millis`. Its handle is told of whatever comes, as a key let go, the
+/// mouse or the window's focus, which a read passes over and would wait
+/// on: those are taken out, and waited past. A key that types is left for
+/// the read.
+fn consoleReady(handle: i64, millis: i64): bool = {
+	val started = Instant::now()
+	while true {
+		val left = leftOf(millis, &started)
+		val wait = if left < 0 then libc::INFINITE else left.min(0xFFFFFFFE) as u32
+		if libc::WaitForSingleObject(handle, wait) != 0 then
+			return false
+
+		var record = InputRecord()
+		var count: u32 = 0
+		// What is not a console's input, as `NUL`, is read as a file is.
+		if PeekConsoleInputW(handle, &var record, 1, &var count) == 0 then
+			return true
+
+		if count == 0 then
+			continue
+
+		if record.kind == KEY_EVENT && record.down != 0 && record.character != 0 then
+			return true
+
+		ReadConsoleInputW(handle, &var record, 1, &var count)
+	}
+	return false
+}
+
+/// Whether bytes come to the pipe `handle` within `millis`. A pipe tells
+/// nothing of what comes, so it is looked at each millisecond, or as often
+/// as the system's sleeps allow, which may be longer.
+fn pipeReady(handle: i64, millis: i64): bool = {
+	val started = Instant::now()
+	while true {
+		var available: u32 = 0
+		// A pipe whose writer is gone answers 0: its end is there to be read.
+		if libc::PeekNamedPipe(handle, null, 0, null, &var available, null) == 0 || available > 0 {
+			return true
+		}
+		if leftOf(millis, &started) == 0 then
+			return false
+
+		libc::Sleep(1)
+	}
+	return false
 }

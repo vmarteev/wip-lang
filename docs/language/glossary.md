@@ -107,7 +107,7 @@ writes it. [Page 7](07-references.md#references)
 and one `&var T`, where the call decides which: `board.at(0)` reads and
 `board.at(0) = 10` writes. `lend fn` writes both from one body. [Page 7](07-references.md#lend-fn-the-pair-from-one-body)
 
-**`Location`** — a place in a program: file, line, column and function.
+**`Location`** — a place in a program: file, line, column and function; plain data, kept anywhere.
 An implicit parameter of its type is filled, where nothing of its name is,
 with the place of the call, so a function knows where it was called from;
 `panic(message, at: place)` reports it. [Page 3](03-functions.md#the-callers-place)
@@ -138,6 +138,7 @@ value: it is given, not copied. `move` is written only where a `match`,
 | `own [1, 2, 3]` | a list on the heap, `own<[T]>`, where nothing expects a `Vec` or a buffer |
 | `own for x in xs { yield … }` | the list a loop makes, made now, a buffer rather than a `Vec` |
 | `own (x) => …` | a closure that owns what it captures |
+| `(x) => …` where an owned closure is expected | one that captures nothing, owned as it is written ([page 3](03-functions.md#functions-as-values)) |
 | `for x in own leaves(…)` | a generator kept in a box, where a generator walks one of its own kind |
 
 **place** — what can be named, lent and written: a variable, a field, an

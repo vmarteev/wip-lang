@@ -96,20 +96,26 @@ if ($hash -and $day) {
 	Remove-Item $commit
 }
 
-# A compiler built by `$with` into `$dir`, laid out as an installed one,
-# its home the checkout's library and tools, as junctions.
+# `$dir` laid out as an installed compiler is, its home the checkout's
+# library and tools, as junctions.
 $env:WIP_HOME = (Get-Location).Path
-function Built($with, $dir) {
+function LaidOut($dir) {
 	New-Item -ItemType Directory -Force "$dir\bin" | Out-Null
 	foreach ($part in 'std', 'tools') {
 		if (Test-Path "$dir\$part") { (Get-Item "$dir\$part").Delete() }
 		New-Item -ItemType Junction -Path "$dir\$part" -Target (Resolve-Path $part) | Out-Null
 	}
+}
+# A compiler built by `$with` into `$dir`, laid out as an installed one.
+function Built($with, $dir) {
+	LaidOut $dir
 	Run $with @('build', '--release', 'compiler\main.wip', '-o', "$dir\bin\wip.exe")
 }
 Built "$work\A\bin\wip.exe" "$work\B"
 Say 'stage B, built by A'
-Built "$work\B\bin\wip.exe" $Out
+# C is built beside the others, and put in `-Out` only once it has passed,
+# so that `-Kept` never keeps one that failed.
+Built "$work\B\bin\wip.exe" "$work\C"
 Say 'stage C, built by B'
 
 # B and C write the same bitcode for the compiler, every part of it.
@@ -118,7 +124,7 @@ foreach ($stage in 'B', 'C') {
 	New-Item -ItemType Directory -Force "$work\$stage-bc" | Out-Null
 }
 Run "$work\B\bin\wip.exe" @('build', '--release', '--emit', 'llvm-bc', 'compiler\main.wip', '-o', "$work\B-bc\wip.bc")
-Run "$Out\bin\wip.exe" @('build', '--release', '--emit', 'llvm-bc', 'compiler\main.wip', '-o', "$work\C-bc\wip.bc")
+Run "$work\C\bin\wip.exe" @('build', '--release', '--emit', 'llvm-bc', 'compiler\main.wip', '-o', "$work\C-bc\wip.bc")
 foreach ($part in Get-ChildItem "$work\B-bc") {
 	$other = Join-Path "$work\C-bc" $part.Name
 	if (-not (Test-Path $other) -or (Get-FileHash $part.FullName).Hash -ne (Get-FileHash $other).Hash) {
@@ -129,4 +135,8 @@ if ((Get-ChildItem "$work\C-bc").Count -ne (Get-ChildItem "$work\B-bc").Count) {
 	throw "stages B and C write the compiler in different parts"
 }
 Say 'B and C write the same bitcode'
+LaidOut $Out
+foreach ($file in 'wip.exe', 'wip.pdb') {
+	if (Test-Path "$work\C\bin\$file") { Move-Item -Force "$work\C\bin\$file" "$Out\bin\$file" }
+}
 "wip is $Out\bin\wip.exe: $(& "$Out\bin\wip.exe" --version)"

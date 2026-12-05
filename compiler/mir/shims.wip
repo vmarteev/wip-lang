@@ -109,21 +109,18 @@ pub fn writeShims(program: &Program, interner: &Interner, needed: &Set<FnId>): O
 	if !typedefs.isEmpty() then
 		out.push("\n")
 
-	// Every C layout the program declares, in the order they were written,
-	// since one may hold another.
-	for def in program.structs {
-		// A struct the header declares is C's, written once, by C. Wip writes
-		// only the layouts it was told and no header claims.
-		if !def.isExtern || def.header.isSome() then
-			continue
+	// Every C layout the program declares, each after those it holds. A
+	// struct the header declares is C's, written once, by C. Wip writes only
+	// the layouts it was told and no header claims.
+	val told: Vec<StructId> = [
+		for id in program.structs.ids() do
+			if program.structs[id].isExtern && program.structs[id].header.isNone() then
+				yield id
+	]
+	for id in layoutsInOrder(&program, &told) do
+		if program.structs[id].isExtern && program.structs[id].header.isNone() then
+			out.push(layoutDefinition(&program, &interner, id))
 
-		val keyword = if def.isUnion then "union" else "struct"
-		out.push("\(keyword) \(interner.resolve(def.name)) {\n")
-		for field in def.fields do
-			out.push("    \(declaration(&program, &interner, field.ty, interner.resolve(field.name)));\n")
-
-		out.push("};\n\n")
-	}
 	// A variable C owns is declared once, however many accessors read it, and
 	// not at all when a header has declared it already.
 	for global in program.globals.ids() {
@@ -258,6 +255,63 @@ fn declaration(
 	_ => declarator(cType(&program, &interner, ty), name)
 }
 
+/// The C definition of an `extern struct` or union: its fields, and the
+/// layout `@packed` and `@align` give it, which C is told so that it lays the
+/// value out as Wip does.
+fn layoutDefinition(program: &Program, interner: &Interner, id: StructId): String = {
+	val def = &program.structs[id]
+	val keyword = if def.isUnion then "union" else "struct"
+	var attributes: Vec<String> = Vec()
+	if def.packed then
+		attributes.push("packed")
+
+	if def.align is .Some(n) then
+		attributes.push("aligned(\(n))")
+
+	val marked = if attributes.isEmpty() then String() else attribute(attributes.join(", "))
+	var out = String::of("\(keyword)\(marked) \(interner.resolve(def.name)) {\n")
+	for field in def.fields {
+		val aligned = match field.align {
+			.Some(n) => attribute("aligned(\(n))")
+			.None => String()
+		}
+		val declared = declaration(&program, &interner, field.ty, interner.resolve(field.name))
+		out.push("    \(declared)\(aligned);\n")
+	}
+	out.push("};\n\n")
+	return out
+}
+
+fn attribute(what: str): String = " __attribute__((\(what)))"
+
+/// The structs `roots` are and hold by value, through fields and arrays,
+/// each once and after the ones it holds: the order C reads their
+/// definitions in.
+fn layoutsInOrder(program: &Program, roots: &[StructId]): Vec<StructId> = {
+	var order: Vec<StructId> = Vec()
+	for id in roots do
+		placeLayout(&program, id, &var order)
+
+	return order
+}
+
+/// `id` in `order`, after the structs it holds. A struct cannot hold itself
+/// by value, so this ends.
+fn placeLayout(program: &Program, id: StructId, order: &var Vec<StructId>) = {
+	if order.contains(&id) then
+		return
+
+	for field in program.structs[id].fields {
+		var ty = field.ty
+		while program.types.kind(ty) is .Array(elem, ..) do
+			ty = elem
+
+		if program.types.kind(ty) is .Struct(id: held, ..) then
+			placeLayout(&program, held, &var order)
+	}
+	order.push(id)
+}
+
 /// A declaration of `name` with type `ty`, which for a pointer puts the star
 /// where C wants it.
 fn declarator(ty: str, name: str): String =
@@ -312,7 +366,7 @@ fn cType(program: &Program, interner: &Interner, ty: Ty): String = match program
 /// The name of a C function pointer type, and the `typedef` that declares it:
 /// named for what it takes and answers, so the same type has one name.
 fn functionTypedef(program: &Program, interner: &Interner, ty: Ty): (String, String) = {
-	val .Fn(params, ret) = program.types.kind(ty) else panic("a function type")
+	val .Fn(params, ret, ..) = program.types.kind(ty) else panic("a function type")
 	val answer = if ret == UNIT then String::of("void") else cType(&program, &interner, ret)
 	val taken: Vec<String> = [
 		for param in program.types.list(params) do
@@ -347,7 +401,7 @@ fn functionTypedefs(program: &Program, interner: &Interner, given: Ty, out: &var
 		)
 		_ => given
 	}
-	val .Fn(params, ret) = program.types.kind(ty) else return
+	val .Fn(params, ret, ..) = program.types.kind(ty) else return
 	for param in program.types.list(params) do
 		functionTypedefs(&program, &interner, param, &var out)
 
@@ -396,8 +450,8 @@ pub fn writeHeader(program: &Program, interner: &Interner, guard: str): String =
 
 	out.push("#ifndef \(guard)\n#define \(guard)\n\n")
 	out.push("#include <stdbool.h>\n#include <stdint.h>\n\n")
-	// The structs the signatures name. A struct that crosses the boundary is
-	// C's layout, so its fields are written out.
+	// The structs the signatures name, and those they hold. A struct that
+	// crosses the boundary is C's layout, so its fields are written out.
 	var named: Vec<StructId> = Vec()
 	for id in exported {
 		val def = &program.fns[id]
@@ -414,16 +468,9 @@ pub fn writeHeader(program: &Program, interner: &Interner, guard: str): String =
 				named.push(s)
 		}
 	}
-	for id in named {
-		val def = &program.structs[id]
-		val keyword = if def.isUnion then "union" else "struct"
-		out.push("\(keyword) \(interner.resolve(def.name)) {\n")
-		for field in def.fields {
-			val ty = cType(&program, &interner, field.ty)
-			out.push("    \(declarator(ty, interner.resolve(field.name)));\n")
-		}
-		out.push("};\n\n")
-	}
+	for id in layoutsInOrder(&program, &named) do
+		out.push(layoutDefinition(&program, &interner, id))
+
 	for id in exported {
 		val def = &program.fns[id]
 		val ret = cType(&program, &interner, def.ret)

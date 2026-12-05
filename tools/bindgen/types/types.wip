@@ -42,7 +42,9 @@ extend Ty {
 
 	/// How Wip writes it.
 	pub fn text(): String = match self {
-		.Named(name) | .Tag(name) | .Mapped(name) => name.clone()
+		.Named(name) | .Mapped(name) => name.clone()
+		// A struct is declared under the name Wip may write, and named so.
+		.Tag(name) => wipName(name)
 		.Pointer(target) => "ptr<\(target.text())>"
 		.Ref(target) => "&\(target.text())"
 		.Array(element, length) => "[\(element.text()); \(length)]"
@@ -65,10 +67,11 @@ extend Ty {
 	}
 }
 
-/// The type a field or a variable of C's is: a function pointer, which C
-/// may leave null there, as an `Option` of it; any other
-/// type as it is.
-pub fn stored(ty: Ty): Ty = match ty {
+/// The type of what C holds or hands over, a field, a variable or a
+/// function's result: a function pointer, which C may leave or answer
+/// null there, as an `Option` of it; any other type as it is. A
+/// parameter's is not one, since a Wip program always passes a function.
+pub fn nullable(ty: Ty): Ty = match ty {
 	.Function(..) => .Nullable(own (ty))
 	_ => ty
 }
@@ -81,11 +84,10 @@ pub struct Constant {
 	pub var value: String
 }
 
-/// An enumerator of a C enum, of the type C gives it: a `c_int`, or a
-/// `c_uint` where an enumerator is past an `int`.
+/// An enumerator of a C enum, of the integer type C stores the enum as.
 pub fn enumerator(
 	name: str,
-	value: i64,
+	value: i128,
 	ty: str,
 ): Constant = Constant(name:, ty:, value: "\(value)")
 
@@ -151,9 +153,12 @@ pub enum Where {
 pub struct Known {
 	pub var records: Set<String> = Set()
 	pub var aliases: Map<String, String> = Map()
-	/// The enums the header names, `enum Color` and a `typedef` of one:
-	/// C's integers, whose enumerators the binding writes as constants.
-	pub var enums: Set<String> = Set()
+	/// The enums the header names, `enum Color` and a `typedef` of one,
+	/// each with the integer type C stores it as: the type it was declared
+	/// with, `enum Small : unsigned char`, or else the one its enumerators
+	/// need, which is wider than an `int` where one is past it. The
+	/// binding writes its enumerators as constants of that type.
+	pub var enums: Map<String, String> = Map()
 	/// The structs the binding leaves out, which what uses them is too.
 	pub var left: Set<String> = Set()
 	/// The C structs declared as Wip types that exist already, `--type`:
@@ -308,10 +313,10 @@ fn atDepth(text: str, position: Where, known: &Known, depth: i64): Option<Ty> = 
 	// struct, a pointer to one, or a function pointer, which is none of
 	// Wip's business yet. A header may give a name a
 	// name, and ten steps is more than any of them takes.
-	// A C enum is an `int`, whose values the binding writes as `c_int`
-	// constants.
-	if known.enums.contains(tag) then
-		return .Named("c_int")
+	// A C enum is the integer it is stored as, which its enumerators are
+	// written as too.
+	if known.enums.get(tag) is .Some(stored) then
+		return .Named(stored.clone())
 
 	if depth < 10 && known.writtenAs(tag) is .Some(target) then
 		return atDepth(target, position, &known, depth + 1)
@@ -457,24 +462,40 @@ pub fn constant(name: str, value: str): Option<Constant> = {
 	while digits.len() > 0 && digits[0] == b'+' do
 		digits = digits[1..digits.len()]
 
-	val hex = digits.stripPrefix("0x").or(digits.stripPrefix("0X"))
+	val negative = digits.startsWith("-")
+	if negative then
+		digits = digits[1..digits.len()]
 
-	val number = match hex {
-		.Some(hex) => hex.toInt(radix: 16)
-		.None => digits.toInt()
+	// C's radix is said by how the digits begin: `0x` is hexadecimal, `0b`
+	// binary, and a `0` before more digits octal, so `0755` is 493.
+	val (body, radix) =
+		if digits.stripPrefix("0x").or(digits.stripPrefix("0X")) is .Some(hex) then (hex, 16)
+		else if digits.stripPrefix("0b").or(digits.stripPrefix("0B")) is .Some(binary) then
+			(binary, 2)
+		else if digits.len() > 1 && digits[0] == b'0' then (digits[1..digits.len()], 8)
+		else (digits, 10)
+
+	// Digits alone: what else is there is an expression, left to clang.
+	if body.isEmpty() ||
+		body.items().any((byte) => byte !is b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F') {
+		return .None
 	}
 
-	val .Ok(number) = number else return .None
+	val .Ok(magnitude) = body.toInt(radix:) else return .None
 
+	val number = if negative then -magnitude else magnitude
 	return Constant(name:, ty: "i64", value: "\(number)")
 }
 
 /// C's escapes, as Wip writes them. The two agree about `\n`, `\t`, `\r`,
 /// `\\`, `\"` and `\'`; C also has `\xNN`, `\NNN` in octal, and the
 /// control characters `\a`, `\b`, `\f`, `\v` and `\e`, each of which Wip
-/// writes as the code point it is: `\u{1b}`.
-/// Nothing where the escape is one this does not know, so that a
-/// constant is left out rather than written wrongly.
+/// writes as the character it is: `\u{1b}`. In C, `\x` and octal give a
+/// byte, not a character, so one of 0x80 or more is a byte of the string's
+/// UTF-8, `"\xc3\xa9"` is `é`, and is written as the character its bytes
+/// make. Nothing where the escape is one this does not know, where it is
+/// more than a byte, or where the bytes are not UTF-8, which a Wip string
+/// holds, so that a constant is left out rather than written wrongly.
 pub fn wipEscapes(text: str): Option<String> = {
 	var out = String()
 	var i = 0
@@ -482,6 +503,11 @@ pub fn wipEscapes(text: str): Option<String> = {
 	while i < text.len() {
 		val byte = text[i]
 		i += 1
+
+		// A `"` not escaped ends a string, so what follows is another: `"abc"
+		// "def"`, which C joins, and clang is asked to.
+		if byte == b'"' then
+			return .None
 
 		if byte != b'\\' {
 			out.pushByte(byte)
@@ -513,10 +539,8 @@ pub fn wipEscapes(text: str): Option<String> = {
 
 				val .Ok(code) = text[start..i].toInt(radix: 16) else return .None
 
-				if code > 0xFFFFFFFF then
+				if !pushEscaped(&var out, code) then
 					return .None
-
-				out.push("\\u{\(hex(code))}")
 			}
 			// The control characters C names, and octal.
 			b'a' => out.push("\\u{7}")
@@ -533,17 +557,36 @@ pub fn wipEscapes(text: str): Option<String> = {
 
 				val .Ok(code) = text[start..i].toInt(radix: 8) else return .None
 
-				out.push("\\u{\(hex(code))}")
+				if !pushEscaped(&var out, code) then
+					return .None
 			}
 			_ => return .None
 		}
 	}
 
+	if !out.isValidUtf8() then
+		return .None
+
 	return out
 }
 
+/// The byte `code` an `\x` or an octal escape gives, written: a character
+/// of ASCII as Wip's escape of it, and one of 0x80 or more as the byte
+/// itself, a part of a character's UTF-8. Whether it is more than a byte.
+fn pushEscaped(out: &var String, code: i64): bool = {
+	if code > 0xFF then
+		return false
+
+	if code < 0x80 then
+		out.push("\\u{\(hex(code))}")
+	else
+		out.pushByte(code as u8)
+
+	return true
+}
+
 /// `value` in lowercase hexadecimal, as `\u{…}` writes a code point.
-fn hex(value: i64): String = {
+pub fn hex(value: i64): String = {
 	if value == 0 then
 		return "0"
 

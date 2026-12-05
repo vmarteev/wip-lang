@@ -4,16 +4,29 @@
 // values themselves: which locals hold what a parameter that may hold a view
 // was given — a `str`, a reference, a view, or a value of a type parameter,
 // which one instance makes a `str` — and whether one is stored in a `&var`
-// parameter's place, by a call that keeps it there or by an assignment
-// through the parameter.
+// parameter's place, by a call that keeps it there, by an assignment through
+// the parameter, or by a closure made in the body that stores there what
+// else it captured. A closure's body is a function of its own, checked as
+// one: what it stores of its captures in its captures is found there, in
+// the same way, and the body that makes it is held to that.
 
-import std::collections::{Map, Set}
-import hir::{ExprId, LocalId, Ty}
+import std::collections::{Map, Set, SortedSet}
+import hir::{ExprId, FnId, LocalId, Ty}
+import syntax::{Diagnostic, STR_OUTLIVES_ITS_ROOT}
+
+/// A source of what a value may hold: a parameter, by its local's number,
+/// or, in a closure's body, what it captured, by its environment's field.
+type Source = i64
 
 extend Checker {
 	/// Reports each value that may hold a view, stored in a `&var` parameter,
-	/// that holds a parameter `keeps` does not name.
+	/// that holds a parameter `keeps` does not name. In a closure's body
+	/// checked for what it stores, records each capture stored in another.
 	var fn checkGenericKeeps() = {
+		if self.suppose.stores {
+			self.collectStores()
+			return
+		}
 		val candidates: Vec<LocalId> = [for p in self.body.params {
 			val ty = self.body.locals[p].ty
 			if !self.isVarRef(ty) && self.mayHoldView(ty) && !self.keeps.contains(&p) then
@@ -22,10 +35,55 @@ extend Checker {
 		if candidates.isEmpty() || self.varParams.isEmpty() then
 			return
 
-		val holds = self.holders(&candidates)
+		val holds = self.holdersOf(&candidates)
 		// Each parameter is reported once, where it is first stored: one
 		// `keeps` answers every place.
 		var reported: Set<LocalId> = Set()
+		for (value, into) in self.stores() do
+			if self.varParamRoot(into) is .Some(param) then
+				self.checkStored(value, param, &holds, &var reported)
+	}
+
+	/// In a closure's body, each of its captures that it stores in another:
+	/// the first's field and the second's, in `stored`, with whether what
+	/// is stored refers into the place the first captured, rather than
+	/// being, or borrowing what, the value there borrows.
+	var fn collectStores() = {
+		val .Some(env) = self.envParam() else return
+		val holds = self.holders(Map(), env, false)
+		val placeHolds = self.holders(Map(), env, true)
+		for (value, into) in self.stores() {
+			val .Some(path) = self.accessPath(into) else continue
+			val .Some(field) = capturedAt(&path, env) else continue
+			val places = self.heldBy(value, &placeHolds, env, true)
+			for source in self.heldBy(value, &holds, env, false) {
+				val stored = (source, field, places.contains(&source))
+				if source != field && !self.stored.contains(&stored) then
+					self.stored.push(stored)
+			}
+		}
+	}
+
+	/// The parameter of a closure's body that is its environment.
+	fn envParam(): Option<LocalId> = {
+		if self.body.params.isEmpty() then
+			return .None
+
+		val first = self.body.params[0]
+		var ty = self.body.locals[first].ty
+		if self.program.types.kind(ty) is .Ref(inner, ..) then
+			ty = inner
+
+		val .Struct(id, ..) = self.program.types.kind(ty) else return .None
+		return if self.program.structs[id].isEnv then first else .None
+	}
+
+	/// Each value the body stores, with the place it is stored in: what a
+	/// call keeps in a `&var` argument, what is assigned to a place that may
+	/// hold a view, and what a closure made here stores of what it captured
+	/// in what else it captured.
+	var fn stores(): Vec<(ExprId, ExprId)> = {
+		var found: Vec<(ExprId, ExprId)> = Vec()
 		val body = self.body
 		for expr in body.exprs {
 			match expr.kind {
@@ -44,26 +102,139 @@ extend Checker {
 						if !self.mayHoldView(inner) then
 							continue
 
-						val .Some(param) = self.varParamRoot(into) else continue
-						for j in keeps {
-							if j >= args.len() then
-								continue
-
-							val kept = args[j]
-							if j != i then
-								self.checkStored(kept, param, &holds, &var reported)
-						}
+						for j in keeps do
+							if j < args.len() && j != i then
+								found.push((args[j], into))
 					}
 				}
 				.Assign(place, value, op: .None, ..) => {
-					if self.mayHoldView(body.exprs[place].ty) {
-						if self.varParamRoot(place) is .Some(param) then
-							self.checkStored(value, param, &holds, &var reported)
-					}
+					if self.mayHoldView(body.exprs[place].ty) then found.push((value, place))
+				}
+				.Closure(id: lambda, env) => {
+					for (kept, place) in self.closureStores(lambda, env) do
+						found.push((kept, place))
 				}
 				_ => {}
 			}
 		}
+		return found
+	}
+
+	/// What a closure made of `lambda` with the environment `env` stores,
+	/// each time it is called, of what it captured in what else it captured:
+	/// what is stored, as the body that makes the closure has it, and the
+	/// place it is stored in, where the capture it is stored through refers.
+	/// What is stored is the capture, a reference to the place it captured,
+	/// where it refers into that place; or else the place itself, read as a
+	/// value, a view's copy, which borrows what the place does. A closure's
+	/// body is checked for that once, and only where it captures, lent for
+	/// writing, a place that may hold a view.
+	var fn closureStores(lambda: FnId, env: ExprId): Vec<(ExprId, ExprId)> = {
+		val body = self.body
+		var found: Vec<(ExprId, ExprId)> = Vec()
+		val .Struct(fields, ..) = body.exprs[env].kind else return found
+		// A named function made a closure captures nothing.
+		if fields.isEmpty() || !self.program.fns[lambda].isLambda then
+			return found
+
+		val storesIn = fields.any((field) => match self.program.types.kind(body.exprs[field].ty) {
+			.Ref(inner, kind: .Var) => self.mayHoldView(inner)
+			_ => false
+		})
+		if !storesIn then
+			return found
+
+		if !self.storedBy.contains(&lambda) {
+			val .Some(code) = self.program.fns[lambda].body else return found
+			val checked = self.checkSupposing(lambda, &code, self.signatures, Suppose(
+				stores: true,
+				hints: false,
+			))
+			self.storedBy.put(lambda, checked.stored)
+		}
+		for (kept, into, refersInto) in self.storedBy.at(&lambda) {
+			if kept >= fields.len() || into >= fields.len() then
+				continue
+
+			// What it stores in lies where the capture refers.
+			val place = match body.exprs[fields[into]].kind {
+				.Ref(place) => place
+				_ => fields[into]
+			}
+			val value = match body.exprs[fields[kept]].kind {
+				.Ref(captured) if !refersInto => captured
+				_ => fields[kept]
+			}
+			found.push((value, place))
+		}
+		return found
+	}
+
+	/// A closure made here stores, where it is called, what it captured in
+	/// what else it captured, as an assignment or a call written here would:
+	/// from where it is made, the variable it stores in borrows what was
+	/// stored, and what it stores in a reference parameter's place goes to
+	/// the caller (E0437). A place that holds no view here takes nothing, as
+	/// it takes nothing from a call written here, whatever an instance of
+	/// the closure's body could store in it. A check of a closure's body for
+	/// what it stores leaves that to the body that makes the closure.
+	var fn storedByClosure(lambda: FnId, env: ExprId, state: &var State) = {
+		if self.suppose.stores then
+			return
+
+		for (kept, place) in self.closureStores(lambda, env) {
+			val .Some(path) = self.accessPath(place) else continue
+			// A capture of a `&var` the body holds stores where it refers.
+			var ty = self.ty(place)
+			if self.program.types.kind(ty) is .Ref(inner, kind: .Var) then
+				ty = inner
+
+			if !self.borrowsAsView(ty) && !self.isLentClosure(ty) then
+				continue
+
+			val roots = self.lentRoots(kept, Lends::all(), &state)
+			if self.isRefParam(path.local) {
+				self.checkVarContentsKept(
+					path.local,
+					&roots.paths,
+					self.body.exprs[kept].span,
+					"points into `{lent}`",
+				)
+				self.checkStoredLeaving(kept, path.local, &roots)
+			} else if !roots.paths.isEmpty() then
+				addPaths(&var state.roots.atOrPut(path.local, SortedSet()), &roots.paths)
+		}
+	}
+
+	/// What a closure made here stores of `kept`, one of its captures, in
+	/// `param`'s place, which borrows `roots`, goes to the caller: it may
+	/// borrow only what a reference parameter refers to (E0437).
+	var fn checkStoredLeaving(kept: ExprId, param: LocalId, roots: &Roots) = {
+		var found: Option<Path> = .None
+		for p in roots.paths {
+			if !p.isLent() && !p.isFrame() && !self.isRefParam(p.local) {
+				found = p.clone()
+				break
+			}
+		}
+		// A closure it captured is held to where it keeps what it captured.
+		val .Some(root) = found else {
+			self.checkLeavingRoots(kept, &roots, .Param(param))
+			return
+		}
+		val name = self.rootName(&root)
+		val into = self.interner.resolve(self.body.locals[param].name)
+		val diagnostic = Diagnostic::error(
+			STR_OUTLIVES_ITS_ROOT,
+			"this closure stores in `\(into)` what borrows `\(name)`",
+			self.body.exprs[kept].span,
+			self.ownerOf(&root),
+		).withSecondary(self.body.locals[root.local].span, "`\(name)` declared here")
+			.withNote(
+				"what a closure stores in what it captured stays there once the closure has run, and what it stores through a `&var` parameter reaches the caller, so it may borrow only what a reference parameter refers to",
+			)
+			.withHelp("store a value that owns its data, as a `String` owns its bytes")
+		self.report(diagnostic)
 	}
 
 	/// Whether `ty` is a `&var` reference.
@@ -82,15 +253,28 @@ extend Checker {
 		return if local.kind == .Param && self.isVarRef(local.ty) then path.local else .None
 	}
 
-	/// For each local, the candidate parameters whose values it may hold:
-	/// what it is bound or assigned from, until nothing grows.
-	fn holders(candidates: &[LocalId]): Map<LocalId, Set<LocalId>> = {
-		var holds: Map<LocalId, Set<LocalId>> = Map()
-		for p in candidates {
-			var itself: Set<LocalId> = Set()
-			itself.add(p)
-			holds.put(p, itself)
+	/// For each local, which of `locals` it may hold the values of: each is
+	/// a source, by its number.
+	fn holdersOf(locals: &[LocalId]): Map<LocalId, Set<Source>> = {
+		var seeds: Map<LocalId, Set<Source>> = Map()
+		for local in locals {
+			var itself: Set<Source> = Set()
+			itself.add(local.index())
+			seeds.put(local, itself)
 		}
+		return self.holders(seeds, .None, false)
+	}
+
+	/// For each local, the sources whose values it may hold, from what
+	/// `seeds` say: what it is bound or assigned from, until nothing grows.
+	/// `env` is a closure body's environment, whose captures are sources.
+	/// With `places`, the sources whose places it may refer into instead.
+	fn holders(
+		seeds: Map<LocalId, Set<Source>>,
+		env: Option<LocalId>,
+		places: bool,
+	): Map<LocalId, Set<Source>> = {
+		var holds = seeds
 		val body = self.body
 		while true {
 			var grew = false
@@ -111,7 +295,7 @@ extend Checker {
 					}
 					_ => continue
 				}
-				val held = self.heldBy(from, &holds)
+				val held = self.heldBy(from, &holds, env, places)
 				if give(&var holds, &to, &held) then
 					grew = true
 			}
@@ -119,14 +303,14 @@ extend Checker {
 				match expr.kind {
 					.Assign(place, value, ..) => {
 						if body.exprs[place].kind is .Local(local) {
-							val held = self.heldBy(value, &holds)
+							val held = self.heldBy(value, &holds, env, places)
 							val assigned = Vec::of([local])
 							if give(&var holds, &assigned, &held) then
 								grew = true
 						}
 					}
 					.Match(scrutinee, arms) => {
-						val held = self.heldBy(scrutinee, &holds)
+						val held = self.heldBy(scrutinee, &holds, env, places)
 						for arm in arms {
 							var locals: Vec<LocalId> = Vec()
 							arm.pattern.locals(&var locals)
@@ -137,7 +321,7 @@ extend Checker {
 					.Is(scrutinee, pattern) => {
 						var locals: Vec<LocalId> = Vec()
 						pattern.locals(&var locals)
-						val held = self.heldBy(scrutinee, &holds)
+						val held = self.heldBy(scrutinee, &holds, env, places)
 						if give(&var holds, &locals, &held) then
 							grew = true
 					}
@@ -150,11 +334,19 @@ extend Checker {
 		return holds
 	}
 
-	/// The candidate parameters whose values the expression may hold: those
-	/// of every local it reads.
-	fn heldBy(id: ExprId, holds: &Map<LocalId, Set<LocalId>>): Set<LocalId> = {
+	/// The sources whose values the expression may hold: those of every
+	/// local it reads, and, in a closure's body whose environment is `env`,
+	/// every capture. With `places`, the sources whose places it may refer
+	/// into: a capture lent by `&` or sliced, not one read as a value, and
+	/// those that `holds` says the locals it reads refer into.
+	fn heldBy(
+		id: ExprId,
+		holds: &Map<LocalId, Set<Source>>,
+		env: Option<LocalId>,
+		places: bool,
+	): Set<Source> = {
 		val body = self.body
-		var found: Set<LocalId> = Set()
+		var found: Set<Source> = Set()
 		var stack = Vec::of([id])
 		while stack.pop() is .Some(e) {
 			// A value that can hold no view carries nothing of a parameter:
@@ -164,30 +356,60 @@ extend Checker {
 
 			val kind = &body.exprs[e].kind
 			if kind is .Local(local) {
-				if holds.get(&local) is .Some(params) {
-					for p in params do
+				if holds.get(&local) is .Some(sources) {
+					for p in sources do
 						found.add(p)
+				}
+			}
+			// What the closure captured, read from its environment.
+			if env is .Some(captures) && kind is .Field(..) {
+				val captured = match self.accessPath(e) {
+					.Some(path) => capturedAt(&path, captures)
+					.None => Option::None
+				}
+				if captured is .Some(field) {
+					// A capture read as a value refers into no place.
+					if !places then
+						found.add(field)
+
+					continue
 				}
 			}
 			// A reference to a place behind a reference borrows what that
 			// reference borrows, whatever the place's own type: `&thing.name`
 			// of a `thing: &Thing` holds `thing`, and so does the receiver a
-			// method of `thing` is lent.
-			if kind is .Ref(inner) && self.accessPath(inner) is .Some(path) && throughDeref(&path) {
-				if holds.get(&path.local) is .Some(params) {
-					for p in params do
+			// method of `thing` is lent; and so does a slice of it.
+			val lent = match kind {
+				.Ref(inner) | .LendPair(inner) | .SubSlice(base: inner, ..) => Option::Some(inner)
+				_ => .None
+			}
+			if lent is .Some(inner) &&
+				self.accessPath(inner) is .Some(path) &&
+				throughDeref(&path) {
+				if holds.get(&path.local) is .Some(sources) {
+					for p in sources do
 						found.add(p)
 				}
+				if env is .Some(captures) && capturedAt(&path, captures) is .Some(field) then
+					found.add(field)
 			}
 			// What a call answers holds of its arguments what its signature
 			// lends it, as the borrow tracking takes it: `arena.remove(handle)`
 			// answers what the arena held, and nothing of the handle.
 			if kind is .Call(callee, args, ..) {
 				val signature = &self.signatures[callee.index()]
-				for (i, arg) in args.indexed() do
-					if i >= signature.len() || !signature[i].isNothing() then
-						stack.push(arg)
+				for (i, arg) in args.indexed() {
+					val lends = if i < signature.len() then signature[i] else Lends::all()
+					if lends.isNothing() then
+						continue
 
+					// What an argument lent by `&` lends of what its place
+					// holds alone is that value's.
+					match body.exprs[arg].kind {
+						.Ref(inner) if places && !lends.place => stack.push(inner)
+						_ => stack.push(arg)
+					}
+				}
 				continue
 			}
 			for child in kind.children() do
@@ -221,22 +443,22 @@ extend Checker {
 	var fn checkStored(
 		value: ExprId,
 		param: LocalId,
-		holds: &Map<LocalId, Set<LocalId>>,
+		holds: &Map<LocalId, Set<Source>>,
 		reported: &var Set<LocalId>,
 	) = {
 		if !self.mayHoldView(self.body.exprs[value].ty) then
 			return
 
-		var held: Vec<LocalId> = [
-			for p in self.heldBy(value, &holds) do
-				if p != param then
+		var held: Vec<Source> = [
+			for p in self.heldBy(value, &holds, .None, false) do
+				if p != param.index() then
 					yield p
 		]
 		held.sort()
 		if held.isEmpty() then
 			return
 
-		val kept = held[0]
+		val kept = LocalId::of(held[0])
 		if !reported.add(kept) then
 			return
 
@@ -251,9 +473,19 @@ fn throughDeref(path: &Path): bool = {
 	return path.projs.any((proj) => proj is .Deref)
 }
 
-/// Gives each of `to` the parameters of `from`, and says whether any of them
+/// The field of a closure's environment, `env`, that `path` lies in: what
+/// the closure captured, or what that refers to.
+fn capturedAt(path: &Path, env: LocalId): Option<Source> = {
+	if path.local != env || path.projs.len() < 2 || path.projs[0] != .Deref then
+		return .None
+
+	val .Field(index) = path.projs[1] else return .None
+	return index as i64
+}
+
+/// Gives each of `to` the sources of `from`, and says whether any of them
 /// grew.
-fn give(holds: &var Map<LocalId, Set<LocalId>>, to: &[LocalId], from: &Set<LocalId>): bool = {
+fn give(holds: &var Map<LocalId, Set<Source>>, to: &[LocalId], from: &Set<Source>): bool = {
 	var grew = false
 	for local in to {
 		if !holds.contains(&local) then

@@ -62,6 +62,7 @@ extend Lowerer {
 					extensions: Vec(),
 					module: self.current as u32,
 					isPub: decl.isPub,
+					isPackage: decl.isPackage,
 					span: decl.name.span,
 				),
 			)
@@ -83,50 +84,60 @@ extend Lowerer {
 		return interfaces
 	}
 
-	/// A type of the prelude, which every file sees without an import.
+	/// The prelude, where it is not the module being lowered, whose items
+	/// another module sees as it sees any module's: its `pub` ones in every
+	/// file, its `package` ones in the standard library's, which is its
+	/// package, and its private ones nowhere else.
+	fn otherPrelude(): Option<i64> = {
+		val prelude = self.prelude?
+		return if prelude == self.current then .None else prelude
+	}
+
+	/// A type of the prelude that this module sees without an import.
 	fn preludeType(name: Symbol): Option<TypeDef> = {
-		val prelude = self.prelude?
-		if prelude == self.current then
-			return .None
-
-		return match self.modules[prelude].types.get(&name) {
-			.Some((def, _)) => def
-			.None => .None
+		val prelude = self.otherPrelude()?
+		val (def, _) = self.modules[prelude].types.get(&name)?
+		return match def {
+			.Struct(id) => if self.visible(
+				prelude,
+				self.program.structs[id].isPub,
+				self.program.structs[id].isPackage,
+			) {
+				def
+			} else {
+				.None
+			}
+			.Enum(id) => if self.visible(
+				prelude,
+				self.program.enums[id].isPub,
+				self.program.enums[id].isPackage,
+			) {
+				def
+			} else {
+				.None
+			}
+			.Builtin(..) => def
 		}
 	}
 
-	/// The prelude, when it holds a type of this name and is not the module
-	/// being lowered.
-	fn preludeModule(name: Symbol): Option<i64> = {
-		val prelude = self.prelude?
-		if prelude == self.current then
-			return .None
+	/// The prelude, when it holds a type of this name that this module sees.
+	fn preludeModule(name: Symbol): Option<i64> =
+		if self.preludeType(name).isSome() then self.otherPrelude() else .None
 
-		return if self.modules[prelude].types.contains(&name) then prelude else .None
-	}
-
-	/// A function of the prelude.
+	/// A function of the prelude that this module sees.
 	fn preludeFn(name: Symbol): Option<FnId> = {
-		val prelude = self.prelude?
-		if prelude == self.current then
-			return .None
-
-		return match self.modules[prelude].fns.get(&name) {
-			.Some(id) => id
-			.None => .None
-		}
+		val prelude = self.otherPrelude()?
+		val id = self.modules[prelude].fns.get(&name)?
+		val f = &self.program.fns[id]
+		return if self.visible(prelude, f.isPub, f.isPackage) then id else .None
 	}
 
-	/// A constant of the prelude, which every file sees.
+	/// A constant of the prelude that this module sees.
 	fn preludeConst(name: Symbol): Option<ConstId> = {
-		val prelude = self.prelude?
-		if prelude == self.current then
-			return .None
-
-		return match self.modules[prelude].consts.get(&name) {
-			.Some(id) => id
-			.None => .None
-		}
+		val prelude = self.otherPrelude()?
+		val id = self.modules[prelude].consts.get(&name)?
+		val konst = &self.program.consts[id]
+		return if self.visible(prelude, konst.isPub, konst.isPackage) then id else .None
 	}
 
 	/// Reports a type a module declares as one of the prelude's tuples,
@@ -186,9 +197,13 @@ extend Lowerer {
 			return .None
 
 		// An interface of the prelude, which every file sees without an import.
-		if self.prelude is .Some(prelude) &&
-			prelude != self.current &&
-			self.modules[prelude].interfaces.get(&name.sym) is .Some((id, _)) {
+		if self.otherPrelude() is .Some(prelude) &&
+			self.modules[prelude].interfaces.get(&name.sym) is .Some((id, _)) &&
+			self.visible(
+				prelude,
+				self.program.interfaces[id].isPub,
+				self.program.interfaces[id].isPackage,
+			) {
 			return id
 		}
 		return .None
@@ -217,8 +232,13 @@ extend Lowerer {
 		}
 		match self.modules[index].interfaces.get(&item.sym) {
 			.Some((id, _)) => {
-				if self.visible(index, self.program.interfaces[id].isPub) then
+				if self.visible(
+					index,
+					self.program.interfaces[id].isPub,
+					self.program.interfaces[id].isPackage,
+				) {
 					return .Found(id)
+				}
 
 				self.privateItem(index, "interface", item)
 				return .Reported
@@ -229,9 +249,11 @@ extend Lowerer {
 		val path = self.modules[index].path.clone()
 		var candidates: Vec<str> = Vec()
 		val interfaces = &self.modules[index].interfaces
-		for i in 0..interfaces.len() do
-			if self.visible(index, self.program.interfaces[interfaces.valueAt(i).0].isPub) then
+		for i in 0..interfaces.len() {
+			val listed = &self.program.interfaces[interfaces.valueAt(i).0]
+			if self.visible(index, listed.isPub, listed.isPackage) then
 				candidates.push(self.text(interfaces.keyAt(i)))
+		}
 
 		var diagnostic = Diagnostic::error(
 			UNKNOWN_INTERFACE,
@@ -260,7 +282,15 @@ extend Lowerer {
 		segments.push(name)
 		val .Item(module: index, name: item) = self.resolvePathQuietly(&segments) else return .None
 		val .Some((id, _)) = self.modules[index].interfaces.get(&item.sym) else return .None
-		return if self.visible(index, self.program.interfaces[id].isPub) then id else .None
+		return if self.visible(
+			index,
+			self.program.interfaces[id].isPub,
+			self.program.interfaces[id].isPackage,
+		) {
+			id
+		} else {
+			.None
+		}
 	}
 
 	/// Whether a constraint is `copy`, which no path names.
@@ -276,11 +306,32 @@ extend Lowerer {
 		for (decl, id) in interfaces {
 			var methods: Vec<InterfaceMethodDef> = Vec()
 			var seen: Map<Symbol, (Span, FnId)> = Map()
+			// A method's type parameters are `Self`, then the interface's own,
+			// each one place later than in the interface: so are those its
+			// constraints name, `A` of `B: Maker<A>`.
+			val generics = self.program.interfaces[id].generics.clone()
+			val later: Vec<Ty> = [
+				for (index, g) in generics.indexed() do
+					yield self.intern(
+						.Param(TyParam(index: index as u32 + 1, name: g.name, copy: g.copy)),
+					)
+			]
+			var shifted: Vec<GenericParamDef> = Vec()
+			for g in generics {
+				var moved = g.clone()
+				moved.interfaces = [
+					for c in g.interfaces do
+						yield Constraint(
+							interfaceId: c.interfaceId,
+							args: self.program.types.substList(c.args, &later),
+						)
+				]
+				shifted.push(moved)
+			}
 			for method in decl.methods {
 				val (receiver, keyword) = method.receiver
-				// A method's type parameters are `Self`, then the interface's own.
 				var typeParams = Vec::of([self.selfParam(id, method.sig.name.span)])
-				for g in self.program.interfaces[id].generics do
+				for g in shifted do
 					typeParams.push(g.clone())
 
 				val member = Member(
@@ -292,7 +343,14 @@ extend Lowerer {
 					lent: false,
 				)
 				val none: Vec<ast::Annotation> = Vec()
-				val fnId = self.declareFn(&method.sig, &none, false, decl.isPub, member)
+				val fnId = self.declareFn(
+					&method.sig,
+					&none,
+					false,
+					decl.isPub,
+					decl.isPackage,
+					member,
+				)
 				// Two methods of one name are a lending pair, here as on a type:
 				// one reads and one writes.
 				match seen.get(&method.sig.name.sym) {
@@ -449,6 +507,7 @@ extend Lowerer {
 		var typeParams = Vec::of([selfParam])
 		typeParams.append(params)
 		val isPub = self.program.interfaces[id].isPub
+		val isPackage = self.program.interfaces[id].isPackage
 		var seen: Map<Symbol, Span> = Map()
 		for method in block.methods {
 			val .Some((receiver, keyword)) = method.receiver else continue
@@ -506,7 +565,14 @@ extend Lowerer {
 				overloaded: false,
 				lent: false,
 			)
-			val fnId = self.declareFn(&method.sig, &method.annotations, false, isPub, member)
+			val fnId = self.declareFn(
+				&method.sig,
+				&method.annotations,
+				false,
+				isPub,
+				isPackage,
+				member,
+			)
 			self.noSignatureAsserts(&method.sig, "an extension's method's")
 			match method.body {
 				.Some(body) => bodies.push(BodyWork(body:, id: fnId, span: method.span))
@@ -694,6 +760,7 @@ extend Lowerer {
 		}
 		val declaredName = self.program.interfaces[id].name
 		val interfacePub = self.program.interfaces[id].isPub
+		val interfacePackage = self.program.interfaces[id].isPackage
 		val interfaceModule = self.program.interfaces[id].module as i64
 		// `extend ConfigError: From<io::IoError>`: what the interface's own
 		// type parameters are here.
@@ -717,14 +784,23 @@ extend Lowerer {
 			val arg = written[i]
 			val ty = self.typeArg(arg)
 			self.checkCopy(ty, &generics[i], self.ast.types[arg].span)
-			self.checkConstraints(ty, &generics[i], self.ast.types[arg].span)
 			argTys.push(ty)
 		}
-		self.typeParams = outer
 		// What is left out, as the interface's defaults say, with the type the
 		// block is for as `Self`: `extend Money: Add` is `Add<Money, Money>`.
 		val implementing = self.selfTyOf(owner, &typeParams)
-		val allArgs = self.interfaceDefaults(id, argTys, implementing)
+		val allArgs = self.interfaceDefaults(id, argTys.clone(), implementing)
+		// What the interface's own constraints name of its other parameters,
+		// `B: Maker<A>`, are the arguments beside it.
+		for i in 0..written.len() do
+			self.checkConstraintsIn(
+				argTys[i],
+				&generics[i],
+				self.ast.types[written[i]].span,
+				&allArgs,
+			)
+
+		self.typeParams = outer
 		// An operator a built-in type answers itself is an instruction and
 		// never calls an implementation: `extend f32: Multiply<f32, Vec2>`
 		// would never run, so it is refused where it is written. The prelude's
@@ -753,20 +829,31 @@ extend Lowerer {
 			return
 		}
 		val args = self.program.types.internList(&allArgs)
-		if !self.visible(interfaceModule, interfacePub) then
+		if !self.visible(interfaceModule, interfacePub, interfacePackage) then
 			self.privateItem(interfaceModule, "interface", interfaceName)
 
 		// One implementation per interface and type. A type an implementation
 		// decides is not part of which one it is: a second `Items<…>` for one
-		// type is a second implementation.
+		// type is a second implementation. Two whose arguments are one list
+		// for some choice of the type's parameters, `Conv<T>` and
+		// `Conv<i64>`, would both be the one for that choice, so the second
+		// is refused as well. Each block names the type's parameters by
+		// their places in the type, so one block's parameter is the other's
+		// in its place: `Holds<T>` and `Holds<Vec<T>>` are never one list,
+		// since no type is a `Vec` of itself.
 		val which = self.undecided(args, &generics)
+		val count = typeParams.len()
 		var firstSpan: Option<Span> = .None
-		for i in self.program.impls {
-			if firstSpan.isNone() &&
-				i.interfaceId == id &&
-				i.ty == owner &&
-				self.undecided(i.args, &generics) == which {
-				firstSpan = i.span
+		var same = false
+		for at in 0..self.program.impls.len() {
+			val i = &self.program.impls[at]
+			if firstSpan.isNone() && i.interfaceId == id && i.ty == owner {
+				val span = i.span
+				val earlier = self.undecided(i.args, &generics)
+				if self.program.types.unifiable(&which, &earlier, count) {
+					firstSpan = span
+					same = earlier == which
+				}
 			}
 		}
 		val nameSpan = block.path[block.path.len() - 1].span
@@ -794,9 +881,14 @@ extend Lowerer {
 						"`@derive(\(text))` implements it again",
 						"`@derive(\(text))` writes an implementation, and this type has one: a type implements an interface once",
 					)
+				else if same then
+					(
+						"implemented again here",
+						"a type implements an interface once, so which implementation applies is never in question",
+					)
 				else (
-					"implemented again here",
-					"a type implements an interface once, so which implementation applies is never in question",
+					"implemented again here, for some of the same arguments",
+					"a type implements an interface once for each set of arguments, so which implementation applies is never in question",
 				)
 			self.report(
 				Diagnostic::error(
@@ -833,7 +925,7 @@ extend Lowerer {
 			&block.methods,
 			&var bodies,
 			overloaded,
-			interfacePub,
+			(interfacePub, interfacePackage),
 		)
 		var writtenMethods: Vec<(ast::Name, Option<FnId>)> = Vec()
 		for method in block.methods {
@@ -1081,12 +1173,9 @@ extend Lowerer {
 			return self.program.answeredThroughReferences(interfaceId) &&
 				self.implementsAny(inner, interfaceId)
 
-		if self.kind(ty) is .Param(param) {
-			if param.index >= self.typeParams.len() then
-				return false
+		if self.constraintsOf(ty) is .Some(constraints) then
+			return constraints.any((c) => c.interfaceId == interfaceId)
 
-			return self.typeParams[param.index].interfaces.any((c) => c.interfaceId == interfaceId)
-		}
 		if self.holdsItsValueElsewhere(ty) then
 			return false
 
@@ -1141,7 +1230,7 @@ extend Lowerer {
 
 		val types = &self.program.types
 		return match self.kind(ty) {
-			.Array(elem, len) => Option::Some([elem, types.find(.Count(len))?])
+			.Array(elem, len) => [elem, types.find(.Count(len))?]
 			.ArrayOf(elem, len) => [elem, types.find(.Param(len))?]
 			_ => .None
 		}
@@ -1180,11 +1269,8 @@ extend Lowerer {
 				self.implementsArgs(inner, interfaceId, &wanted)
 
 		val open = self.openArgs(ty, interfaceId, &wanted)
-		if self.kind(ty) is .Param(param) {
-			if param.index >= self.typeParams.len() then
-				return false
-
-			for c in self.typeParams[param.index].interfaces {
+		if self.constraintsOf(ty) is .Some(constraints) {
+			for c in constraints {
 				val have = self.program.types.list(c.args)
 				if c.interfaceId != interfaceId || have.len() != wanted.len() then
 					continue
@@ -1266,6 +1352,11 @@ extend Lowerer {
 
 			return [Need(param: param.index, interfaceId:, args: wanted.toVec())]
 		}
+		// A decided type meets what its interface's header promises of it,
+		// and nothing else can be said of it.
+		if self.kind(ty) is .Assoc(..) then
+			return if self.implementsArgs(ty, interfaceId, &wanted) then none else .None
+
 		if self.holdsItsValueElsewhere(ty) then
 			return .None
 
@@ -1455,6 +1546,16 @@ extend Lowerer {
 			if shown - 1 >= def.generics.len() then
 				break
 
+			// A decided type left out, `I::Item` of `I: Iterator`, is left out of
+			// the name too.
+			if def.generics[shown - 1].decided &&
+				self.kind(args[shown - 1]) is .Assoc(base, interfaceId, index) &&
+				base == subject &&
+				interfaceId == constraint.interfaceId &&
+				index as i64 == shown - 1 {
+				shown -= 1
+				continue
+			}
 			val .Ty(default) = def.generics[shown - 1].default else break
 			var known = Vec::of([subject])
 			for k in 0..shown - 1 do
@@ -1475,7 +1576,22 @@ extend Lowerer {
 		return "\(name)<\(written.join(", "))>"
 	}
 
-	/// A type argument against the interfaces its parameter requires.
+	/// Whether a constraint of `param` names type parameter `index` of its
+	/// item, whose argument must be known before the constraint is checked:
+	/// `A` of `V: Maker<A>`.
+	fn constraintNames(param: &GenericParamDef, index: u32): bool = {
+		for constraint in param.interfaces {
+			for arg in self.program.types.list(constraint.args) do
+				if self.mentions(arg, index) then
+					return true
+		}
+
+		return false
+	}
+
+	/// A type argument against the interfaces its parameter requires, where
+	/// they name no other parameter of the item, whose argument this does
+	/// not know.
 	var fn checkConstraints(ty: Ty, param: &GenericParamDef, span: Span) = {
 		val none: [Ty; 0] = []
 		self.checkConstraintsIn(ty, &param, span, &none)
@@ -1608,6 +1724,7 @@ extend Lowerer {
 		// Whether it is plain data, and so its own clone, is read from its
 		// fields' types.
 		completeType(&var self.program, ty)
+		self.knowDecided(ty)
 		if self.implementsWith(ty, constraint) then
 			return
 
@@ -1773,7 +1890,46 @@ extend Lowerer {
 			)
 			return
 		}
-		for i in 1..wanted.params.len() {
+		// A call through the interface checks only what the interface's method
+		// asks of its type parameters, so an implementation may ask no more:
+		// its `T: Ord`, where the interface's is any `T`, would be met by
+		// nothing the caller was made to show.
+		for k in 0..gotDef.generics.len() - typeParams {
+			val promised = &wanted.generics[1 + interfaceGenerics + k]
+			val asked = &gotDef.generics[typeParams + k]
+			val paramTy = all[1 + interfaceGenerics + k]
+			val param = String::of(self.text(asked.written))
+			if asked.copy && !promised.copy {
+				self.signatureMismatch(
+					method,
+					interfaceName,
+					name,
+					wanted.nameSpan,
+					"`\(param)` must be `copy`, and the interface's need not be",
+					"a call through the interface checks only what the interface asks of a type parameter, so an implementation asks no more",
+				)
+				return
+			}
+			for constraint in asked.interfaces {
+				if self.promises(&promised, constraint, args, paramTy) then
+					continue
+
+				val constraintName = self.constraintName(constraint, paramTy)
+				self.signatureMismatch(
+					method,
+					interfaceName,
+					name,
+					wanted.nameSpan,
+					"`\(param)` must implement `\(constraintName)`, and the interface does not ask it to",
+					"a call through the interface checks only what the interface asks of a type parameter, so an implementation asks no more",
+				)
+				return
+			}
+		}
+		// A receiver is the first parameter, and is `Self` in both; a `static
+		// fn` has none, so its first is compared as the others are.
+		val first = if wanted.receiver is .Some(.Static) then 0 else 1
+		for i in first..wanted.params.len() {
 			// An implicit is filled at the call by its name, which is the
 			// interface's: a call through it fills what it says.
 			val (wantImplicit, haveImplicit) = (
@@ -1878,6 +2034,45 @@ extend Lowerer {
 				label,
 			).withSecondary(declared, "declared here").withNote(note),
 		)
+	}
+
+	/// Whether an interface's method, its type parameter `promised`, promises
+	/// what an implementation's asks of the same parameter, `asked`: the
+	/// same interface with the same arguments, once `Self` and the
+	/// interface's types are read as the implementation's, or `Clone` of a
+	/// parameter that is `copy`. A type the implementation of `asked`
+	/// decides, which `asked` leaves out, is whatever the promise says.
+	var fn promises(
+		promised: &GenericParamDef,
+		asked: Constraint,
+		args: TyList,
+		param: Ty,
+	): bool = {
+		if self.program.isClone(asked.interfaceId) && promised.copy then
+			return true
+
+		val wanted = self.program.types.list(asked.args).toVec()
+		for w in promised.interfaces {
+			if w.interfaceId != asked.interfaceId then
+				continue
+
+			val have: Vec<Ty> = [
+				for arg in self.program.types.list(w.args).toVec() do
+					yield self.substSelf(arg, args)
+			]
+			if have.len() != wanted.len() then
+				continue
+
+			val open = self.openArgs(param, asked.interfaceId, &wanted)
+			var all = true
+			for k in 0..have.len() do
+				if !open[k] && have[k] != wanted[k] then
+					all = false
+
+			if all then
+				return true
+		}
+		return false
 	}
 
 	/// A type of an interface's method, with the implementing type in place

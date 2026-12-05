@@ -30,6 +30,9 @@ struct Idle {
 	wire: Wire
 }
 
+/// The headers a redirect to another host, port or scheme leaves out.
+val CREDENTIALS = ["Authorization", "Proxy-Authorization", "Cookie", "Cookie2", "Host"]
+
 /// A body read from nothing, for a request that has its body in hand.
 struct NoSource
 
@@ -93,8 +96,11 @@ extend Client {
 		var current = request
 		var url = target(&current.url)?
 		var hops = 0
+		// Whether the body is still the source's: a redirect that drops the
+		// body sends none.
+		var streaming = streamed
 		while true {
-			val incoming = self.once(&current, &url, &var source, streamed)?
+			val incoming = self.once(&current, &url, &var source, streaming)?
 			val .Some(location) = incoming.header("Location") else return incoming
 			val status = incoming.status
 			if !(status == 301 ||
@@ -111,7 +117,7 @@ extend Client {
 			// source read once cannot.
 			val asGet =
 				status == 303 || ((status == 301 || status == 302) && current.method == .Post)
-			if streamed && !asGet then
+			if streaming && !asGet then
 				return incoming
 
 			if hops == self.redirects then
@@ -119,16 +125,24 @@ extend Client {
 
 			hops += 1
 			val next = resolve(&url, location)?
-			if asGet && current.method != .Head {
-				current.method = .Get
+			if asGet {
+				if current.method != .Head then
+					current.method = .Get
+
 				current.body = .Empty
 				current.length = .None
+				streaming = false
 				current.headers.retain((header) =>
 					!sameName(header.name, "Content-Type") &&
-						!sameName(header.name, "Content-Length"))
+						!sameName(header.name, "Content-Length") &&
+						!sameName(header.name, "Transfer-Encoding"))
 			}
+			// What names the client to one server, or says where it was
+			// sent, is not sent to another, nor in the clear where it went
+			// over TLS: the next request names its own host.
 			if next.key() != url.key() then
-				current.headers.retain((header) => !sameName(header.name, "Authorization"))
+				current.headers.retain((header) =>
+					!CREDENTIALS.any((name) => sameName(header.name, name)))
 
 			url = next
 			// The answer that redirected is not read, and its connection ends.
@@ -139,8 +153,10 @@ extend Client {
 
 	/// `request` sent to `url` once, on a kept connection where there is
 	/// one, and the head of its answer read. A kept connection the server
-	/// had closed meanwhile is given up, and a new one tried, where the body
-	/// can be sent again.
+	/// had closed meanwhile, which answers nothing at all, is given up, and a
+	/// new one tried, where the body can be sent again; one that fails or
+	/// waits too long once the server may have read the request is an
+	/// error, since a request sent twice may be done twice.
 	var fn once(
 		request: &Request,
 		url: &Target,
@@ -154,10 +170,16 @@ extend Client {
 		if !streamed {
 			if self.taken(&key) is .Some(kept) {
 				var wire = kept
-				if self.exchange(&var wire, &request, &url, &var source, false) is .Ok(
-					.Some(head),
-				) {
-					return answered(request.method, head, wire, key)
+				val exchanged = self.exchange(&var wire, &request, &url, &var source, false)
+				match move exchanged {
+					.Ok(.Some(head)) => return answered(request.method, head, wire, key)
+					// Nothing came back at all: the server had closed it.
+					.Ok(.None) if allTaken(&wire) => {}
+					.Err(.Io(error)) if allTaken(&wire) && closedBy(error) => {}
+					// Anything else may have been after the server read the
+					// request, which is not sent twice.
+					.Ok(.None) => return .Err(.Malformed("the connection ended within an answer"))
+					.Err(error) => return .Err(error)
 				}
 			}
 		}
@@ -192,7 +214,7 @@ extend Client {
 				.Ok(stream) => {
 					var secure = stream
 					secure.setTimeout(self.timeout)
-					Result::Ok(Wire(link: .Secure(secure), timeout: self.waitMillis()))
+					Wire(link: .Secure(secure), timeout: self.waitMillis())
 				}
 				.Err(.Io(error)) => .Err(failed(error))
 				.Err(error) => .Err(.Tls(error))
@@ -236,6 +258,14 @@ extend Client {
 	/// `wire` kept for the next request to `key`.
 	var fn keep(key: String, wire: Wire) = self.idle.push(Idle(key:, wire:))
 }
+
+/// Whether everything read of `wire` has been taken: nothing has come
+/// since, not even part of a line.
+fn allTaken(wire: &Wire): bool = wire.given == wire.held.len()
+
+/// Whether `error` says the other end had closed the connection.
+fn closedBy(error: io::IoError): bool =
+	error == .ConnectionReset || error == .BrokenPipe || error == .NotConnected
 
 /// An answer whose head has come, its body framed as the head says.
 fn answered(method: Method, head: Head, wire: Wire, key: String): Result<Incoming, HttpError> = {
@@ -283,7 +313,7 @@ fn writeRequest(
 				val opened = fs::File::open(path).mapErr(HttpError::Io)?
 				val size = opened.size().mapErr(HttpError::Io)?
 				file = opened
-				Option::Some(size)
+				size
 			}
 		}
 	match length {

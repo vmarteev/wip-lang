@@ -3,15 +3,21 @@
 // with one of everything in it, `tests/bindgen/shapes.h`, which is a
 // snapshot, since the file it writes is committed and read by people; a
 // library's own vectors declared as `std::math`'s, `tests/bindgen/vectors.h`,
-// and refused where they are laid out otherwise; and its command line. It
+// and refused where they are laid out otherwise; a library's headers read
+// as one, `tests/bindgen/library`; the values and types C gives, written as
+// C has them, `tests/bindgen/values.h`, in a module that compiles; a
+// header's own declarations told from those of the headers it includes,
+// `tests/bindgen/own`; and its command line. It
 // asks clang for a header's syntax tree, which only clang writes, so where
 // there is no clang what it would write is not asked. The clang is the one
 // bindgen asks: `$CC`, or `$WIP_CLANG`, which the Linux guest names, or
 // `clang`.
 
+import std::fs
 import std::io
+import std::path
 import std::process::{Command}
-import check::{Checked, Gate, across, read, run, said, wrong}
+import check::{Checked, Gate, across, read, run, said, write, wrong}
 import snapshot
 
 val ITEMS = [
@@ -22,6 +28,11 @@ val ITEMS = [
 	"it reads its command line",
 	"a C struct declared as a Wip type laid out as it",
 	"a Wip type laid out otherwise is refused",
+	"its declarations its package's, where asked",
+	"a library's headers read as one, where asked",
+	"the values and types C gives, as C has them",
+	"a header's own declarations, told from those it includes",
+	"it is built again with another library",
 ]
 
 pub fn check(gate: &Gate): Checked = {
@@ -41,7 +52,12 @@ pub fn check(gate: &Gate): Checked = {
 				3 => everyKeyword()
 				4 => commandLine(&gate)
 				5 => declaredAsWip(&gate)
-				_ => laidOutOtherwise(&gate)
+				6 => laidOutOtherwise(&gate)
+				7 => packageOnly(&gate)
+				8 => wholeLibrary(&gate)
+				9 => values(&gate)
+				10 => ownDeclarations(&gate)
+				_ => builtWithItsLibrary(&gate)
 			}
 			return match found {
 				.Some(why) => .Some("\(ITEMS[index]): \(why)")
@@ -58,6 +74,47 @@ fn clangIsInstalled(): bool = {
 		.None => io::env("WIP_CLANG").unwrapOr("clang")
 	}
 	return run(Command::of(clang).arg("--version")).exit.success()
+}
+
+/// It is built into the cache with the library of the home it is asked
+/// from, and found there only for that library: a home whose library is
+/// another, here one that does not compile, builds it again, and does not
+/// run what the first home's built.
+fn builtWithItsLibrary(gate: &Gate): Option<String> = {
+	val home = fs::realPath(".").unwrapOr(".")
+	val cache = gate.work.join("bindgen-cache")
+	val other = gate.work.join("bindgen-home")
+	val tools = path::join("tools", "bindgen")
+	for under in ["std", tools.toStr()] {
+		val from = path::join(home, under)
+		for entry in fs::walk(from).unwrapOr(Vec()) {
+			if entry.isDirectory() then
+				continue
+
+			val to = path::join(path::join(other, under), entry.name)
+			fs::makeDirs(path::parent(to))
+			if fs::copy(path::join(from, entry.name), to).isErr() then
+				return .Some("cannot copy `\(entry.name)` into another home")
+		}
+	}
+	val broken = path::join(other, path::join("std", path::join("prelude", "option.wip")))
+	if fs::File::append(broken) is .Ok(file) {
+		var appended = file
+		appended.write("\nthis is not Wip\n")
+	}
+	for (from, compiles) in [(home.toStr(), true), (other.toStr(), false), (home.toStr(), true)] {
+		val ran = run(
+			gate.command(".", ["bindgen", "--help"])
+				.env("WIP_HOME", from)
+				.env("WIP_CACHE_DIR", cache),
+		)
+		if compiles && (!ran.exit.success() || !ran.stdout.contains("usage: wip bindgen")) then
+			return wrong("`wip bindgen --help` from `\(from)`", &ran)
+
+		if !compiles && (ran.exit.success() || !ran.stderr.contains("does not compile")) then
+			return wrong("`wip bindgen --help` from a home whose library does not compile", &ran)
+	}
+	return .None
 }
 
 /// Its tests pass, and there are some: a run that compiled none would pass
@@ -234,6 +291,211 @@ fn laidOutOtherwise(gate: &Gate): Option<String> = {
 			return why.clone()
 		}
 	}
+	return .None
+}
+
+/// `--package`: what it would write `pub`, it writes `package`, so that
+/// a package may keep a C library to itself, and nothing `pub`.
+fn packageOnly(gate: &Gate): Option<String> = {
+	if !clangIsInstalled() then
+		return .None
+
+	val written = match writtenFor(&gate, ["--link", "shapes", "--package"]) {
+		.Ok(written) => written
+		.Err(why) => return why
+	}
+	for said in ["    package fn ", "    package struct ", "package val "] do
+		if !written.contains(said) then
+			return .Some("`--package` writes no `\(said.trim())`:\n\(written)")
+
+	if written.contains("pub ") then
+		return .Some("`--package` still writes `pub`:\n\(written)")
+
+	return .None
+}
+
+/// `--within`: what the library's other headers declare is read as the
+/// header's own, so a struct that holds one of theirs is laid out, and
+/// their constants are written, and one named in one header and defined in
+/// another is declared once; without it, the struct is left out.
+fn wholeLibrary(gate: &Gate): Option<String> = {
+	if !clangIsInstalled() then
+		return .None
+
+	val alone = gate.wip(".", ["bindgen", "tests/bindgen/library/library.h"])
+	if !alone.exit.success() then
+		return wrong("`wip bindgen tests/bindgen/library/library.h`", &alone)
+
+	if alone.stdout.contains("struct Holder {") || !alone.stdout.contains("`Holder`, which holds") {
+		return .Some("without `--within`, `Holder` is laid out:\n\(alone.stdout)")
+	}
+
+	val whole = gate.wip(".", [
+		"bindgen",
+		"tests/bindgen/library/library.h",
+		"--within",
+		"tests/bindgen/library",
+	])
+	if !whole.exit.success() then
+		return wrong("`wip bindgen tests/bindgen/library/library.h --within …`", &whole)
+
+	for said in [
+		"struct Holder {",
+		"struct Generic {",
+		"struct Node {",
+		"val PARTS_LIMIT",
+		"val LIBRARY_VERSION",
+	] do
+		if !whole.stdout.contains(said) then
+			return .Some("`--within` writes no `\(said)`:\n\(whole.stdout)")
+
+	// A struct named before it is defined, or after, is declared once.
+	for named in ["type Node", "type Generic"] do
+		if whole.stdout.contains(named) then
+			return .Some("`--within` writes `\(named)` beside its definition:\n\(whole.stdout)")
+
+	if refused(
+		&gate,
+		["bindgen", "tests/bindgen/library/library.h", "--within", "tests/bindgen/nowhere"],
+		"error: `--within tests/bindgen/nowhere`",
+	) is .Some(why) {
+		return why.clone()
+	}
+
+	return .None
+}
+
+/// What `wip bindgen` writes for `tests/bindgen/values.h` holds each value
+/// and type as C has it, and compiles.
+fn values(gate: &Gate): Option<String> = {
+	if !clangIsInstalled() then
+		return .None
+
+	val ran = gate.wip(".", [
+		"bindgen",
+		"tests/bindgen/values.h",
+		"--module",
+		"values",
+		"-D",
+		"VALUES_VERSION=\"1.0\\\\\"",
+	])
+	if !ran.exit.success() then
+		return wrong("`wip bindgen tests/bindgen/values.h`", &ran)
+
+	var expected: Vec<str> = [
+		// An enum is the integer it is stored as.
+		"pub val SMALL_A: c_uchar = 0",
+		"pub struct Sized {\n        small: c_uchar\n        tiny: c_uchar\n        after: c_char\n    }",
+		"pub fn values_small(small: c_uchar)",
+		// One past an `i64` is worth what C makes it.
+		"pub val BITS_HIGH: c_ulonglong = 9223372036854775807",
+		"pub val BITS_TOP: c_ulonglong = 9223372036854775808",
+		"pub val BITS_ALL: c_ulonglong = 18446744073709551615",
+		"pub fn values_bits(bits: c_ulonglong)",
+		// A function answers what its type says, past its own parameters, and
+		// a function pointer it answers may be null.
+		"pub fn values_handler(signal: c_int): Option<(a0: c_int) => void>",
+		"pub fn values_lookup(name: cstring): Option<(a0: cstring) => c_int>",
+		"`values_row`, whose result Wip has no type for",
+		"pub fn values_stop(code: c_int)\n",
+		// A struct named as a keyword is named as it is declared.
+		"pub struct match_ {",
+		"pub struct Matches {\n        first: match_\n        rest: ptr<match_>\n    }",
+		"pub fn values_match(m: &match_, t: ptr<type_>)",
+		"pub val VALUES_NO_MATCH: match_ = match_(at: -1)",
+		// A struct defined inside another is declared beside it.
+		"pub struct Inner {\n        depth: c_int\n    }\n\n    pub struct Outer {\n        inner: Inner\n        after: c_int\n    }",
+		"pub fn values_inner(inner: ptr<Inner>)",
+		// A setting with quotes is said as it was given.
+		"@define(\"VALUES_VERSION=\\\"1.0\\\\\\\\\\\"\")",
+		"pub val VALUES_LABEL: str = \"v1.0\\\\\"",
+		// A number is read in the radix C reads it in.
+		"pub val VALUES_MODE: i64 = 493",
+		"pub val VALUES_BITS: i64 = 10",
+		// A string's escapes are bytes, which are its UTF-8.
+		"pub val VALUES_ACUTE: str = \"caf\u{e9}\"",
+		"pub val VALUES_GRAVE: str = \"\u{e8}\"",
+		"pub val VALUES_ESCAPE: str = \"\\u{1b}[m\"",
+		"`VALUES_BYTE`, a string of bytes that are not UTF-8",
+		// Strings side by side are joined.
+		"pub val VALUES_JOINED: str = \"abcdef\"",
+		"pub val VALUES_SURROUNDED: str = \"<abcdef>\"",
+		// A float is worked out as C works it out, or left out.
+		"pub val VALUES_STEP: f32 = 1.0 / 60.0",
+		"pub val VALUES_NEGATIVE: f64 = -2.0 * 0.5",
+		"`VALUES_HALF`, a `#define` of `float`",
+		"`VALUES_TRUNCATED`, a `#define` of `double`",
+		"`VALUES_THIRD`, a `#define` of `double`",
+		"pub val VALUES_REAL_HALF: f32 = 0.5",
+		"pub val VALUES_DOUBLE_TWO: f64 = 2.0",
+		// A `static const` number is worth what C makes it.
+		"pub val VALUES_MINUS_ONE: c_int = -1",
+		"pub val VALUES_SHIFTED: c_int = 16",
+		"pub val VALUES_NARROWED: c_uchar = 255",
+		"pub val VALUES_TOP: c_ulonglong = 9223372036854775808",
+		"pub val VALUES_SCALE: f32 = 2.0",
+		"`VALUES_RATIO`, a `static const` whose value is not one Wip works out as C does",
+		"pub val VALUES_REAL_QUARTER: f32 = 0.25",
+	].toVec()
+	if TARGET_OS != "windows" {
+		expected.push("pub val WIDE_A: c_ulong = 4294967296")
+		expected.push("pub struct Widened {\n        wide: c_ulong\n        wider: c_ulong\n    }")
+	}
+	for line in expected do
+		if !ran.stdout.contains(line) then
+			return .Some("it writes no `\(line)`:\n\(ran.stdout)")
+
+	// A macro defined again is written once, as last defined, and one
+	// undefined not at all.
+	for line in ["pub val VALUES_LIMIT: i64 = 20\n", "pub val VALUES_TWICE: i64 = 60\n"] do
+		if ran.stdout.split(line).count() != 2 then
+			return .Some("it writes `\(line.trim())` other than once:\n\(ran.stdout)")
+
+	for name in ["VALUES_LIMIT: i64 = 10", "VALUES_GONE"] do
+		if ran.stdout.contains(name) then
+			return .Some("it writes `\(name)`:\n\(ran.stdout)")
+
+	return compiles(&gate, "values", ran.stdout)
+}
+
+/// `tests/bindgen/own/types.h`'s own declarations are bound, and none of
+/// the headers it includes: not those of the system's `sys/types.h`, whose
+/// name ends as its does, nor those of one whose first declaration a
+/// macro names; and its own after such a one are.
+fn ownDeclarations(gate: &Gate): Option<String> = {
+	if !clangIsInstalled() then
+		return .None
+
+	val ran = gate.wip(".", ["bindgen", "tests/bindgen/own/types.h", "--module", "types"])
+	if !ran.exit.success() then
+		return wrong("`wip bindgen tests/bindgen/own/types.h`", &ran)
+
+	for line in [
+		"pub fn own_before(): c_int",
+		"pub fn own_between(): c_int",
+		"pub fn own_declared(): c_int",
+		"pub fn own_after(): c_int",
+	] do
+		if !ran.stdout.contains(line) then
+			return .Some("it writes no `\(line)`:\n\(ran.stdout)")
+
+	for theirs in ["theirs_", "pub val", "pub type", "pub struct"] do
+		if ran.stdout.contains(theirs) then
+			return .Some("it writes `\(theirs)`, another header's:\n\(ran.stdout)")
+
+	return compiles(&gate, "types", ran.stdout)
+}
+
+/// `written`, the module `NAME` that `wip bindgen` wrote, compiles in a
+/// program that imports it.
+fn compiles(gate: &Gate, name: str, written: str): Option<String> = {
+	val root = gate.work.join("bindgen-\(name)")
+	write(root, "\(name)/\(name).wip", written)
+	write(root, "main.wip", "import \(name)\n\nfn main() = {}\n")
+	val checked = gate.wip(root, ["check", "main.wip"])
+	if !checked.exit.success() then
+		return wrong("`wip check` of what it writes for \(name).h", &checked)
+
 	return .None
 }
 

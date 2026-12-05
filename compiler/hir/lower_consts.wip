@@ -22,6 +22,7 @@ import syntax::{
 	DUPLICATE_DEFINITION,
 	Diagnostic,
 	Edit,
+	INTEGER_OUT_OF_RANGE,
 	NOT_A_CONSTANT,
 	Span,
 	Symbol,
@@ -76,6 +77,7 @@ extend Lowerer {
 				code: .None,
 				module: self.current as u32,
 				isPub: decl.isPub,
+				isPackage: decl.isPackage,
 				span: decl.name.span,
 			))
 			match self.constHere(decl.name.sym) {
@@ -210,6 +212,7 @@ extend Lowerer {
 			code: .None,
 			module: self.current as u32,
 			isPub: decl.isPub,
+			isPackage: decl.isPackage,
 			span: decl.name.span,
 			owner:,
 		))
@@ -263,9 +266,11 @@ extend Lowerer {
 
 				continue
 			}
+			// The prelude's are the compiler's to set, and no build's.
 			val names: Vec<String> = [
 				for id in if matched.isEmpty() then self.definable.items() else matched.items() do
-					yield "`\(self.definedName(id))`"
+					if self.modules[self.program.consts[id].module as i64].path != PRELUDE then
+						yield "`\(self.definedName(id))`"
 			]
 			val listed =
 				if names.isEmpty() then String::of("no constant of the program says `@define`")
@@ -421,6 +426,7 @@ extend Lowerer {
 		self.state.scopes = [Map()]
 		self.state.constant = true
 		val decl = source.decl
+		var table: Option<ConstValue> = .None
 		val (value, ty) = match decl.ty {
 			.Some(t) => {
 				var ty = self.resolveTy(t)
@@ -433,8 +439,19 @@ extend Lowerer {
 					self.bareSlice(ty, t, false) {
 					ty = ERROR
 				}
-				val context = (self.ast.types[t].span, "expected because of this type")
-				(self.checkIn(decl.value, ty, context), ty)
+				// A table of numbers is folded as it is written, with nothing
+				// to check but that each fits: its value stands in for the
+				// expression, which nothing keeps.
+				if source.defined.isNone() && source.comptime.isNone() then
+					table = self.literalTable(decl.value, ty)
+
+				val span = self.ast.exprs[decl.value].span
+				if table.isSome() then
+					(self.alloc(.Zeroed, ty, span), ty)
+				else {
+					val context = (self.ast.types[t].span, "expected because of this type")
+					(self.checkIn(decl.value, ty, context), ty)
+				}
 			}
 			.None => {
 				val value = self.infer(decl.value, .None)
@@ -442,14 +459,21 @@ extend Lowerer {
 			}
 		}
 		var folded: Result<ConstValue, Unfolded> = when {
+			table.isSome() => table.take().unwrap()
 			self.hasError(ty) => .Err(.Failed)
-			self.owns(ty) => {
-				// A use is a copy of the value, so what would be freed at each use
-				// cannot be one.
+			// What owns memory is made by running code, and kept as the code
+			// built it, where a use reads it through a `&`; a constant that does
+			// not say it runs code would be its value, made and freed at each
+			// use.
+			self.owns(ty) && source.comptime.isNone() => {
 				val span = self.state.body.exprs[value].span
+				val at =
+					if decl.annotations.isEmpty() then decl.span.lo else decl.annotations[0].span.lo
 				self.report(
-					Diagnostic::error(NOT_A_CONSTANT, "a top-level `val` cannot hold what owns memory", span, "\(self.tyName(ty)) owns memory").withNote(
-						"each use of a constant is its value, made there; a value that owns memory would be made and freed at every use",
+					Diagnostic::error(NOT_A_CONSTANT, "a top-level `val` cannot hold what owns memory", span, "\(self.tyName(ty)) owns memory").withFix("mark it `@comptime`", [
+						Edit::insert(at, "@comptime\n"),
+					]).withNote(
+						"a `@comptime` constant keeps what its code built while the program was compiled, and is read through a `&`; one without it is its value, made and freed at every use",
 					),
 				)
 				Result::Err(.Failed)
@@ -522,6 +546,86 @@ extend Lowerer {
 		self.program.consts[id].code = code
 	}
 
+	/// A table written as numbers, of the type said with it: `[N; n]` of an
+	/// integer type, or of tuples of them, each element a number written,
+	/// `0x80` or `-32`, that fits. It is folded as it is written, where
+	/// checking it as any expression would take each number in turn, a
+	/// call of the prelude's tuple each, which in the generated tables of
+	/// Unicode is most of what checking a small program takes. Anything
+	/// else, and a number that does not fit, is nothing here, and is checked
+	/// as any constant is, which reports it.
+	var fn literalTable(value: ast::ExprId, ty: Ty): Option<ConstValue> = {
+		val .Array(elem, len) = self.kind(ty) else return .None
+		val .Array(elems) = self.ast.exprs[value].kind else return .None
+		if elems.len() as u64 != len then
+			return .None
+
+		// What each element holds: an integer, or a tuple's fields of them.
+		var fields: Vec<IntTy> = Vec()
+		var tuple: Option<Symbol> = .None
+		match self.program.types.intTy(elem) {
+			.Some(int) => fields.push(int)
+			.None => {
+				val .Struct(id, args) = self.kind(elem) else return .None
+				if !self.program.structs[id].isTuple then
+					return .None
+
+				val declared: Vec<Ty> = self.program.structs[id].fields.map((field) => field.ty)
+				val name = Symbol::tuple(declared.len())
+				// The tuple's name is the prelude's where the table is written:
+				// the prelude's own, or one its module neither declares nor
+				// imports by that name.
+				val prelude = match self.typeHere(name) {
+					.Some((.Struct(found), _)) => found == id
+					.Some(_) => false
+					.None => self.imported(ast::Name(sym: name, span: Span::new(0, 0))).isNone()
+				}
+				if !prelude then
+					return .None
+
+				val list = self.program.types.list(args).toVec()
+				for field in declared {
+					val fieldTy = self.program.types.subst(field, &list)
+					fields.push(self.program.types.intTy(fieldTy)?)
+				}
+				tuple = name
+			}
+		}
+		var values: Vec<ConstValue> = Vec()
+		for e in elems {
+			match tuple {
+				.None => values.push(.Int(self.literalNumber(e, fields[0])?))
+				.Some(name) => {
+					val .Call(callee, args, names, rest) = self.ast.exprs[e].kind else return .None
+					if !(self.ast.exprs[callee].kind is .Name(sym) && sym == name) ||
+						rest.isSome() ||
+						names.any((n) => n.isSome()) ||
+						args.len() != fields.len() {
+						return .None
+					}
+					val parts: Vec<ConstValue> = [
+						for (i, arg) in args.indexed() do
+							yield .Int(self.literalNumber(arg, fields[i])?)
+					]
+
+					values.push(.Struct(parts))
+				}
+			}
+		}
+		return .Array(values)
+	}
+
+	/// The bits of a number written, `12` or `-12`, as `int` holds it, where
+	/// it fits.
+	fn literalNumber(e: ast::ExprId, int: IntTy): Option<u128> = match self.ast.exprs[e].kind {
+		.Int(value) => if value <= int.max() then value else .None
+		.Unary(op: .Neg, operand, ..) => match self.ast.exprs[operand].kind {
+			.Int(value) if value != 0 && value <= int.minMagnitude() => (0 -% value) & int.mask()
+			_ => .None
+		}
+		_ => .None
+	}
+
 	/// The value of a checked expression, where folding can work it out; or
 	/// that it is to be run, or that it failed, which is reported.
 	var fn fold(id: ExprId): Result<ConstValue, Unfolded> = {
@@ -530,7 +634,7 @@ extend Lowerer {
 		val span = self.state.body.exprs[id].span
 		return match kind {
 			.Int(value) => .Int(value)
-			.Float(value) => .Float(value)
+			.Float(value) => .Float(self.rounded(value, ty))
 			.Bool(value) => .Bool(value)
 			.Str(symbol) => .Str(symbol)
 			.Error => .Err(.Failed)
@@ -581,13 +685,13 @@ extend Lowerer {
 			.Variant(variant, args, ..) => .Variant(variant:, fields: self.foldAll(&args)?)
 			.Unary(op, operand) => {
 				val value = self.fold(operand)?
-				self.foldUnary(op, value, ty)
+				self.foldUnary(op, value, ty, span)
 			}
-			.Binary(op, lhs, rhs, ..) => {
+			.Binary(op, lhs, rhs, wrapping) => {
 				val lhsTy = self.tyOf(lhs)
 				val left = self.fold(lhs)?
 				val right = self.fold(rhs)?
-				self.foldBinary(op, left, right, lhsTy, span)
+				self.foldBinary(op, left, right, lhsTy, wrapping, span)
 			}
 			// Text compared, as `TARGET_OS == "linux"` is: by its bytes, so
 			// that a constant built of a target and a define is one, and
@@ -597,9 +701,10 @@ extend Lowerer {
 				_ => .Err(.Runs)
 			}
 			// `as` between numbers: the checker has already agreed to it.
-			.Cast(inner, ..) => {
+			.Cast(inner, wraps) => {
+				val from = self.tyOf(inner)
 				val value = self.fold(inner)?
-				Result::Ok(self.foldCast(value, ty))
+				self.foldCast(value, from, ty, wraps, span)
 			}
 			// A call, a block, a constant that is run itself: what folding does
 			// not do is run.
@@ -616,31 +721,47 @@ extend Lowerer {
 		return values
 	}
 
-	fn foldUnary(op: UnaryOp, value: ConstValue, ty: Ty): Result<ConstValue, Unfolded> = match op {
-		.Neg => match value {
-			.Int(v) => .Int(truncate(0 -% v, self.intBits(ty)))
-			.Float(v) => .Float(-v)
-			_ => .Err(.Runs)
-		}
-		.Not => match value {
-			.Bool(v) => .Bool(!v)
-			.Int(v) => .Int(truncate(!v, self.intBits(ty)))
+	/// `-x` and `!x` of a constant. The most negative number has no negation
+	/// that fits, which the program would panic on, so a constant of it is
+	/// refused.
+	var fn foldUnary(
+		op: UnaryOp,
+		value: ConstValue,
+		ty: Ty,
+		span: Span,
+	): Result<ConstValue, Unfolded> = {
+		val int = self.program.types.intTy(ty)
+		return match (op, value) {
+			(.Neg, .Int(v)) => {
+				if int is .Some(t) && t.signed() && v == t.minMagnitude() {
+					self.doesNotFit("negation", false, t, span)
+					return .Err(.Failed)
+				}
+				ConstValue::Int(truncate(0 -% v, self.intBits(ty)))
+			}
+			(.Neg, .Float(v)) => .Float(-v)
+			(.Not, .Bool(v)) => .Bool(!v)
+			(.Not, .Int(v)) => .Int(truncate(!v, self.intBits(ty)))
 			_ => .Err(.Runs)
 		}
 	}
 
+	/// `lhs op rhs` of two constants, as the program would work it out where
+	/// it runs. A division by zero, and arithmetic whose answer does not fit,
+	/// are what it would panic on, so a constant of them is refused where it
+	/// is written; `+%`, `-%` and `*%`, `wrapping`, keep the low bits. An
+	/// `f32` is rounded to one at each step, as the program rounds it.
 	var fn foldBinary(
 		op: BinaryOp,
 		lhs: ConstValue,
 		rhs: ConstValue,
 		operandTy: Ty,
+		wrapping: bool,
 		span: Span,
 	): Result<ConstValue, Unfolded> = {
 		val signed = self.kind(operandTy) is .Int(int: t) && t.signed()
 		val bits = self.intBits(operandTy)
 		if lhs is .Int(a) && rhs is .Int(b) {
-			// Arithmetic wraps; a division by zero is the one thing a constant
-			// cannot do.
 			if op is .Div | .Rem && b == 0 {
 				self.report(
 					Diagnostic::error(
@@ -655,25 +776,26 @@ extend Lowerer {
 				return .Err(.Failed)
 			}
 			val value: ConstValue = match op {
-				.Add => .Int(truncate(a +% b, bits))
-				.Sub => .Int(truncate(a -% b, bits))
-				.Mul => .Int(truncate(a *% b, bits))
-				.Div if signed => .Int(
-					truncate(signedDiv(asSigned(a, bits), asSigned(b, bits)) as% u128, bits),
-				)
-				.Div => .Int(truncate(a / b, bits))
-				.Rem if signed => .Int(
-					truncate(signedRem(asSigned(a, bits), asSigned(b, bits)) as% u128, bits),
-				)
-				.Rem => .Int(truncate(a % b, bits))
+				.Add if wrapping => .Int(truncate(a +% b, bits))
+				.Sub if wrapping => .Int(truncate(a -% b, bits))
+				.Mul if wrapping => .Int(truncate(a *% b, bits))
+				.Add | .Sub | .Mul | .Div | .Rem => {
+					val .Some(int) = self.program.types.intTy(operandTy) else return .Err(.Runs)
+					val .Some(answer) = exactly(op, a, b, int) else {
+						self.doesNotFit(answerName(op), op is .Add | .Sub | .Mul, int, span)
+						return .Err(.Failed)
+					}
+					.Int(answer)
+				}
 				.BitAnd => .Int(truncate(a & b, bits))
 				.BitOr => .Int(truncate(a | b, bits))
 				.BitXor => .Int(truncate(a ^ b, bits))
-				.Shl => .Int(truncate(a << (b % 128), bits))
+				// The amount is taken modulo the width.
+				.Shl => .Int(truncate(a << shiftAmount(b, bits), bits))
 				.Shr if signed => .Int(
-					truncate((asSigned(a, bits) >> (b % 128) as i128) as% u128, bits),
+					truncate((asSigned(a, bits) >> shiftAmount(b, bits) as i128) as% u128, bits),
 				)
-				.Shr => .Int(truncate(a >> (b % 128), bits))
+				.Shr => .Int(truncate(a >> shiftAmount(b, bits), bits))
 				.Eq => .Bool(a == b)
 				.Ne => .Bool(a != b)
 				.Lt | .Le | .Gt | .Ge => {
@@ -696,11 +818,11 @@ extend Lowerer {
 		if lhs is .Float(a) && rhs is .Float(b) then
 			return .Ok(
 				match op {
-					.Add => .Float(a + b)
-					.Sub => .Float(a - b)
-					.Mul => .Float(a * b)
-					.Div => .Float(a / b)
-					.Rem => .Float(a % b)
+					.Add => .Float(self.rounded(a + b, operandTy))
+					.Sub => .Float(self.rounded(a - b, operandTy))
+					.Mul => .Float(self.rounded(a * b, operandTy))
+					.Div => .Float(self.rounded(a / b, operandTy))
+					.Rem => .Float(self.rounded(a % b, operandTy))
 					.Eq => .Bool(a == b)
 					.Ne => .Bool(a != b)
 					.Lt => .Bool(a < b)
@@ -728,20 +850,82 @@ extend Lowerer {
 		return .Err(.Runs)
 	}
 
-	/// `as`, which the checker has already agreed to: between numbers, and
-	/// between an integer and a `bool`.
-	fn foldCast(value: ConstValue, ty: Ty): ConstValue = match self.kind(ty) {
-		.Int(_) => match value {
-			.Int(v) => .Int(truncate(v, self.intBits(ty)))
-			.Float(v) => .Int(truncate(saturatingI128(v) as% u128, self.intBits(ty)))
-			.Bool(v) => .Int(if v then 1 else 0)
-			_ => value
+	/// Refuses a constant whose arithmetic does not fit its type: the
+	/// program would panic on it where it runs. Where the operator `wraps`
+	/// with a `%`, the help says so.
+	var fn doesNotFit(answer: str, wraps: bool, int: IntTy, span: Span) = {
+		val name = int.name()
+		var diagnostic = Diagnostic::error(
+			INTEGER_OUT_OF_RANGE,
+			"this constant's \(answer) does not fit in `\(name)`",
+			span,
+			"does not fit in `\(name)`",
+		).withNote("\(holdsNote(int)); arithmetic that cannot hold its answer panics, so this would never be a value at all")
+		if wraps then
+			diagnostic = diagnostic.withHelp(
+				"`+%`, `-%` and `*%` wrap, where that is what is meant",
+			)
+
+		self.report(diagnostic)
+	}
+
+	/// A float as the type `ty` holds it: an `f32` rounded to the nearest
+	/// one, and kept as the `f64` that is exactly it.
+	fn rounded(value: f64, ty: Ty): f64 =
+		if self.kind(ty) is .Float(float: .F32) then value as f32 as f64 else value
+
+	/// `as`, which the checker has already agreed to: between numbers, a
+	/// `bool` made an integer, and a byte made a character; what the program
+	/// makes of the value where it runs. An integer made another integer
+	/// type is the same number, or its low bits with `as%`, and one the type
+	/// does not hold is refused, as the program would panic on it; a float
+	/// made an integer drops its fraction and stops at the type's least or
+	/// greatest value, `NaN` at 0; a number made a float is the nearest the
+	/// type holds.
+	var fn foldCast(
+		value: ConstValue,
+		from: Ty,
+		ty: Ty,
+		wraps: bool,
+		span: Span,
+	): Result<ConstValue, Unfolded> = {
+		// An address is an unsigned number as wide as a pointer.
+		val source: Option<IntTy> = match self.kind(from) {
+			.Int(int) => int
+			.Ptr(..) => IntTy::Usize
+			_ => .None
 		}
-		.Float(_) => match value {
-			.Int(v) => .Float(v as f64)
-			_ => value
+		val cast = (self.kind(ty), value)
+		return match move cast {
+			(.Int(int: to), .Int(v)) => {
+				val .Some(source) = source else return .Int(v)
+				val negative = source.signed() && (v >> (source.bits() - 1) as u128) & 1 == 1
+				val magnitude = if negative then (0 -% v) & source.mask() else v
+				if !wraps && !holdsValue(to, negative, magnitude) {
+					self.report(outOfRange(to, negative, magnitude, span))
+					return .Err(.Failed)
+				}
+				ConstValue::Int((if negative then 0 -% magnitude else magnitude) & to.mask())
+			}
+			(.Int(int: to), .Float(v)) => .Int(floatAsInt(v, to))
+			(.Int(..), .Bool(v)) => .Int(if v then 1 else 0)
+			(.Float(float), .Int(v)) => {
+				val .Some(source) = source else return .Err(.Runs)
+				val single = float is .F32
+				.Float(
+					if source.signed() {
+						val n = asSigned(v, source.bits())
+						if single then
+							n as f32 as f64
+						else
+							n as f64
+					} else if single then v as f32 as f64
+					else v as f64,
+				)
+			}
+			(.Float(..), .Float(v)) => .Float(self.rounded(v, ty))
+			(_, value) => value
 		}
-		_ => value
 	}
 
 	/// The function that computes a constant folding cannot work out: its
@@ -971,7 +1155,9 @@ extend Lowerer {
 		val kind: ExprKind = match move value {
 			// What a slice points at is read where it is kept, and never made
 			// again here.
-			.Bytes(..) | .List(..) => panic("a use of what a slice points at reads its table")
+			.Bytes(..) | .List(..) | .Block(..) => panic(
+				"a use of what a slice points at, or of what a constant owns, reads its table",
+			)
 			.Int(v) => .Int(v)
 			.Float(v) => .Float(v)
 			.Bool(v) => .Bool(v)
@@ -1025,33 +1211,95 @@ fn asSigned(value: u128, bits: u32): i128 = {
 	return (value << shift as u128) as% i128 >> shift
 }
 
-/// A division that wraps where the answer does not fit, as the one quotient
-/// that cannot does: the least value over -1 is itself.
-fn signedDiv(a: i128, b: i128): i128 = if b == -1 then 0 -% a else a / b
+/// `a op b` of `+`, `-`, `*`, `/` or `%` in the integer type, where the
+/// answer fits it, and nothing where the program would panic: the most
+/// negative number over -1 too, whose remainder panics as its quotient does.
+fn exactly(op: BinaryOp, a: u128, b: u128, int: IntTy): Option<u128> = {
+	if !int.signed() {
+		val answer = match op {
+			.Add => a.checkedAdd(b)
+			.Sub => a.checkedSub(b)
+			.Mul => a.checkedMul(b)
+			.Div => a.checkedDiv(b)
+			_ => a.checkedRem(b)
+		}
+		return match answer {
+			.Some(v) if v <= int.max() => v
+			_ => .None
+		}
+	}
+	val bits = int.bits()
+	val x = asSigned(a, bits)
+	val y = asSigned(b, bits)
+	if op is .Div | .Rem && y == -1 && x == asSigned(int.minMagnitude(), bits) then
+		return .None
 
-/// The remainder of that division, which is 0 where it wraps.
-fn signedRem(a: i128, b: i128): i128 = if b == -1 then 0 else a % b
+	val answer = match op {
+		.Add => x.checkedAdd(y)
+		.Sub => x.checkedSub(y)
+		.Mul => x.checkedMul(y)
+		.Div => x.checkedDiv(y)
+		_ => x.checkedRem(y)
+	}
+	val .Some(v) = answer else return .None
+	val negative = v < 0
+	val magnitude = if negative then 0 -% (v as% u128) else v as u128
+	return if holdsValue(int, negative, magnitude) then (v as% u128) & int.mask() else .None
+}
 
-/// A float as the nearest `i128`: the least or the greatest where it is
-/// beyond them, and 0 for a NaN.
-fn saturatingI128(v: f64): i128 = {
+/// What the answer of an arithmetic operator is called.
+fn answerName(op: BinaryOp): str = match op {
+	.Add => "sum"
+	.Sub => "difference"
+	.Mul => "product"
+	.Div => "quotient"
+	_ => "remainder"
+}
+
+/// A shift's amount, of a value `bits` wide: modulo the width, as the
+/// program takes it.
+fn shiftAmount(amount: u128, bits: u32): u128 = ((amount as% u32) % bits) as u128
+
+/// A float as an integer of the type, as `as` makes one: its fraction
+/// dropped, the type's least or greatest value where it is beyond them, and
+/// 0 for a NaN.
+fn floatAsInt(v: f64, int: IntTy): u128 = {
 	if v.isNaN() then
 		return 0
 
-	if v >= 170141183460469231731687303715884105728 then
-		return 0x7FFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF
+	if !int.signed() {
+		if v <= 0.0 then
+			return 0
 
-	if v <= -170141183460469231731687303715884105728 then
-		return 0 - 0x7FFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF - 1
+		if v >= powerOfTwo(int.bits()) then
+			return int.mask()
 
-	return v as i128
+		return v as u128
+	}
+	val half = powerOfTwo(int.bits() - 1)
+	if v <= -half then
+		return int.minMagnitude()
+
+	if v >= half then
+		return int.max()
+
+	return (v as i128) as% u128 & int.mask()
 }
 
-/// Why folding did not work a constant out.
+/// 2 to the `n`, which a float holds exactly.
+fn powerOfTwo(n: u32): f64 = {
+	var value = 1.0
+	for _ in 0..n as i64 do
+		value *= 2.0
+
+	return value
+}
+
 /// How many elements a constant table may hold: far past any a program
 /// writes, and made in about a second.
 val MOST_ELEMENTS: u64 = 16 * 1024 * 1024
 
+/// Why folding did not work a constant out.
 enum Unfolded {
 	/// It is to be run, once the program is checked.
 	Runs

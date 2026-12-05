@@ -294,6 +294,435 @@ Generic code writes through `&var [T]` rather than through `c[i]`, because
 the interfaces that answer `at` ask for the reading half alone; an
 interface that asks for both halves of a lending pair is still to come.
 
+## A function value that lends a place
+
+A function type may answer a reference, as a projection does: `(s: &var
+Settings) => &var bool` lends a place to write, `(s: &Settings) => &bool`
+one to read. It takes exactly one reference, the one its place is in — the
+type says which argument a call of it holds — and a `&var` place is lent
+from a `&var` one. A projection that takes one reference is a value of it,
+by its name or as `Type::name`; a `lend fn` gives its reading half, or its
+writing half where a place to write is expected.
+
+The value is code, as any function value is, and holds no reference: it is
+kept in a field, a local, a list, and called later on whatever it is given.
+Its call is a place, as a projection's call is — read, written, lent on —
+and holds its reference argument until the statement ends. So a control can
+keep the place it changes, and change it in the state it is given when it
+is pressed:
+
+```wip,run
+struct Settings {
+    darkMode: bool = false
+    volume: i64 = 5
+}
+
+extend Settings {
+    lend fn volume(): &i64 = lend self.volume
+}
+
+fn darkMode(s: &var Settings): &var bool = lend s.darkMode
+
+// A control that keeps the place it changes.
+struct Toggle<S> {
+    place: (s: &var S) => &var bool
+}
+
+fn press<S>(toggle: &Toggle<S>, state: &var S) = {
+    val now = toggle.place(&var state)
+    toggle.place(&var state) = !now
+}
+
+fn main() = {
+    var settings = Settings()
+    val toggle = Toggle(place: darkMode)
+    press(&toggle, &var settings)
+    assert(settings.darkMode)
+
+    val louder: (s: &var Settings) => &var i64 = Settings::volume
+    louder(&var settings) += 2
+    assert(settings.volume == 7)
+}
+```
+
+A projection that takes two references, `fn larger(a: &Grid, b: &Grid):
+&i64`, is not a value of either type: which argument its place is in is
+said only by its body (E0208). Call it where the place is used, or write a
+projection of one.
+
+A lambda is a value of it too, where one is expected: its body is a
+projection's, `(s) => lend s.audio.volume`, and every path through it
+lends a place of what it is given, never of what it captured.
+
+### A field's path
+
+Where a function that lends a place is expected, a chain of fields and
+indices that begins with a dot is that lambda written short: `.darkMode`
+is `(s) => lend s.darkMode`, and `.audio.volume` is `(s) => lend
+s.audio.volume`. It is the same leading dot as `.Some` and `.grow()`,
+which look a name up in the type expected: here, in what the function
+expected is given. Anywhere else the chain is what it always was.
+
+A path reads nothing where it is written; the place is found when it is
+called, in what it is given then. An index is the one thing it keeps, its
+value worked out where the path is written: a name's value, or any other
+index's but a literal's, worked out once, left to right, so
+`.rows[pick()]` names the row `pick()` answered then, however often the
+path is called. A path that keeps one is an owned closure, `own<(s: &var
+S) => &var T>`, and is written with `own` as an owned lambda that captures
+is. One that keeps nothing is an owned closure where one is expected as it
+is, so a control that takes one is given `.darkMode` alone:
+
+```wip,run
+struct Audio {
+    volume: i64 = 5
+}
+
+struct Item {
+    done: bool = false
+}
+
+struct Settings {
+    darkMode: bool = false
+    audio: Audio = Audio()
+    items: Vec<Item> = Vec()
+}
+
+// It takes an owned one, which may keep an index; `.darkMode` keeps none.
+fn turnOn(state: &var Settings, at: own<(s: &var Settings) => &var bool>) = {
+    at(&var state) = true
+}
+
+fn raise(state: &var Settings, at: (s: &var Settings) => &var i64) = {
+    at(&var state) += 1
+}
+
+fn main() = {
+    var settings = Settings()
+    settings.items.push(Item())
+    turnOn(&var settings, .darkMode)
+    raise(&var settings, .audio.volume)
+    assert(settings.darkMode && settings.audio.volume == 6)
+
+    // A path that keeps an index, called later.
+    val at = 0
+    val first: own<(s: &var Settings) => &var bool> = own .items[at].done
+    first(&var settings) = true
+    assert(settings.items[0].done)
+
+    // An index worked out where the path is written, `1`, and kept.
+    var row = 0
+    val next: own<(s: &var Settings) => &var bool> = own .items[row + 1].done
+    row += 1
+    settings.items.push(Item())
+    next(&var settings) = true
+    assert(settings.items[1].done && row == 1)
+}
+```
+
+A path takes its type from what is expected of it, as `.Some` does: with
+nothing expected it is refused (E0315), and so is one that keeps an index
+where only a plain function is expected (E0350). One that works an index
+out is refused too where a closure lent for one call is expected, which
+holds only references to what is around it, and the value the path works
+out is nowhere else (E0350):
+
+```wip,error=E0350
+struct Sheet {
+    rows: Vec<i64> = Vec()
+}
+
+fn pick(): i64 = 0
+
+fn raise(s: &var Sheet, at: &(s: &var Sheet) => &var i64) = {
+    at(&var s) += 1
+}
+
+fn main() = {
+    var sheet = Sheet()
+    sheet.rows.push(0)
+    // Worked out first, `val row = pick()`, and indexed by `row`, it is one.
+    raise(&var sheet, .rows[pick()])
+}
+```
+
+A dot and a capital alone, `.None`, is always a variant.
+
+Given to a generic function, a path waits for the other arguments, as a
+lambda does, and where they say what it is a path of, its steps say the
+type of its place: a field's type, what an index lends, what an `Option`
+holds. A type argument named only there need not be written:
+
+```wip,run
+struct Screen {
+    count: i64 = 3
+    rows: Vec<String> = ["a", "b"]
+}
+
+// What it shows of a place, of whatever type.
+fn shown<S, T>(
+    s: &S,
+    at: lend (s: &S) => &T,
+    show: (t: &T) => String,
+): String = show(&at(&s))
+
+fn main() = {
+    val screen = Screen()
+    // `S` is `Screen`, by `&screen`; `T` is `i64`, then `String`, by the path.
+    assert(shown(&screen, .count, (n) => "\(n)") == "3")
+    assert(shown(&screen, .rows[1], (row) => row.clone()) == "b")
+}
+```
+
+What it begins from is never worked out from the path, as a field's name
+says nothing of the types that have one: where nothing else says it, the
+path is refused (E0315).
+
+### Both halves: a lending pair
+
+A function that lends a place to write needs a `&var` to be called at all,
+so it cannot be read through where only a `&` is held. `lend (s: &S) => &T`
+is both halves in one value, as a `lend fn` is both in one declaration:
+written as the half that reads, called with a `&` it reads, and called
+with a `&var` it writes. A `lend fn` is a value of it by its name, and so
+are a path and a lambda that lends, each half checked as its own; `own<lend
+…>` holds two owned closures, each with its own copy of what it keeps, so
+it keeps values that copy, the half of a captured pair that it calls,
+and a share each of a captured `Shared`:
+
+```wip,run
+struct Settings {
+    darkMode: bool = false
+    volume: i64 = 5
+}
+
+extend Settings {
+    lend fn volume(): &i64 = lend self.volume
+}
+
+// A control that shows its place from a `&` and changes it from a `&var`.
+struct Toggle<S> {
+    place: lend (s: &S) => &bool
+}
+
+fn shown<S>(toggle: &Toggle<S>, state: &S): bool = toggle.place(&state)
+
+fn press<S>(toggle: &Toggle<S>, state: &var S) = {
+    val now = toggle.place(&state)
+    toggle.place(&var state) = !now
+}
+
+fn main() = {
+    var settings = Settings()
+    val dark: Toggle<Settings> = Toggle(place: .darkMode)
+    assert(!shown(&dark, &settings))
+    press(&dark, &var settings)
+    assert(shown(&dark, &settings))
+
+    val level: lend (s: &Settings) => &i64 = Settings::volume
+    level(&var settings) += level(&settings)
+    assert(settings.volume == 10)
+}
+```
+
+A projection that only reads is no pair, nor is a lambda that lends
+nothing: each has no half that writes.
+
+### Passed on and joined
+
+A call of a function value that lends is a place of the argument its type
+names, since the value lends from that alone. So a body that lends may lend
+one's call: a projection given a path passes it on, and a lambda that calls
+two it captured, the second on what the first lends, joins them into one
+path. A pair called where the body lends, and each pair called to make that
+call's argument, is called in the half the body is checked as: written
+once, read in the half that reads and written in the half that writes, as
+a `lend fn`'s body is.
+
+```wip,run
+struct Audio {
+    volume: i64 = 5
+}
+
+struct Settings {
+    audio: Audio = Audio()
+}
+
+// A path given, its call passed on.
+fn via(
+    settings: &var Settings,
+    place: (s: &var Settings) => &var i64,
+): &var i64 = lend place(&var settings)
+
+// Two paths joined into one.
+fn joined<A, B, C>(
+    outer: own<lend (a: &A) => &B>,
+    inner: own<lend (b: &B) => &C>,
+): own<lend (a: &A) => &C> = own (a: &A) => lend inner(&outer(&a))
+
+fn main() = {
+    var settings = Settings()
+    via(&var settings, .audio.volume) = 6
+
+    val volume = joined<Settings, Audio, i64>(.audio, .volume)
+    volume(&var settings) += 1
+    assert(volume(&settings) == 7)
+}
+```
+
+What the call is given decides what the body lends, as for a projection's
+call. A lambda that calls a captured value on something it captured lends
+what it captured, and a call on a temporary lends what ends with the call;
+both are refused (E0418).
+
+### A place that may not be there
+
+A palette shown only while it is open, `palette: Option<Palette>`, or the
+draft of a screen in one of its modes, has a place that is not always
+there. `lend (s: &S) => Option<&T>` is the pair of one: called with a `&`
+it answers a view of the place, or nothing, as a map's `get` does; called
+with a `&var` and a function, it lends the place to the function where it
+is there and answers whether it was. No `&var` is answered that a value
+could keep: the place is lent for the call, as an argument always is.
+
+A path says with `?` where its place may be missing: after a step that is
+an `Option`, `.palette?.chosen`, and after a variant's name before the
+field of it the path goes on to, `.mode.Editing?.draft`. A path with no
+`?` is one too, its place always there:
+
+```wip,run
+struct Palette {
+    chosen: i64 = 0
+}
+
+struct Draft {
+    words: i64 = 0
+}
+
+enum Mode {
+    Browsing
+    Editing(draft: Draft)
+}
+
+struct Screen {
+    palette: Option<Palette> = .None
+    mode: Mode = .Browsing
+    count: i64 = 0
+}
+
+// A control that shows its place where it is there, and changes it.
+fn shown(at: lend (s: &Screen) => Option<&i64>, screen: &Screen): i64 =
+    if at(&screen) is .Some(n) then n else -1
+
+fn bump(at: lend (s: &Screen) => Option<&i64>, screen: &var Screen): bool = {
+    val changed = at(&var screen, (n) => n += 1)
+    return changed
+}
+
+fn main() = {
+    var screen = Screen()
+    assert(shown(.palette?.chosen, &screen) == -1)
+    assert(!bump(.palette?.chosen, &var screen))
+
+    screen.palette = Palette()
+    assert(bump(.palette?.chosen, &var screen))
+    assert(shown(.palette?.chosen, &screen) == 1)
+
+    screen.mode = .Editing(draft: Draft())
+    assert(bump(.mode.Editing?.draft.words, &var screen))
+    assert(bump(.count, &var screen))
+}
+```
+
+An index followed by `?` is a lookup, as in an expression: `.documents[id]?`
+reads the element by the container's `get`, and writes it through
+`x[k]` where `get` finds it, both with the value the path keeps, so the
+element written is the one `get` found. A view kept in an arena is
+reached so by its handle, and once it is removed the path finds nothing.
+The path keeps the handle, so it is owned:
+
+```wip,run
+import std::collections::{Arena}
+
+struct Document {
+    words: i64 = 0
+}
+
+struct Notes {
+    documents: Arena<Document> = Arena()
+}
+
+fn grow<S>(s: &var S, at: own<lend (s: &S) => Option<&i64>>): bool = {
+    val grew = at(&var s, (n) => n += 1)
+    return grew
+}
+
+fn main() = {
+    var notes = Notes()
+    val id = notes.documents.add(Document())
+    assert(grow(&var notes, own .documents[id]?.words))
+    assert(notes.documents[id].words == 1)
+    notes.documents.remove(id)
+    assert(!grow(&var notes, own .documents[id]?.words))
+}
+```
+
+A path with `?` is refused where a place always there is expected, and so
+is a `?` after a step that is no `Option`, and a variant that holds
+nothing. A pair of a `lend fn` is not one of a place that may not be
+there: written as a path, it is.
+
+A lambda is one where it lends through a chain from its parameter, with
+`?` where the chain may end: its half that reads is the chain as written,
+and its half that writes is made from the same chain, each pair in it
+called with a `&var`, and one whose place may not be there given the rest
+of the chain as its function. So a path that may end is joined to the
+place inside, and a pair whose place always is is handed on as one,
+`(s) => lend total(&s)`:
+
+```wip,run
+struct Palette {
+    chosen: i64 = 0
+}
+
+struct Screen {
+    palette: Option<Palette> = .None
+    count: i64 = 0
+}
+
+// `place`, in what `path` reaches.
+fn through<P, C, T>(
+    path: own<lend (s: &P) => Option<&C>>,
+    place: own<lend (c: &C) => Option<&T>>,
+): own<lend (s: &P) => Option<&T>> = own (s: &P) => lend place(&path(&s)?)?
+
+fn main() = {
+    val chosen = through<Screen, Palette, i64>(.palette?, .chosen)
+    var screen = Screen()
+    assert(!chosen(&var screen, (n) => n += 1))
+
+    screen.palette = Palette()
+    assert(chosen(&var screen, (n) => n += 1))
+    assert(chosen(&screen) is .Some(1))
+
+    val count: own<lend (s: &Screen) => &i64> = .count
+    val maybe: own<lend (s: &Screen) => Option<&i64>> = own (s: &Screen) =>
+        lend count(&s)
+    assert(maybe(&var screen, (n) => n = 5))
+    assert(screen.count == 5)
+}
+```
+
+The half that writes is made of the chain, so the body is one: a body
+that chooses between places, a `?` on a call that answers a value, and a
+step through what the lambda captured are refused (E0349, E0418). So is
+an index that is not a name, a literal or a field of one, `s.rows[pick()]?`:
+a lambda is code run at each call, and its half that writes works a place
+out more than once, so the index would be asked again. One worked out
+before the lambda, `val at = pick()`, is indexed by `at`; one read at each
+call is a field of what the lambda is given, `s.rows[s.selected]?`
+(E0349).
+
 ## Views
 
 A `str` is a view of bytes that belong to something else, and so is a
@@ -509,6 +938,64 @@ fn main() = {
     val first = &nodes[0]
     nodes.clear()
     assert(first.size == 1)
+}
+```
+
+A block's locals end where the block does, or where a `break` or a
+`continue` leaves it, and what borrows one is not used past there. A
+closure lent for a call refers to what it captured, so one that captured
+a local of a block is not the block's value, nor an `if`'s or an arm's
+(E0437); one that captured a local of a block around it is:
+
+```wip,error=E0437
+fn call(f: &() => i64): i64 = f()
+
+fn main() = {
+    val base = 1
+    assert(call({ () => base + 1 }) == 2)
+    call({
+        val step = 2
+        () => base + step
+    })
+}
+```
+
+A lambda written in a loop makes its closure in the same place on every
+pass, so a closure kept from a pass would refer to what a later pass
+captured: it is not used once the pass that made it has ended, at the end
+of the body or at a `continue` (E0436). One kept past a `break` is still
+good, since no pass makes it again:
+
+```wip,error=E0436
+fn pick(old: Option<&() => i64>, new: Option<&() => i64>): Option<&() => i64> =
+    if old.isSome() then old else new
+
+fn main() = {
+    val values = [10, 20, 30]
+    var first: Option<&() => i64> = .None
+    for value in values do
+        first = pick(first, .Some(() => value))
+}
+```
+
+What a call answers lives until the end of the statement that made it,
+so a reference into it lives no longer: a `val` that keeps one is refused
+(E0437), whether it names it or takes it apart, with an `else` or as a
+tuple. An `is` and a `match` keep what they look at while they last, and
+a value bound first lives as long as its block:
+
+```wip,error=E0437
+fn names(): Vec<String> = ["Ada".toString()]
+
+fn main() = {
+    if names().first() is .Some(name) then
+        assert(name == "Ada")
+
+    val held = names()
+    val .Some(first) = held.first() else return
+    assert(first == "Ada")
+    val .Some(gone) = names().first() else return
+    assert(gone == "Ada")
 }
 ```
 
@@ -836,6 +1323,27 @@ extend Bag<T> {
 }
 
 fn main() = {}
+```
+
+A closure stores what its body stores. One that stores what it captured
+in what else it captured, `() => names.push(name.toStr())`, stores it
+from where it is made, wherever it is called: the variable it stores in
+borrows what was stored from there, as an assignment's would (E0436), a
+reference into a captured variable among it, and what it stores through
+a `&var` parameter goes to the caller, so it may borrow only what a
+reference parameter refers to (E0437):
+
+```wip,error=E0436
+fn run(f: &var () => void) = f()
+
+fn main() = {
+    var names: Vec<str> = Vec()
+    {
+        val name = "ann".repeat(2)
+        run(() => names.push(name.toStr()))
+    }
+    assert(names.len() == 1)
+}
 ```
 
 `keeps` names parameters that are not `&var`, in a function that has a

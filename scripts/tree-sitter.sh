@@ -7,9 +7,11 @@
 #
 #   scripts/tree-sitter.sh           regenerate, check, and copy
 #   scripts/tree-sitter.sh --check   change nothing: fail where src/ is not
-#                                    what grammar.js makes, or where a test,
-#                                    a query or a file fails; the gate runs
-#                                    this where tree-sitter is installed
+#                                    what grammar.js makes, where a copy of
+#                                    the queries is not what they make, or
+#                                    where a test, a query or a file fails;
+#                                    the gate runs this where tree-sitter is
+#                                    installed
 #
 # It also copies the queries to the editors that read them: Neovim's
 # (editors/nvim/queries/wip) as they are, and Zed's highlights
@@ -59,14 +61,36 @@ for query in queries/*.scm; do
 done
 echo "ok"
 
-if ! $check; then
-    echo "== copies for the editors"
+# The copies for the editors, written into `$1`, as the editors' own
+# directories are laid out.
+copies() {
     header="; Copied from editors/tree-sitter-wip/queries by scripts/tree-sitter.sh; edit that."
-    mkdir -p ../nvim/queries/wip
+    mkdir -p "$1/nvim/queries/wip" "$1/zed/languages/wip"
     for query in highlights folds indents locals; do
-        { echo "$header"; echo; cat "queries/$query.scm"; } >"../nvim/queries/wip/$query.scm"
+        { echo "$header"; echo; cat "queries/$query.scm"; } >"$1/nvim/queries/wip/$query.scm"
     done
-    { echo "$header"; echo; sed 's/@character/@string/' queries/highlights.scm; } >../zed/languages/wip/highlights.scm
+    { echo "$header"; echo; sed 's/@character/@string/' queries/highlights.scm; } >"$1/zed/languages/wip/highlights.scm"
+}
+copied="nvim/queries/wip/highlights.scm nvim/queries/wip/folds.scm nvim/queries/wip/indents.scm
+    nvim/queries/wip/locals.scm zed/languages/wip/highlights.scm"
+if $check; then
+    # What the copies would be, in a scratch directory, against what is
+    # committed.
+    echo "== the editors' copies are the queries'"
+    fresh=$(mktemp -d)
+    copies "$fresh"
+    for file in $copied; do
+        if ! cmp -s "$fresh/$file" "../$file"; then
+            echo "editors/$file is not a copy of the queries: run scripts/tree-sitter.sh"
+            rm -rf "$fresh"
+            exit 1
+        fi
+    done
+    rm -rf "$fresh"
+    echo "ok"
+else
+    echo "== copies for the editors"
+    copies ..
     echo "ok"
 fi
 

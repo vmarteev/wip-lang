@@ -7,7 +7,7 @@ import std::fs
 import std::path
 import fmt::{format as formatText, switchedOff}
 import hir::{Program}
-import syntax::{Diagnostic, FnDecl, Interner, Item, Name, Span}
+import syntax::{Diagnostic, FnDecl, Interner, Item, Name, Span, Token, lex, lexAt}
 
 /// A diagnostic's fix, as the editor offers it: a title, the diagnostic, and
 /// the edits, by file.
@@ -54,7 +54,8 @@ pub fn diagnosticsOf(
 	for root in roots {
 		var .Ok(loaded) = loadOverlaid(root, .Tests, &overlay, threads) else continue
 		var timings = Timings()
-		val checked = checkLoaded(&var loaded, &var timings)
+		var checked = checkLoaded(&var loaded, &var timings)
+		checkEntry(&var checked, &loaded.interner)
 		for (name, _, _) in loaded.sources.entries() do
 			if onDisk(name) then
 				reached.add(canonicalFile(name))
@@ -411,16 +412,71 @@ fn onDisk(name: str): bool = !path::root(name).isEmpty()
 /// standard library's, the name the compiler gives it.
 fn fileIdentity(name: str): String = if onDisk(name) then canonicalFile(name) else name
 
+/// What a rename writes at a place: the new name; or, at an argument
+/// written once, `old:`, whose value is renamed, the old name given the new
+/// as its value, `old: new`; or, where the field or the parameter is
+/// renamed, the new name given the old, `new: old`. A pattern's binder that
+/// names its field and binds a local of the same name, `x` or `var x` in
+/// `(x, ..)`, is written out the same way, with the `var` kept on the
+/// local: `x: var new`, `new: var x`.
+enum Renamed {
+	Name
+	Value(old: String, isVar: bool)
+	Label(old: String, isVar: bool)
+}
+
+/// What is written beside a name, past spaces and comments: where a colon
+/// that follows it ends, and whether a `,` or the `)` follows that, as
+/// after an argument written once, `name:`; and where a `var` just before
+/// it begins.
+struct Beside {
+	colon: Option<u32> = .None
+	once: bool = false
+	keyword: Option<u32> = .None
+}
+
+/// The tokens of a program's files, each file lexed the first time a name
+/// in it is asked about.
+struct Tokens {
+	files: Map<u32, Vec<Token>> = Map()
+}
+
+extend Tokens {
+	/// What is written beside the name at `span`.
+	var fn beside(sources: &Sources, span: Span): Beside = {
+		val .Some((_, text, base)) = sources.of(span) else return Beside()
+		if !self.files.contains(&base) {
+			var interner = Interner::new()
+			val lexed = lexAt(text, base, &var interner)
+			self.files.put(base, lexed.tokens)
+		}
+		val .Some(tokens) = self.files.get(&base) else return Beside()
+		val .Ok(at) = tokens.binarySearchBy((t: &Token) => t.span.lo.compare(&span.lo)) else {
+			return Beside()
+		}
+		var beside = Beside()
+		if at > 0 && tokens[at - 1].kind is .Var then
+			beside.keyword = tokens[at - 1].span.lo
+
+		if at + 1 < tokens.len() && tokens[at + 1].kind is .Colon {
+			beside.colon = tokens[at + 1].span.hi
+			beside.once = at + 2 < tokens.len() && tokens[at + 2].kind is .Comma | .RParen
+		}
+		return beside
+	}
+}
+
 /// Every place that names what is at `position`, in every program checked,
-/// as `(uri, range)`; with the declaration's own name, where `declaration`
-/// says so. Nothing where nothing with a declaration is there.
+/// as `(uri, range)`, and what a rename writes there for its name; with the
+/// declaration's own name, where `declaration` says so. Nothing where
+/// nothing with a declaration is there.
 fn occurrences(
 	programs: &[(Loaded, Program)],
 	open: &[OpenFile],
 	file: &OpenFile,
 	position: &Position,
 	declaration: bool,
-): Option<Vec<(String, Range, Option<String>)>> = {
+): Option<Vec<(String, Range, Renamed)>> = {
 	val (first, hit) = hitIn(&programs, &file, &position)?
 	val declared = hit.declared?
 	val firstLoaded = &programs[first].0
@@ -441,8 +497,9 @@ fn occurrences(
 		.None => .None
 	}
 	var places = Places::of(&open)
-	var found: Vec<(String, Range, Option<String>)> = Vec()
+	var found: Vec<(String, Range, Renamed)> = Vec()
 	for (loaded, program) in programs {
+		var tokens = Tokens()
 		var start: Option<u32> = .None
 		for (entry, _, at) in loaded.sources.entries() do
 			if start.isNone() && fileIdentity(entry) == identity then
@@ -455,43 +512,44 @@ fn occurrences(
 		var spans = referencesTo(&program, &loaded.interner, written, here, &sources)
 		if !declaration && sources.of(here) is .Some((_, text, at)) {
 			if nameIn(text, at, here, written, &none) is .Some(itself) then
-				spans.retain((s) => s != itself)
+				spans.retain((s) => s.0 != itself)
 		}
 		// `import shapes::{area}` names it too.
 		if importedFrom is .Some(module) {
 			for span in importedAs(&loaded, module, written) do
-				spans.push(span)
+				spans.push((span, .Mention))
 		}
-		for span in spans {
-			// An argument written once, `name:`, names both the parameter and
-			// the value: its place takes the colon in, and says the name.
-			val short = writtenOnce(&loaded.sources, span)
-			val at = if short then Span::new(span.lo, span.hi + 1) else span
-			val said: Option<String> = if short then String::of(written) else .None
+		for (span, role) in spans {
+			// An argument written once, `name:`, names both the field or the
+			// parameter and the value: where only one of them is renamed, its
+			// place takes the colon in, and the other keeps the name. A
+			// pattern's binder written as its field's name alone, `x` in
+			// `(x, ..)`, names both with no colon: where one is renamed, the
+			// binder is written out whole, its `var` with it.
+			val beside = tokens.beside(&loaded.sources, span)
+			val short = role != .Both && beside.once
+			val bare = role is .Label | .Shared && beside.colon.isNone()
+			val at = match beside.colon {
+				.Some(end) if short => Span::new(span.lo, end)
+				_ if bare => Span::new(beside.keyword.unwrapOr(span.lo), span.hi)
+				_ => span
+			}
+			val isVar = bare && beside.keyword.isSome()
+			val renamed = match role {
+				.Mention | .Shared if short || bare => Renamed::Value(
+					old: String::of(written),
+					isVar:,
+				)
+				.Label if short || bare => Renamed::Label(old: String::of(written), isVar:)
+				_ => Renamed::Name
+			}
 			if places.locate(&loaded.sources, at) is .Some((uri, range)) &&
 				!found.any((f) => f.0 == uri && f.1 == range) {
-				found.push((uri, range, said))
+				found.push((uri, range, renamed))
 			}
 		}
 	}
 	return found
-}
-
-/// Whether the name at `span` is an argument written once, `name:` before a
-/// `,` or the `)`: a colon follows it, and then one of those.
-fn writtenOnce(sources: &Sources, span: Span): bool = {
-	val .Some((_, text, base)) = sources.of(span) else return false
-	val after = (span.hi - base) as i64
-	if after >= text.len() || text.items()[after] != b':' then
-		return false
-
-	for b in text.items()[after + 1..text.len()].copies() {
-		if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' then
-			continue
-
-		return b == b',' || b == b')'
-	}
-	return false
 }
 
 /// Where the imports of `loaded`'s modules name the item `name` of the
@@ -539,6 +597,20 @@ pub fn references(
 	return places
 }
 
+/// Whether `word` is a name as the lexer reads one: a single identifier,
+/// and nothing else, so that neither a keyword, nor `_`, nor a letter the
+/// lexer does not take in a name is one, and a word that is a keyword only
+/// where it is written, as `from` is, is.
+fn isName(word: str): bool = {
+	var interner = Interner::new()
+	val lexed = lex(word, &var interner)
+	if !lexed.diagnostics.isEmpty() || lexed.tokens.len() != 2 then
+		return false
+
+	val token = &lexed.tokens[0]
+	return token.kind is .Ident(_) && token.span == Span::new(0, word.len() as u32)
+}
+
 /// Every place that names what is at a position, renamed `new`: the edits,
 /// or why it cannot be.
 pub fn rename(
@@ -548,13 +620,7 @@ pub fn rename(
 	position: &Position,
 	new: str,
 ): Result<WorkspaceEdit, String> = {
-	var isName = !new.isEmpty()
-	for (i, c) in new.chars().enumerate() {
-		val fits = if i == 0 then c.isLetter() || c == '_' else c.isAlphanumeric() || c == '_'
-		if !fits then
-			isName = false
-	}
-	if !isName || isKeyword(new) then
+	if !isName(new) then
 		return .Err("`\(new)` is not a name")
 
 	val .Some(found) = occurrences(&programs, &open, &file, &position, true) else {
@@ -567,12 +633,11 @@ pub fn rename(
 			return .Err("it is declared in the standard library")
 
 	var changes: Map<String, Vec<TextEdit>> = Map()
-	for (uri, range, short) in move found {
-		// An argument written once, `old:`, keeps its name and is given the
-		// new one as its value: `old: new`.
-		val newText = match short {
-			.Some(old) => "\(old): \(new)"
-			.None => new
+	for (uri, range, renamed) in move found {
+		val newText = match renamed {
+			.Name => String::of(new)
+			.Value(old, isVar) => if isVar then "\(old): var \(new)" else "\(old): \(new)"
+			.Label(old, isVar) => if isVar then "\(new): var \(old)" else "\(new): \(old)"
 		}
 		changes.atOrPut(uri, Vec()).push(TextEdit(range: move range, newText:))
 	}
@@ -708,6 +773,8 @@ extend Outline {
 		.Extend(x) => {
 			val parts: Vec<String> = x.path.map((n) => self.name(&n))
 			var name = match x.sliceOf {
+				.Some(element) if x.arrayLength is .Some(length) =>
+					"extend [\(self.name(&element)); \(self.name(&length))]"
 				.Some(element) => "extend [\(self.name(&element))]"
 				.None if x.boxed.isSome() => "extend own<\(parts.join("::"))>"
 				.None => "extend \(parts.join("::"))"
@@ -719,7 +786,7 @@ extend Outline {
 			}
 			val at = if x.path.isEmpty() then x.span else x.path[0].span
 			val children: Vec<DocumentSymbol> = x.methods.map((m) => self.function(&m))
-			Option::Some(self.symbol(name, OBJECT, x.span, at, children))
+			self.symbol(name, OBJECT, x.span, at, children)
 		}
 		.Extern(e) => {
 			var children: Vec<DocumentSymbol> = [for f in e.fns {
@@ -741,7 +808,7 @@ extend Outline {
 				if e.abi.hi <= self.text.len() && e.abi.lo <= e.abi.hi then
 					self.text[e.abi.lo..e.abi.hi]
 				else ""
-			Option::Some(self.symbol("extern \(abi)", NAMESPACE, e.span, e.abi, children))
+			self.symbol("extern \(abi)", NAMESPACE, e.span, e.abi, children)
 		}
 	}
 }

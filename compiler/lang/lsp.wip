@@ -8,14 +8,25 @@
 // and the program is checked once after them: once the editor has been
 // quiet a moment, so that a word typed is checked once and not at every
 // key, and at the latest a while after the first edit not yet checked.
+//
+// A program may ask the editor to show a place in it (`std::editor`): it
+// writes a request into a directory every server watches, from a thread
+// of its own that hands a message in among the editor's, and a server
+// that has checked the file's program asks its editor to show it.
 
 import std::collections::{Map, Set}
-import std::future::{Future, channel}
+import std::editor
+import std::fs
+import std::future::{Future, Sender, channel}
 import std::io
+import std::io::{Event, EventQueue}
 import std::json
 import std::json::{Json}
 import std::libc
+import std::path
+import std::time
 import std::time::{Duration, Instant}
+import std::watch::{Watcher}
 import hir::{Program}
 
 /// How long the editor is quiet, in milliseconds, before what it sent is
@@ -27,17 +38,43 @@ val QUIET_MILLIS: i64 = 150
 /// quiet that long.
 val LONGEST_MILLIS: i64 = 750
 
+/// The messages the server hands itself: a program asked the editor to
+/// show a place; the editor's input ended; what the editor sent was not a
+/// message.
+val SHOW: str = "wip/show"
+val ENDED: str = "wip/ended"
+val MALFORMED: str = "wip/malformed"
+
+/// How long, in seconds, a request to show a place is kept before a server
+/// lets it go.
+val SHOWN_FOR: i64 = 60
+
 /// Runs the server until the editor says `exit`, and ends the process with
 /// the code it ends with: the thread that reads may be waiting for input
 /// that will never come, which a server that returned would wait for too.
 pub fn serve(threads: i64): never = {
 	val (sender, messages) = channel<Json>()
-	val reading = Future::run(own () => {
-		var input = io::stdin()
-		while readMessage(&var input) is .Ok(.Some(message)) do
-			sender.send(message)
-	})
-	var server = Server(threads:)
+	val asked = sender.another()
+	val reading = Future::run(
+		own () => {
+			var input = io::stdin()
+			while true {
+				match readMessage(&var input) {
+					.Message(message) => sender.send(message)
+					// Answered by the thread that writes, and read past.
+					.Malformed(why) => sender.send(
+						object([("method", jsonText(MALFORMED)), ("params", jsonText(why))]),
+					)
+					.Ended => break
+				}
+			}
+			// Said as a message, since the thread that watches for requests
+			// keeps the channel open.
+			sender.send(object([("method", jsonText(ENDED))]))
+		},
+	)
+	val watching = Future::run(own () => watchRequests(&asked))
+	var server = Server(threads:, started: time::now())
 	while messages.receive() is .Some(message) {
 		var next: Option<Json> = message
 		// When the first edit not yet checked came.
@@ -100,11 +137,27 @@ struct Server {
 	shutDown: bool = false
 	/// How many threads each check splits its work across.
 	threads: i64
+	/// Whether the editor shows a document a server asks it to.
+	showsDocuments: bool = false
+	/// When the server started, in seconds since 1970: a request older is
+	/// not its to show.
+	started: i64
+	/// Each request to show a place handled, by its file, and when it was
+	/// written, in nanoseconds.
+	shown: Map<String, i64> = Map()
+	/// How many requests the server has made of the editor.
+	asked: i64 = 0
 }
 
 extend Server {
 	/// Handles one message; the exit code once the editor says `exit`.
 	var fn handle(message: Json): Option<i64> = {
+		// JSON-RPC answers what is not a request, nor a notification, with
+		// no id, as it cannot know one.
+		if !(message is .Object(_)) {
+			writeMessage(refusal(-32600, "a message that is not an object"))
+			return .None
+		}
 		val method = textAt(&message, ["method"])
 		val params = fieldAt(&message, ["params"])
 		val .Some(id) = message.get("id") else return self.notified(method, &params)
@@ -135,7 +188,12 @@ extend Server {
 	/// The result of a request, or the code and the words of its error.
 	var fn answer(method: str, params: &Json): Result<Json, (i64, String)> = {
 		val result: Json = match method {
-			"initialize" => json::toJson(capabilities())
+			"initialize" => {
+				self.showsDocuments =
+					fieldAt(&params, ["capabilities", "window", "showDocument", "support"]) ==
+						Json::Bool(true)
+				json::toJson(capabilities())
+			}
 			"shutdown" => {
 				self.shutDown = true
 				Json::Null
@@ -202,6 +260,10 @@ extend Server {
 	var fn notified(method: str, params: &Json): Option<i64> = {
 		match method {
 			"exit" => return .Some(if self.shutDown then 0 else 1)
+			// The editor went away without saying `exit`.
+			"wip/ended" => return 1
+			"wip/show" => self.showRequested()
+			"wip/malformed" => writeMessage(refusal(-32700, params.asText().unwrapOr("")))
 			"textDocument/didOpen" => {
 				val .Ok(given) = json::fromJson<DidOpen>(params.clone()) else return .None
 				self.opened(given.textDocument.uri, given.textDocument.text.clone())
@@ -234,6 +296,90 @@ extend Server {
 			_ => {}
 		}
 		return .None
+	}
+
+	/// Each request to show a place written since it was last looked at,
+	/// shown where the server has checked the file's program; each older
+	/// than `SHOWN_FOR` let go.
+	var fn showRequested() = {
+		val directory = editor::requests()
+		val .Ok(entries) = fs::readDir(directory) else return
+		val now = time::now()
+		for entry in entries {
+			if !entry.name.endsWith(".json") || entry.name.startsWith(".") then
+				continue
+
+			val file = path::join(directory, &entry.name)
+			val .Ok(about) = fs::meta(&file) else continue
+			if about.modified < now - SHOWN_FOR {
+				// Another server may have let it go first.
+				if fs::removeFile(&file).isErr() then
+					continue
+
+				continue
+			}
+			val written = about.modified * 1_000_000_000 + about.modifiedNanos
+			if about.modified < self.started ||
+				self.shown.get(&file) is .Some(seen) && seen == written {
+				continue
+			}
+
+			// One not written whole yet, as a program that writes it in two
+			// steps leaves it between them, is not taken as handled: it is
+			// read again once it is whole, which a coarse clock may give the
+			// same time.
+			val .Ok(text) = fs::readFile(&file) else continue
+			val .Ok(request) = json::parse(&text) else continue
+			self.shown.put(file.clone(), written)
+			self.show(
+				textAt(&request, ["file"]),
+				intOf(fieldAt(&request, ["line"])),
+				intOf(fieldAt(&request, ["column"])),
+			)
+		}
+	}
+
+	/// The editor asked to show `file` at `line` and `column`, counted from
+	/// 1 as the compiler counts them, and take the focus, where it shows
+	/// documents and the server has checked a program the file is in. The
+	/// column is read in the file as it is on disk, which the program was
+	/// built from, not as the editor holds it, unsaved. The file is the one
+	/// a program's source is, by whatever path each names it: a program
+	/// makes its path whole from the directory it runs in, which the system
+	/// answers with links resolved, while the editor may have opened the
+	/// project through one. The editor is asked to show it by the name it
+	/// gave, so that it shows the buffer it has.
+	var fn show(file: str, line: i64, column: i64) = {
+		if !self.showsDocuments then
+			return
+
+		val wanted = fileIdentity(file)
+		var known: Option<String> = .None
+		for (loaded, _) in self.programs {
+			for (name, _, _) in loaded.sources.entries() do
+				if known.isNone() && onDisk(name) && fileIdentity(name) == wanted then
+					known = name.clone()
+		}
+		val .Some(name) = known else return
+		val .Ok(text) = fs::readFile(&name) else return
+		val lines = Lines::of(&text)
+		val at = lines.position(offsetOfPlace(lines.text, line, column))
+		self.asked += 1
+		writeMessage(
+			object([
+				("jsonrpc", jsonText("2.0")),
+				("id", jsonText("wip-show-\(self.asked)")),
+				("method", jsonText("window/showDocument")),
+				(
+					"params",
+					object([
+						("uri", jsonText(uriOf(&name))),
+						("takeFocus", Json::Bool(true)),
+						("selection", json::toJson(Range(start: at, end: at))),
+					]),
+				),
+			]),
+		)
 	}
 
 	var fn opened(uri: str, text: String) = {
@@ -419,6 +565,14 @@ fn paramsOf<T: Decode>(params: &Json): Result<T, (i64, String)> = match json::fr
 	.Err(error) => .Err((-32602, "the request's parameters: \(error.message)"))
 }
 
+/// An error that answers no request: one in a message the server could
+/// not read as one.
+fn refusal(code: i64, said: str): Json = object([
+	("jsonrpc", jsonText("2.0")),
+	("id", Json::Null),
+	("error", object([("code", Json::Int(code)), ("message", jsonText(said))])),
+])
+
 /// What the server can do, as `initialize` answers.
 fn capabilities(): InitializeResult = InitializeResult(
 	capabilities: ServerCapabilities(
@@ -431,6 +585,61 @@ fn capabilities(): InitializeResult = InitializeResult(
 	),
 	serverInfo: ServerInfo(name: "wip", version: described()),
 )
+
+/// Each change of the directory a program writes its requests to show a
+/// place in, made where it is not there, handed in as the message
+/// `wip/show`, for as long as the server runs; nothing where the system
+/// cannot watch it.
+fn watchRequests(asked: &Sender<Json>) = {
+	val directory = editor::requests()
+	if !fs::exists(directory) && fs::makeDirs(directory).isErr() then
+		return
+
+	val .Ok(var watcher) = Watcher::new() else return
+	if watcher.watch(directory).isErr() then
+		return
+
+	val .Ok(var queue) = EventQueue::new() else return
+	if queue.add(watcher.descriptor(), .Read, 0).isErr() then
+		return
+
+	var events: Vec<Event> = Vec()
+	while true {
+		events.clear()
+		if queue.wait(.None, &var events).isErr() then
+			return
+
+		if !watcher.changed().isEmpty() then
+			asked.send(object([("method", jsonText(SHOW))]))
+	}
+}
+
+/// The byte offset of the place the compiler counts as `line` and
+/// `column` in `text`, each from 1, the column in characters: the line's
+/// end where the line is shorter, and the text's where it has fewer lines.
+fn offsetOfPlace(text: str, line: i64, column: i64): i64 = {
+	var at = 0
+	var current = 1
+	while current < line && at < text.len() {
+		if text[at] == b'\n' then
+			current += 1
+
+		at += 1
+	}
+	var counted = 1
+	while counted < column && at < text.len() && text[at] != b'\n' {
+		val (_, width) = text.charAt(at)
+		at += width
+		counted += 1
+	}
+	return at
+}
+
+/// A whole number of JSON's, or 0.
+fn intOf(value: &Json): i64 = match value {
+	.Int(number) => number
+	_ => 0
+}
 
 /// A list of texts.
 fn texts(items: &[str]): Vec<String> = {

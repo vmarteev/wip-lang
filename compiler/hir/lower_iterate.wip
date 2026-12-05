@@ -42,11 +42,8 @@ struct SequenceOf {
 extend Lowerer {
 	/// The first argument of a type parameter's constraint by an interface:
 	/// what it is constrained to walk or lend.
-	fn constrainedElem(param: TyParam, interfaceId: InterfaceId): Option<Ty> = {
-		if param.index >= self.typeParams.len() then
-			return .None
-
-		for c in self.typeParams[param.index].interfaces {
+	fn constrainedElem(ty: Ty, interfaceId: InterfaceId): Option<Ty> = {
+		for c in self.constraintsOf(ty)? {
 			if c.interfaceId == interfaceId {
 				val list = self.program.types.list(c.args)
 				return if list.isEmpty() then .None else list[0]
@@ -76,8 +73,8 @@ extend Lowerer {
 		val interfaceId = self.program.preludeItems.interfaceOf(.Iterator)?
 		var method = self.program.interfaces[interfaceId].methods[0].id
 		var args: Vec<Ty> = Vec()
-		if self.kind(ty) is .Param(param) {
-			val elem = self.constrainedElem(param, interfaceId)?
+		if self.constraintsOf(ty).isSome() {
+			val elem = self.constrainedElem(ty, interfaceId)?
 			args = [ty, elem]
 		} else {
 			val owner = self.ownerOf(ty)?
@@ -117,8 +114,8 @@ extend Lowerer {
 		// replaces.
 		var method = self.program.interfaces[interfaceId].methods[0].id
 		var args: Vec<Ty> = Vec()
-		if self.kind(ty) is .Param(param) {
-			val iterator = self.constrainedElem(param, interfaceId)?
+		if self.constraintsOf(ty).isSome() {
+			val iterator = self.constrainedElem(ty, interfaceId)?
 			args = [ty, iterator]
 		} else {
 			val owner = self.ownerOf(ty)?
@@ -131,6 +128,7 @@ extend Lowerer {
 			args = self.ownerArgs(ty)
 		}
 		val iterator = self.program.types.subst(self.program.fns[method].ret, &args)
+		self.knowDecided(iterator)
 		val next = self.iteratorOf(iterator)?
 		val span = self.state.body.exprs[moved].span
 		val typeArgs = self.program.types.internList(&args)
@@ -191,9 +189,13 @@ extend Lowerer {
 				self.alloc(.Local(local), ty, span)
 			}
 			else => {
+				// Walked where it is, it is changed: a closure that captured it
+				// writes it.
+				self.noteCaptureWritten(walked)
 				if !self.writable(walked) then
 					self.walkedUnchangeable(walked)
 
+				self.placeWorkedOutOnce(walked, &var stmts)
 				walked
 			}
 		}
@@ -242,6 +244,66 @@ extend Lowerer {
 		return .Expr(block)
 	}
 
+	/// Makes a place that a loop lends on every pass the same place on every
+	/// pass, and works out what it is made of once, before the loop: each
+	/// index, bound of a range and argument of a call the place is reached
+	/// through, in the order written. A place lent to such a call is made so
+	/// in turn.
+	var fn placeWorkedOutOnce(id: ExprId, stmts: &var Vec<StmtId>) = {
+		match self.state.body.exprs[id].kind.clone() {
+			.Field(base, ..) | .Deref(inner: base) | .Ref(inner: base) => self.placeWorkedOutOnce(
+				base,
+				&var stmts,
+			)
+			.Index(base, index) => {
+				self.placeWorkedOutOnce(base, &var stmts)
+				val fixed = self.workedOutOnce(index, &var stmts)
+				self.state.body.exprs[id].kind = .Index(base:, index: fixed)
+			}
+			.SubSlice(base, lo, hi) => {
+				self.placeWorkedOutOnce(base, &var stmts)
+				val low = match lo {
+					.Some(e) => Option::Some(self.workedOutOnce(e, &var stmts))
+					.None => .None
+				}
+				val high = match hi {
+					.Some(e) => Option::Some(self.workedOutOnce(e, &var stmts))
+					.None => .None
+				}
+				self.state.body.exprs[id].kind = .SubSlice(base:, lo: low, hi: high)
+			}
+			// A projection's place lies in what it is lent: what it is lent is
+			// made the same place, and what it is given by value is given the
+			// value worked out once.
+			.Call(callee, args, typeArgs, order) => {
+				var fixed = args.clone()
+				for i in evaluationOrder(&order, args.len()) {
+					if self.state.body.exprs[args[i]].kind is .Ref(..) then
+						self.placeWorkedOutOnce(args[i], &var stmts)
+					else
+						fixed[i] = self.workedOutOnce(args[i], &var stmts)
+				}
+				self.state.body.exprs[id].kind = .Call(callee:, args: fixed, typeArgs:, order:)
+			}
+			_ => {}
+		}
+	}
+
+	/// A value worked out once, before a loop, where it is plain data, which
+	/// the loop can read again: in a variable of the loop's own, which a
+	/// change to a variable it reads leaves as it was. A constant is left as
+	/// it is, and so is what owns memory or borrows, which a call is given
+	/// anew on each pass.
+	var fn workedOutOnce(value: ExprId, stmts: &var Vec<StmtId>): ExprId = {
+		val ty = self.tyOf(value)
+		if self.state.body.exprs[value].kind is .Int(..) | .Bool(..) || !self.plainData(ty) then
+			return value
+
+		val span = self.state.body.exprs[value].span
+		val local = self.walkedLocal(ty, value, span, &var stmts)
+		return self.alloc(.Local(local), ty, span)
+	}
+
 	/// The method of an implementation of the given name.
 	fn methodNamedIn(methods: &[FnId], name: str): Option<FnId> = {
 		for m in methods do
@@ -257,8 +319,8 @@ extend Lowerer {
 		val interfaceId = self.program.preludeItems.interfaceOf(.Sequence)?
 		var methods: Vec<FnId> = Vec()
 		var args: Vec<Ty> = Vec()
-		if self.kind(ty) is .Param(param) {
-			val elem = self.constrainedElem(param, interfaceId)?
+		if self.constraintsOf(ty).isSome() {
+			val elem = self.constrainedElem(ty, interfaceId)?
 			for m in self.program.interfaces[interfaceId].methods do
 				methods.push(m.id)
 
@@ -309,7 +371,10 @@ extend Lowerer {
 		val place = if self.placeRoot(walked) is .NotAPlace {
 			val local = self.walkedLocal(ty, walked, span, &var stmts)
 			self.alloc(.Local(local), ty, span)
-		} else walked
+		} else {
+			self.placeWorkedOutOnce(walked, &var stmts)
+			walked
+		}
 		val index = self.state.body.locals.add(Local(
 			name: Symbol::walked(),
 			ty: I64,
@@ -374,7 +439,9 @@ extend Lowerer {
 		// Writing through the binding writes the element, which is what the
 		// walk is for: the container, which the `match` holds, is what may not
 		// change.
+		val before = self.state.body.locals.len()
 		val pattern = self.elementPattern(&binding, elementTy, sequence.elem, kind, .None)
+		self.aliasesInto(before, element)
 		val bodySpan = body.span
 		val (userBlock, userTy) = self.typedLoopBody(label, &body)
 		val user = self.alloc(.Block(userBlock), userTy, bodySpan)

@@ -37,17 +37,23 @@ extern "C" {
 	fn SSL_get_verify_result(ssl: ptr<u8>): i64
 	fn X509_verify_cert_error_string(code: i64): cstring
 	fn ERR_get_error(): u64
+	fn ERR_peek_error(): u64
 	fn ERR_error_string_n(code: u64, into: ptr<u8>, length: size_t)
 	fn ERR_clear_error()
 	fn SSL_read(ssl: ptr<u8>, into: ptr<u8>, count: c_int): c_int
 	fn SSL_write(ssl: ptr<u8>, bytes: ptr<u8>, count: c_int): c_int
-	fn SSL_pending(ssl: ptr<u8>): c_int
 	fn SSL_shutdown(ssl: ptr<u8>): c_int
 }
 
+extern "C" {
+	fn inet_pton(family: c_int, text: cstring, into: ptr<u8>): c_int
+}
+
+val AF_INET: c_int = 2
+val AF_INET6: c_int = 10
+
 val SSL_VERIFY_PEER: c_int = 1
 val SSL_CTRL_SET_TLSEXT_HOSTNAME: c_int = 55
-val SSL_OP_IGNORE_UNEXPECTED_EOF: u64 = 128
 val SSL_ERROR_SSL: c_int = 1
 val SSL_ERROR_WANT_READ: c_int = 2
 val SSL_ERROR_WANT_WRITE: c_int = 3
@@ -57,6 +63,7 @@ val X509_V_OK: i64 = 0
 
 fn connected(host: str, port: u16, within: Option<Duration>): Result<TlsStream, TlsError> = {
 	val started = Instant::now()
+	val address = isAddress(host)?
 	val opened = match within {
 		.Some(length) => Stream::tcpWithin(host, port, length)
 		.None => Stream::tcp(host, port)
@@ -71,29 +78,32 @@ fn connected(host: str, port: u16, within: Option<Duration>): Result<TlsStream, 
 
 	SSL_CTX_set_default_verify_paths(context)
 	SSL_CTX_set_verify(context, SSL_VERIFY_PEER, null)
-	SSL_CTX_set_options(context, SSL_OP_IGNORE_UNEXPECTED_EOF)
 	val ssl = SSL_new(context)
 	if ssl.isNull {
 		SSL_CTX_free(context)
 		return .Err(.Handshake(lastSslError()))
 	}
 	val tls = TlsStream(stream:, ssl:, context:, timeout: millisOf(within))
-	SSL_set_fd(ssl, tls.stream.descriptor())
+	if SSL_set_fd(ssl, tls.stream.descriptor()) != 1 then
+		return .Err(.Handshake(lastSslError()))
+
+	// Without what the certificate is to be checked for, OpenSSL checks
+	// only that someone it trusts signed it, for whatever name.
 	var name = String::of(host)
-	if isAddress(host) then
-		X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), name.toCstring())
-	else {
-		SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, 0, name.toCstring())
-		SSL_set1_host(ssl, name.toCstring())
-	}
+	val checked =
+		if address then X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), name.toCstring()) == 1
+		else SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, 0, name.toCstring()) == 1 &&
+			SSL_set1_host(ssl, name.toCstring()) == 1
+	if !checked then
+		return .Err(.Certificate("it cannot be checked for `\(host)`: \(lastSslError())"))
 
-	// With a time to keep to, the handshake does not block: it stops where
-	// it waits for the server, and waits as long as is left. Without one,
-	// it stops only where it failed.
-	val timed = within.isSome()
-	if timed then
-		tls.stream.setBlocking(false).mapErr(TlsError::Io)?
-
+	// The socket does not block: the handshake, and every read and write
+	// after it, stops where it waits for the server, and waits there as
+	// long as is left. A blocking read could wait past its time inside
+	// OpenSSL, for the rest of a record or for data after a record that is
+	// not, as a ticket for the next connection.
+	tls.stream.setBlocking(false).mapErr(TlsError::Io)?
+	val millis = millisOf(within)
 	ERR_clear_error()
 	while true {
 		val answer = quietly(() => SSL_connect(ssl))
@@ -101,20 +111,8 @@ fn connected(host: str, port: u16, within: Option<Duration>): Result<TlsStream, 
 			break
 
 		val kind = SSL_get_error(ssl, answer)
-		if timed && (kind == SSL_ERROR_WANT_READ || kind == SSL_ERROR_WANT_WRITE) {
-			val left = millisOf(within) - started.elapsed().asMillis()
-			if left <= 0 then
-				return .Err(.Io(.TimedOut))
-
-			val events = if kind == SSL_ERROR_WANT_READ then libc::POLLIN else libc::POLLOUT
-			var fds = [libc::PollFd(fd: tls.stream.descriptor(), events:, answered: 0)]
-			val ready = libc::poll(&var fds, left as c_int)
-			if ready == 0 then
-				return .Err(.Io(.TimedOut))
-
-			if ready < 0 && io::lastError() != .Interrupted then
-				return .Err(.Io(io::lastError()))
-
+		if kind == SSL_ERROR_WANT_READ || kind == SSL_ERROR_WANT_WRITE {
+			awaited(&tls.stream, kind, started, millis).mapErr(TlsError::Io)?
 			continue
 		}
 		val verified = SSL_get_verify_result(ssl)
@@ -126,10 +124,34 @@ fn connected(host: str, port: u16, within: Option<Duration>): Result<TlsStream, 
 
 		return .Err(.Handshake(lastSslError()))
 	}
-	if timed then
-		tls.stream.setBlocking(true).mapErr(TlsError::Io)?
-
 	return tls
+}
+
+/// Waits for what OpenSSL said it wants of the socket, `kind`: something
+/// to read, or room to write, until `millis` from `started`, -1 as long as
+/// it takes. Longer answers `.TimedOut`.
+fn awaited(
+	stream: &Stream,
+	kind: c_int,
+	started: Instant,
+	millis: i64,
+): Result<void, io::IoError> = {
+	while true {
+		// A wait of more than a poll's longest, about 24.8 days, is several.
+		val left = if millis < 0 then 0x7FFFFFFF as i64 else millis - started.elapsed().asMillis()
+		if left <= 0 then
+			return .Err(.TimedOut)
+
+		val waited =
+			if kind == SSL_ERROR_WANT_WRITE then stream.waitWritable(Duration::millis(left))
+			else stream.waitReadable(Duration::millis(left))
+		match waited {
+			.Ok(_) => return
+			.Err(.TimedOut) => {}
+			.Err(error) => return .Err(error)
+		}
+	}
+	return
 }
 
 /// What OpenSSL answers for `call`, which may write to the socket: with
@@ -145,6 +167,19 @@ fn quietly(call: &() => c_int): c_int = {
 	return answer
 }
 
+/// Whether what OpenSSL last said went wrong is that the socket ended
+/// before TLS said the connection was over: its library and reason, in a
+/// code whose top bit is not set, which marks a failure of the system.
+fn endedUnexpectedly(): bool = {
+	val code = ERR_peek_error()
+	return code & 0x80000000 == 0 &&
+		(code >> 23) & 0xFF == ERR_LIB_SSL &&
+		code & 0x7FFFFF == SSL_R_UNEXPECTED_EOF_WHILE_READING
+}
+
+val ERR_LIB_SSL: u64 = 20
+val SSL_R_UNEXPECTED_EOF_WHILE_READING: u64 = 294
+
 /// What OpenSSL last said went wrong.
 fn lastSslError(): String = {
 	val code = ERR_get_error()
@@ -158,44 +193,44 @@ fn lastSslError(): String = {
 	return str::fromBytes(&room[0..end])
 }
 
-extend TlsStream {
-	/// Waits, as long as the timeout says, for bytes to read: OpenSSL may
-	/// hold some already, read from the socket with a record before them.
-	fn waitReadable(): Result<void, io::IoError> = {
-		if self.timeout < 0 || SSL_pending(self.ssl) > 0 then
-			return
-
-		return self.stream.waitReadable(Duration::millis(self.timeout))
-	}
-}
-
 extend TlsStream: io::Read {
 	var fn read(into: &var [u8]): Result<i64, io::IoError> = {
 		if into.isEmpty() then
 			return 0
 
-		self.waitReadable()?
-		ERR_clear_error()
+		val started = Instant::now()
 		val count = into.len().min(0x7FFFFFFF) as c_int
 		val ssl = self.ssl
 		val room = addressOf<u8>(&var into[0]) as ptr<u8>
-		val got = quietly(() => SSL_read(ssl, room, count))
-		if got > 0 then
-			return got as i64
+		while true {
+			ERR_clear_error()
+			val got = quietly(() => SSL_read(ssl, room, count))
+			if got > 0 then
+				return got as i64
 
-		val kind = SSL_get_error(self.ssl, got)
-		if kind == SSL_ERROR_ZERO_RETURN then
-			return 0
-
-		// A socket that ended with no word from TLS is an end too, as
-		// servers often close.
-		if kind == SSL_ERROR_SYSCALL {
-			if libc::errno() == 0 then
+			val kind = SSL_get_error(self.ssl, got)
+			if kind == SSL_ERROR_WANT_READ || kind == SSL_ERROR_WANT_WRITE {
+				awaited(&self.stream, kind, started, self.timeout)?
+				continue
+			}
+			if kind == SSL_ERROR_ZERO_RETURN then
 				return 0
 
-			return .Err(io::lastError())
+			// A socket that ended with no word from TLS of its end may have
+			// been cut short by someone between the two: OpenSSL 1.1 says so
+			// as a failure of the system with no error, and 3 as its own.
+			if kind == SSL_ERROR_SYSCALL {
+				if libc::errno() == 0 then
+					return .Err(.ConnectionReset)
+
+				return .Err(io::lastError())
+			}
+			if kind == SSL_ERROR_SSL && endedUnexpectedly() then
+				return .Err(.ConnectionReset)
+
+			return .Err(.InvalidData)
 		}
-		return .Err(.InvalidData)
+		return 0
 	}
 }
 
@@ -213,6 +248,12 @@ extend TlsStream: io::Write {
 				continue
 			}
 			val kind = SSL_get_error(self.ssl, put)
+			// A write waits for room as long as it takes, as a blocking
+			// one would; it is called again with the same bytes.
+			if kind == SSL_ERROR_WANT_READ || kind == SSL_ERROR_WANT_WRITE {
+				awaited(&self.stream, kind, Instant::now(), -1)?
+				continue
+			}
 			if kind == SSL_ERROR_SYSCALL then
 				return .Err(io::lastError())
 
@@ -231,18 +272,24 @@ extend TlsStream: Destroy {
 }
 
 /// Whether `host` is an address written out, rather than a name: a name is
-/// what a certificate is checked against and what the server is told.
-fn isAddress(host: str): bool = {
-	if host.contains(":") then
-		return true
+/// what a certificate is checked against and what the server is told, and
+/// an address is checked against the addresses it names. A host that looks
+/// like an address but is not one written out in full, as `127.1` or an
+/// IPv6 address with a zone, is refused: the system would connect to it,
+/// and OpenSSL could check the certificate for neither.
+fn isAddress(host: str): Result<bool, TlsError> = {
+	val numeric =
+		host.contains(":") || (!host.isEmpty() && host.chars().all((c) => c is '.' | '0'..='9'))
+	if !numeric then
+		return false
 
-	for at in 0..host.len() {
-		val byte = host[at]
-		if byte != b'.' && (byte < b'0' || byte > b'9') then
-			return false
-	}
-	return !host.isEmpty()
+	var text = String::of(host)
+	var room = [0 as u8; 16]
+	val family = if host.contains(":") then AF_INET6 else AF_INET
+	if inet_pton(family, text.toCstring(), addressOf<u8>(&var room[0]) as ptr<u8>) != 1 then
+		return .Err(
+			.Certificate("`\(host)` is not an address written out in full, which a certificate can be checked for"),
+		)
+
+	return true
 }
-
-@intrinsic
-fn addressOf<T>(value: &var T): ptr<void>

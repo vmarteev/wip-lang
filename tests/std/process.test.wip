@@ -117,6 +117,21 @@ fn processGivesUpOnAnAnswerThatDoesNotCome() = {
 	assert(line == "late", line.toStr())
 }
 
+/// A timeout longer than one wait of the system's, about 24.8 days of
+/// milliseconds, is waited as several, and a read that has something to
+/// read does not wait at all.
+@test
+@target(os = "macos")
+@target(os = "linux")
+fn aReadWithAVeryLongTimeoutReadsWhatCame() = {
+	var talker = Command::of("cat").connect().unwrap()
+	talker.output().setTimeout(Duration::seconds(3000000))
+	talker.writeText("soon\n").unwrap()
+	var line = String()
+	assert(talker.output().readLine(&var line).unwrap())
+	assert(line == "soon", line.toStr())
+}
+
 /// A program that has ended reads nothing more: writing to it answers
 /// `.BrokenPipe`, and does not end this program. It has ended once it is
 /// waited for, not once its output ends: a program may close its output
@@ -164,6 +179,99 @@ fn processEndsAProgramTalkedToWhereItIsDropped() = {
 		reading.writeText("left unread\n").unwrap()
 	}
 	assert(started.elapsed().asMillis() < 5000)
+}
+
+/// A program talked to that writes more than a pipe holds, none of it
+/// read, is not left waiting for a reader: dropped, its output is closed
+/// before it is waited for, and waited for, what it wrote is read and
+/// dropped, and its code kept.
+@test
+@target(os = "macos")
+@target(os = "linux")
+fn processWaitsForAProgramWhoseOutputWasNotRead() = {
+	val started = Instant::now()
+	{
+		val writing = Command::of("head").args(["-c", "1000000", "/dev/zero"]).connect().unwrap()
+	}
+	val talked = Command::of("sh").args([
+		"-c",
+		"cat > /dev/null; head -c 1000000 /dev/zero; exit 3",
+	])
+		.connect()
+		.unwrap()
+	assert(talked.wait() == .Code(3), "its own code, not a signal")
+	assert(started.elapsed().asMillis() < 5000)
+}
+
+/// A program talked to that ends at once, leaving a program it started
+/// running with its output, is waited for alone: not until the one it left
+/// running, which holds its output open, ends too.
+@test
+@target(os = "macos")
+@target(os = "linux")
+fn processWaitsForAProgramTalkedToNotForOneItLeftRunning() = {
+	val started = Instant::now()
+	val talked = Command::of("sh").args(["-c", "sleep 5 & echo started; exit 4"]).connect().unwrap()
+	assert(talked.wait() == .Code(4))
+	assert(started.elapsed().asMillis() < 3000, "not as long as the one left running")
+}
+
+/// A program launched is waited for by a thread of its own, so that once
+/// it ends nothing is left of it: `ps` finds no such process, rather than
+/// one that ended and was never waited for.
+@test
+@target(os = "macos")
+@target(os = "linux")
+fn processLeavesNothingOfAProgramLaunched() = {
+	val dir = fs::TempDir::new().unwrap()
+	val told = dir.join("pid")
+	Command::of("sh").arg("-c")
+		.arg("echo $$ > \"$0.new\" && mv \"$0.new\" \"$0\"")
+		.arg(told)
+		.launch()
+		.unwrap()
+	val began = Instant::now()
+	var pid = String()
+	while pid.isEmpty() && began.elapsed().asMillis() < 5000 {
+		if fs::readFile(told) is .Ok(text) then
+			pid = text.trim()
+		else
+			sleep(Duration::millis(10))
+	}
+	assert(!pid.isEmpty(), "the program said its number")
+	var left = String::of("?")
+	while !left.isEmpty() && began.elapsed().asMillis() < 5000 {
+		val asked = Command::of("ps").args(["-o", "stat=", "-p", pid.toStr()]).output().unwrap()
+		left = asked.stdout
+		if !left.isEmpty() then
+			sleep(Duration::millis(10))
+	}
+	assert(left.isEmpty(), "it was waited for, not left as \(left.trim())")
+}
+
+/// On Windows a batch file is run by `cmd.exe`, which reads its command
+/// line as a shell does: each argument still reaches it as one argument,
+/// a quote and a `&` running nothing more and a `%` reading no variable,
+/// and one with a line break, which would end the command there, is
+/// refused.
+@test
+@target(family = "windows")
+fn aBatchFileIsGivenEachArgumentAsItIs() = {
+	val dir = fs::TempDir::new().unwrap()
+	val script = dir.join("show.bat")
+	assert(fs::writeFile(script, "@echo off\r\necho said %1\r\n").isOk())
+	val .Ok(said) = Command::of(script).arg("\"&echo injected").output() else {
+		assert(false, "cmd.exe runs it")
+		return
+	}
+	assert(said.exit.success())
+	assert(said.stdout.lines().all((line) => !line.startsWith("injected")), said.stdout.toStr())
+	val .Ok(path) = Command::of(script).arg("%PATH%").output() else return
+	assert(path.stdout.contains("%PATH%"), "no variable read: \(path.stdout)")
+	assert(
+		Command::of(script).arg("one\ntwo").output() is .Err(.InvalidInput),
+		"a line break refused",
+	)
 }
 
 /// What is beside the program is beside the file it was started from.
@@ -233,6 +341,50 @@ fn aSignalLetGoIsAsItWas() = {
 	var held = libc::hidden()
 	libc::pthread_sigmask(libc::SIG_BLOCK, &none, &var held)
 	assert(libc::sigismember(&held, libc::SIGQUIT) == 0, "not held back")
+}
+
+/// A signal named twice in one `Signals` is as it was where it ends, not
+/// as the first of the two left it.
+@test
+@target(family = "unix")
+fn aSignalNamedTwiceIsAsItWas() = {
+	{
+		val signals = process::Signals::catch([process::Signal::Quit, .Quit]).unwrap()
+	}
+	assert(libc::signal(libc::SIGQUIT, libc::SIG_DFL) == libc::SIG_DFL, "not left ignored")
+	var none = libc::hidden()
+	libc::sigemptyset(&var none)
+	var held = libc::hidden()
+	libc::pthread_sigmask(libc::SIG_BLOCK, &none, &var held)
+	assert(libc::sigismember(&held, libc::SIGQUIT) != 1, "nor held back")
+}
+
+/// Where the `Signals` ends, a signal is as it was before it was caught:
+/// one ignored, as under `nohup`, is ignored still, and one this thread
+/// held back is held back still.
+@test
+@target(family = "unix")
+fn aSignalLetGoIsAsItWasBeforeItWasCaught() = {
+	libc::signal(libc::SIGQUIT, libc::SIG_IGN)
+	{
+		val signals = process::Signals::catch([process::Signal::Quit]).unwrap()
+	}
+	assert(libc::signal(libc::SIGQUIT, libc::SIG_DFL) == libc::SIG_IGN, "ignored still")
+	var quit = libc::hidden()
+	libc::sigemptyset(&var quit)
+	libc::sigaddset(&var quit, libc::SIGQUIT)
+	var before = libc::hidden()
+	libc::pthread_sigmask(libc::SIG_BLOCK, &quit, &var before)
+	{
+		val signals = process::Signals::catch([process::Signal::Quit]).unwrap()
+	}
+	var none = libc::hidden()
+	libc::sigemptyset(&var none)
+	var held = libc::hidden()
+	libc::pthread_sigmask(libc::SIG_BLOCK, &none, &var held)
+	var ignored = libc::hidden()
+	libc::pthread_sigmask(libc::SIG_SETMASK, &before, &var ignored)
+	assert(libc::sigismember(&held, libc::SIGQUIT) == 1, "held back still")
 }
 
 /// A program started while a signal is caught handles it as it would: a

@@ -17,7 +17,6 @@ import mir::{
 	Operand,
 	Place,
 	Projection,
-	Reg,
 	Rvalue,
 	Source,
 	Statement,
@@ -547,10 +546,6 @@ extend FnGen {
 		}
 	}
 
-	/// A value as another width of integer, where MIR's type and the LLVM
-	/// value differ only in that — a `bool` compared, a shift's amount. An
-	/// address and a number are never taken for each other here: MIR types an
-	/// address as one, and only a cast converts.
 	/// A float's or a pointer's bits as the integer `bits` is, for an
 	/// instruction that takes integers; an integer as it is.
 	var fn asBits(value: Val, bits: &Type): Val = {
@@ -570,6 +565,10 @@ extend FnGen {
 		return self.value(.Cast(cast:, value:, to: to.clone()), to.clone())
 	}
 
+	/// A value as another width of integer, where MIR's type and the LLVM
+	/// value differ only in that: a `bool` compared, a shift's amount. An
+	/// address and a number are never taken for each other here: MIR types an
+	/// address as one, and only a cast converts.
 	var fn coerce(value: &Val, to: Type): Value = {
 		if value.t == to then
 			return value.v.clone()
@@ -645,6 +644,7 @@ extend FnGen {
 		.VTable(interfaceId, ty) => Val::of(.Global(m.vtable(interfaceId, ty, false)), .Ptr)
 		.OwnedVTable(interfaceId, ty) => Val::of(.Global(m.vtable(interfaceId, ty, true)), .Ptr)
 		.Table(id, ..) => Val::of(.Global(m.table(id)), .Ptr)
+		.CVariable(id, ..) => Val::of(.Global(m.cGlobal(id)), .Ptr)
 		.SizeOf(of, ty) | .AlignOf(of, ty) => {
 			val layout = m.layout(of)
 			val bytes = if constant is .SizeOf(..) then layout.stride() else layout.align
@@ -657,13 +657,14 @@ extend FnGen {
 			Val::of(.Int(bytes), .I(width))
 		}
 		.FrameTables => Val::of(.Global(FRAME_TABLES), .Ptr)
+		.LocationNames => Val::of(.Global(LOCATION_NAMES), .Ptr)
 		.RuntimeWords => Val::of(.Global(RUNTIME_WORDS), .Ptr)
 		.ThreadWords => Val::of(.Global(THREAD_WORDS), .Ptr)
-		.DebugBuild => Val::of(.Int(if m.optimize then 0 else 1), .I(8))
 		.DropFn(ty) => Val::of(.Global(m.dropFn(ty, false)), .Ptr)
 		.BlockInvoke(of) => Val::of(.Global(m.blockInvoke(of)), .Ptr)
-		// A part of a call's place: its file and line as a panic names them,
-		// and its function as a trace does.
+		// A part of a call's place: its line and column, and the numbers of
+		// its file, as a panic names it, and its function, as a trace does,
+		// in the program's table of names.
 		.Located(at, part, function) => {
 			val (file, line, column) = (m.locations)(at)
 			val name = match function {
@@ -671,12 +672,10 @@ extend FnGen {
 				.None => String()
 			}
 			match part {
-				.File => Val::of(.Global(m.text(file)), .Ptr)
-				.FileLength => Val::of(.Int(file.len() as i64), .I(64))
 				.Line => Val::of(.Int(line as i64), .I(64))
 				.Column => Val::of(.Int(column as i64), .I(64))
-				.Function => Val::of(.Global(m.text(name)), .Ptr)
-				.FunctionLength => Val::of(.Int(name.len() as i64), .I(64))
+				.File => Val::of(.Int(m.locationNames.number(file) as i64), .I(32))
+				.Function => Val::of(.Int(m.locationNames.number(name) as i64), .I(32))
 			}
 		}
 	}
@@ -899,17 +898,15 @@ extend FnGen {
 						_ if floats => .FSub
 						_ => .Sub
 					}
-					Option::Some(
-						self.value(
-							.AtomicRmw(
-								op: rmw,
-								address: at,
-								value: Val::of(amount, lt.clone()),
-								align:,
-								order: ordering,
-							),
-							lt.clone(),
+					self.value(
+						.AtomicRmw(
+							op: rmw,
+							address: at,
+							value: Val::of(amount, lt.clone()),
+							align:,
+							order: ordering,
 						),
+						lt.clone(),
 					)
 				}
 				.Swap => {
@@ -926,7 +923,7 @@ extend FnGen {
 						),
 						bits,
 					)
-					Option::Some(self.fromBits(swapped, &lt))
+					self.fromBits(swapped, &lt)
 				}
 				// It answers whether it swapped, the flag LLVM gives: the bits
 				// held were the bits expected, which for a float is not `==`.
@@ -947,7 +944,7 @@ extend FnGen {
 						)),
 						withFlag(bits),
 					)
-					Option::Some(self.value(.ExtractValue(aggregate: both, index: 1), .I(1)))
+					self.value(.ExtractValue(aggregate: both, index: 1), .I(1))
 				}
 				.Load => self.value(
 					.LoadAtomic(t: lt.clone(), address: at, align:, order: ordering),
@@ -1085,21 +1082,29 @@ extend FnGen {
 		self.callValues(&var m, id, args)
 	}
 
-	/// A call of the runtime's panic `name`, given the place `located` holds,
-	/// a `Location`, in the place of the panic's own: its file, its length,
-	/// its line and its column, read from it.
+	/// A call of the runtime's panic that is given the place `located`
+	/// holds, a `Location`, in the place of the panic's own: `numbers` are
+	/// the note and the message where `name` is the panic with a note, and
+	/// the message alone where it is the panic without, which is given an
+	/// empty note; then the number of its file, which the runtime finds in
+	/// the program's table of names, and its line and its column.
 	var fn panicCallLocated(m: &var Llvm, name: str, numbers: Vec<Val>, located: &Place) = {
 		val ty = self.placeTy(&m, &located)
 		val addr = self.placeAddr(&var m, &located)
-		val file = m.layouts.fieldOffset(m.program, ty, 0) as i64
-		val line = m.layouts.fieldOffset(m.program, ty, 1) as i64
-		val column = m.layouts.fieldOffset(m.program, ty, 2) as i64
-		var args = numbers
-		args.push(self.load(self.gep(addr.clone(), file), .Ptr, 8))
-		args.push(self.load(self.gep(addr.clone(), file + 8), .I(64), 8))
+		val line = m.layouts.fieldOffset(m.program, ty, 0) as i64
+		val column = m.layouts.fieldOffset(m.program, ty, 1) as i64
+		val file = m.layouts.fieldOffset(m.program, ty, 2) as i64
+		var args: Vec<Val> = Vec()
+		if name != "wip_panic_noted" {
+			val empty = m.text(String())
+			args.push(Val::of(.Global(move empty), .Ptr))
+			args.push(Val::of(.Int(0), .I(64)))
+		}
+		args.append(numbers)
+		args.push(self.load(self.gep(addr.clone(), file), .I(32), 4))
 		args.push(self.load(self.gep(addr.clone(), line), .I(64), 8))
 		args.push(self.load(self.gep(addr, column), .I(64), 8))
-		val id = m.runtime(name)
+		val id = m.runtime("wip_panic_located")
 		self.callValues(&var m, id, args)
 	}
 
@@ -1122,22 +1127,18 @@ extend FnGen {
 		self.callValues(&var m, id, args)
 	}
 
-	/// A panic where the value at `place` begins with what a move leaves in a
-	/// build that checks moves: its first bytes, as wide as the value, and the
+	/// A panic where the value at `place` holds what a move leaves in a build
+	/// that checks moves: bytes every value of its type writes, and the
 	/// poison as wide, handed to the runtime's `wip_check_moved`, which
 	/// compares them. A check is a load and a call, where a branch to a panic
 	/// of its own would be a block more for each, and a debug build has one at
 	/// every drop of a value that may have been moved.
 	var fn checkMoved(m: &var Llvm, place: &Place, at: Span) = {
 		val ty = self.placeTy(&m, &place)
-		val size = m.layout(ty).size
-		if size == 0 then
-			return
-
-		val bits: u32 =
-			if size >= 8 then 64 else if size >= 4 then 32 else if size >= 2 then 16 else 8
+		val .Some((offset, size)) = m.layouts.writtenBytes(m.program, ty) else return
+		val bits = size * 8
 		val addr = self.placeAddr(&var m, &place)
-		var first = self.load(addr, .I(bits), 1)
+		var first = self.load(self.gep(addr, offset as i64), .I(bits), 1)
 		if bits < 64 then
 			first = self.value(.Cast(cast: .ZExt, value: first, to: .I(64)), .I(64))
 
@@ -1518,7 +1519,24 @@ extend FnGen {
 			if def.accesses is .Some(.Global(id: global)) && !m.shimmed.contains(&id) {
 				val symbol = Value::Global(m.cGlobal(global))
 				val ty = program.globals[global].ty
-				val .Some(lt) = m.lt(ty) else panic("C's variable is a scalar")
+				// One C lays out, as a struct: copied whole, from the symbol or
+				// to it.
+				if m.isAggregate(ty) {
+					val size = m.layout(ty).size
+					if args.len() == 1 {
+						val .Copy(place: from) = args[0] else {
+							panic("an aggregate is passed by its place")
+						}
+						val src = self.placeAddr(&var m, &from)
+						self.memmove(&var m, symbol, src, size)
+					} else {
+						val .Some(d) = dest else panic("a read has a destination")
+						val to = self.placeAddr(&var m, &d)
+						self.memmove(&var m, to, symbol, size)
+					}
+					return
+				}
+				val .Some(lt) = m.lt(ty) else panic("C's variable is a scalar or C's layout")
 				val align = self.align(&var m, ty)
 				if args.len() == 1 {
 					val given = self.operand(&var m, &args[0])
@@ -1561,7 +1579,7 @@ extend FnGen {
 				cAbi = usesCAbi(&def)
 			}
 			.Value(value) => {
-				val .Fn(params: list, ret: answer) = m.kind(self.operandTy(&m, &value)) else {
+				val .Fn(params: list, ret: answer, ..) = m.kind(self.operandTy(&m, &value)) else {
 					panic("a value that is called has a function type")
 				}
 				for t in program.types.list(list) do
@@ -1743,7 +1761,7 @@ extend FnGen {
 		val layout = m.layout(ty)
 		var reaches: u32 = 0
 		for part in parts {
-			val end = part.offset + if part.reg == Reg::F32 then 4 else 8
+			val end = part.offset + part.reg.size()
 			if end > reaches then
 				reaches = end
 		}
@@ -1882,14 +1900,23 @@ extend FnGen {
 			))
 		}
 		.Switch(value, cases, otherwise) => {
+			// Switched at the value's own width where it is wider than a
+			// case, so that a number past what a case holds is no case.
 			val given = self.operand(&var m, &value)
-			val word = self.coerce(&given, .I(32))
+			val width: u32 = match given.t {
+				.I(bits) if bits > 32 => bits
+				_ => 32
+			}
+			val word = self.coerce(&given, .I(width))
 			val written: Vec<(i64, Label)> = [
 				for (case, target) in cases do
-					yield ((case as% i32), .Block(target.index))
+					yield (
+						if width == 32 then (case as% i32) as i64 else case as i64,
+						.Block(target.index),
+					)
 			]
 			self.emit(.Switch(
-				value: Val::of(word, .I(32)),
+				value: Val::of(word, .I(width)),
 				otherwise: .Block(otherwise.index),
 				cases: written,
 			))

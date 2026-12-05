@@ -100,6 +100,9 @@ enum Change {
 	AcrossYield
 	/// Read, while a closure kept in a `val` writes it.
 	Read
+	/// A closure's environment, at the end of a pass of a loop whose next
+	/// pass makes it again.
+	Remade
 }
 
 extend Change {
@@ -111,6 +114,7 @@ extend Change {
 		.Dropped => "dropped"
 		.AcrossYield => "is held across a `yield`"
 		.Read => "read"
+		.Remade => "made again"
 	}
 }
 
@@ -331,6 +335,17 @@ extend Checker {
 
 					e = args[base]
 				}
+				.CallValue(callee, args) | .CallClosure(callee, args, ..) => {
+					val .Some(base) = self.program.types.lentParam(
+						self.body.exprs[callee].ty,
+					) else {
+						return .None
+					}
+					if base >= args.len() then
+						return .None
+
+					e = args[base]
+				}
 				.Ref(inner) => e = inner
 				_ => return .None
 			}
@@ -393,11 +408,10 @@ extend Checker {
 		}
 	}
 
-	/// `local`, a closure kept in a `val`, borrows what its value captured.
-	var fn bindClosure(local: LocalId, value: ExprId, state: &var State) = {
-		var roots = self.lentRoots(value, Lends::all(), &state)
-		// What it captured may borrow in turn: another kept closure, or a
-		// `str`. It reaches that too.
+	/// What the variables among `roots` borrow in turn, added to them: a
+	/// closure that captured a `str`, or another kept closure, reaches what
+	/// that borrows too.
+	fn reach(roots: &var Roots, state: &State) = {
 		val reached: Vec<Path> = [for path in roots.paths {
 			if !path.projs.isEmpty() then
 				continue
@@ -409,7 +423,12 @@ extend Checker {
 		}]
 		for path in move reached do
 			roots.paths.add(path)
+	}
 
+	/// `local`, a closure kept in a `val`, borrows what its value captured.
+	var fn bindClosure(local: LocalId, value: ExprId, state: &var State) = {
+		var roots = self.lentRoots(value, Lends::all(), &state)
+		self.reach(&var roots, &state)
 		state.roots.put(local, roots.paths)
 		state.stale.remove(&local)
 		if self.isWritingClosure(self.body.locals[local].ty) then
@@ -432,7 +451,14 @@ extend Checker {
 				}
 				.None => Lends::all()
 			}
-			roots.add(self.lentRoots(arg, self.argLends(callee, i, arg, lends), &state))
+			var lent = self.lentRoots(arg, self.argLends(callee, i, arg, lends), &state)
+			// A result that cannot hold a lent closure keeps none of the
+			// environment of one it is given: what the closure gave back
+			// borrows what it captured, and not where it keeps that.
+			if !lends.closures then
+				lent.paths.retain((p) => !p.isFrame())
+
+			roots.add(lent)
 		}
 		return roots
 	}
@@ -470,10 +496,20 @@ extend Checker {
 					))
 					_ => self.accessPath(id)
 				}
-				if path is .Some(path) {
-					if state.roots.get(&path.local) is .Some(paths) {
-						for p in paths do
-							roots.paths.add(p.clone())
+				match path {
+					.Some(path) => {
+						if state.roots.get(&path.local) is .Some(paths) {
+							for p in paths do
+								roots.paths.add(p.clone())
+						}
+					}
+					// A part of what no variable holds, a call's result: what
+					// that value borrows, which outlives it. `word(&owned).text`
+					// borrows `owned`.
+					.None => match body.exprs[id].kind {
+						.Field(base, ..) | .Index(base, ..) => roots = self.strRoots(base, &state)
+						.Deref(inner) => roots = self.pointeeRoots(inner, &state)
+						_ => {}
 					}
 				}
 			}
@@ -484,9 +520,11 @@ extend Checker {
 			}
 			.Array(elems) => {
 				for elem in elems do
-					roots.add(self.strRoots(elem, &state))
+					roots.add(self.lentRoots(elem, Lends::all(), &state))
 			}
-			.ArrayRepeat(elem, ..) => roots = self.strRoots(elem, &state)
+			.ArrayRepeat(elem, ..) => roots = self.lentRoots(elem, Lends::all(), &state)
+			// A lent closure borrows what it captured, wherever it is put.
+			.Closure(..) => roots = self.lentRoots(id, Lends::all(), &state)
 			// `own view` borrows what the view does. A value moved on borrows
 			// what it did where it was: `f(move words)` answers what `words`
 			// borrows.
@@ -515,9 +553,17 @@ extend Checker {
 			// callee is borrowed as well.
 			.CallValue(callee, args) | .CallClosure(callee, args, ..) => {
 				roots = self.callRoots(.None, &args, &state)
-				if self.accessPath(callee) is .Some(path) then
+				// A closure that changes what it captured is lent for its call.
+				val closure = match body.exprs[callee].kind {
+					.Ref(inner) => inner
+					_ => callee
+				}
+				if self.accessPath(closure) is .Some(path) then
 					roots.paths.add(path.clone())
 			}
+			// What a C string's bytes are read as lies where the C string
+			// points: what it borrows.
+			.CstrToStr(cstr) => roots = self.strRoots(cstr, &state)
 			.Block(block) => roots = self.blockRoots(&block, &state)
 			.If(thenBlock, elseBlock, ..) => {
 				roots = self.blockRoots(&thenBlock, &state)
@@ -535,6 +581,28 @@ extend Checker {
 			_ => {}
 		}
 		return roots
+	}
+
+	/// What the value `reference` points at borrows, where no variable holds
+	/// that value: what the value it lies in borrows, and not that value's
+	/// place. What a projection lends of `makeWords()` borrows what the
+	/// list's elements do, and nothing of the list, which may end first.
+	fn pointeeRoots(reference: ExprId, state: &State): Roots = {
+		val body = self.body
+		val pointer = match body.exprs[reference].kind {
+			.Call(callee, args, ..) => match self.program.fns[callee].projects {
+				.Some(.Param(at)) if (at as i64) < args.len() => args[at]
+				_ => reference
+			}
+			.CallValue(callee, args) | .CallClosure(callee, args, ..) => match self.program.types.lentParam(
+				body.exprs[callee].ty,
+			) {
+				.Some(at) if at < args.len() => args[at]
+				_ => reference
+			}
+			_ => reference
+		}
+		return self.lentRoots(pointer, Lends(borrows: true), &state)
 	}
 
 	fn blockRoots(block: &Block, state: &State): Roots = match block.value {
@@ -564,13 +632,22 @@ extend Checker {
 			}
 		}
 		match body.exprs[e].kind {
-			// A lent closure refers to what it captured.
+			// A lent closure refers to what it captured, and what that
+			// borrows in turn: another kept closure, or a `str`.
+			// Its environment lies in this frame, and lives until the
+			// function returns, or the lambda makes it again.
 			.Closure(env, ..) => {
 				if body.exprs[env].kind is .Struct(fields, ..) {
 					for field in fields do
 						if self.accessPath(field) is .Some(path) then
 							roots.paths.add(path.clone())
 				}
+				val first = if lends.place then roots.paths.first() else Option::None
+				if first is .Some(captured) {
+					val frame = Path(local: captured.local, projs: [Proj::Frame(env)])
+					roots.paths.add(frame)
+				}
+				self.reach(&var roots, &state)
 			}
 			.Ref(inner) | .LendPair(inner) => {
 				// `&lexer` lends what the view borrows; `&"text"` lends a
@@ -627,9 +704,9 @@ extend Checker {
 	}
 
 	/// Whether the place `id` lies in a constant table, which the program
-	/// keeps once and which nothing ends.
+	/// keeps once, or in a variable C owns: what nothing ends.
 	fn inTable(id: ExprId): bool = match self.body.exprs[id].kind {
-		.Table(..) => true
+		.Table(..) | .CVariable(..) => true
 		.Field(base, ..) | .Index(base, ..) | .SubSlice(base, ..) | .Deref(base) => self.inTable(
 			base,
 		)
@@ -642,12 +719,22 @@ extend Checker {
 	fn lentFromTemporary(id: ExprId): bool = match self.body.exprs[id].kind {
 		.Field(base, ..) | .Index(base, ..) | .SubSlice(base, ..) => self.lentFromTemporary(base)
 		.Deref(inner) => {
-			val .Call(callee, args, ..) = self.body.exprs[inner].kind else return false
-			val .Some(.Param(at)) = self.program.fns[callee].projects else return false
-			if at >= args.len() then
-				return false
-
-			val .Ref(from) = self.body.exprs[args[at]].kind else return false
+			// The argument the place is lent from: a projection's, or a function
+			// value's that lends one.
+			val arg = match self.body.exprs[inner].kind {
+				.Call(callee, args, ..) => match self.program.fns[callee].projects {
+					.Some(.Param(at)) if (at as i64) < args.len() => args[at]
+					_ => return false
+				}
+				.CallValue(callee, args) | .CallClosure(callee, args, ..) => match self.program.types.lentParam(
+					self.body.exprs[callee].ty,
+				) {
+					.Some(at) if at < args.len() => args[at]
+					_ => return false
+				}
+				_ => return false
+			}
+			val .Ref(from) = self.body.exprs[arg].kind else return false
 			return (self.place(from) is .None | .Some(.Temporary(..)) && !self.inTable(from)) ||
 				self.lentFromTemporary(from)
 		}
@@ -749,9 +836,9 @@ extend Checker {
 					} else inner
 					val key = (c, pointee)
 					if !self.lent.contains(&key) then
-						self.lent.put(key, lendsTo(self.program, &def.generics, &params, pointee))
+						self.lent.put(key, lendsTo(self.program, &def, &params, pointee))
 
-					Option::Some(self.lent.at(&key).clone())
+					self.lent.at(&key).clone()
 				}
 				.None => .None
 			}
@@ -774,11 +861,17 @@ extend Checker {
 						.Some(all) => if j < all.len() then all[j] else Lends::all()
 						.None => Lends::all()
 					}
-					for p in self.lentRoots(
+					val roots = self.lentRoots(
 						other,
 						self.argLends(callee, j, other, given),
 						&state,
-					).paths.items() do
+					)
+					// What a reference parameter is given goes to the caller's
+					// variable, as an assignment through it would.
+					if self.isRefParam(path.local) then
+						self.checkLeavingRoots(other, &roots, .Param(path.local))
+
+					for p in roots.paths.items() do
 						taken.add(p.clone())
 				}
 			}
@@ -799,6 +892,7 @@ extend Checker {
 		var found: Option<LocalId> = .None
 		for root in roots {
 			if !root.isLent() &&
+				!root.isFrame() &&
 				root.local != param &&
 				self.body.locals[root.local].kind == .Param &&
 				self.isVarRef(self.body.locals[root.local].ty) {
@@ -870,6 +964,73 @@ extend Checker {
 				how:,
 				root: self.rootName(&path),
 			))
+	}
+
+	/// A pass of a loop ends at `span`, and the next makes again the
+	/// environments `envs` of the lambdas written in the loop, in the same
+	/// place: what holds a closure made of one is stale from here on.
+	fn passEnds(envs: &[ExprId], span: Span, state: &var State) = {
+		if envs.isEmpty() then
+			return
+
+		val stale: Vec<(LocalId, Path)> = [for entry in state.roots {
+			val made = entry.value.items().find((root) =>
+				root.projs.first() is .Some(.Frame(env)) && envs.contains(&env))
+			if made is .Some(root) then
+				yield (entry.key, root.clone())
+		}]
+		for (local, root) in stale do
+			state.stale.put(local, Stale(
+				definite: true,
+				change: span,
+				how: .Remade,
+				root: self.rootName(&root),
+			))
+	}
+
+	/// The environments of the lambdas written in a loop's condition and
+	/// body: not in the lambdas themselves, which make theirs where they run.
+	fn lambdasIn(cond: Option<ExprId>, body: &Block): Vec<ExprId> = {
+		val exprs = &self.body.exprs
+		val stmts = &self.body.stmts
+		var envs: Vec<ExprId> = Vec()
+		var stack: Vec<ExprId> = Vec()
+		if cond is .Some(c) then
+			stack.push(c)
+
+		var blocks: Vec<&Block> = Vec()
+		blocks.push(&body)
+		while true {
+			while blocks.pop() is .Some(block) {
+				for s in block.stmts {
+					for child in stmts[s].kind.children() do
+						stack.push(child)
+
+					for inner in stmts[s].kind.blocks() do
+						blocks.push(&inner)
+				}
+				if block.value is .Some(value) then
+					stack.push(value)
+			}
+			val .Some(e) = stack.pop() else break
+			val kind = &exprs[e].kind
+			if kind is .Closure(env, ..) then
+				envs.push(env)
+
+			for child in kind.children() do
+				stack.push(child)
+
+			for inner in kind.blocks() do
+				blocks.push(&inner)
+
+			for arm in kind.arms() {
+				if arm.guard is .Some(guard) then
+					stack.push(guard)
+
+				stack.push(arm.body)
+			}
+		}
+		return envs
 	}
 
 	/// `local`, a `str` variable, now holds the value of `value`.
@@ -996,6 +1157,29 @@ extend Checker {
 			self.report(diagnostic)
 			return
 		}
+		// A closure made on a pass of a loop, whose next pass makes it again
+		// in the same place.
+		if stale.how == .Remade {
+			val variable = self.interner.resolve(def.name)
+			val diagnostic = Diagnostic::error(
+				STR_OUTLIVED_ITS_BYTES,
+				"`\(name)` is used after the pass of the loop that made the closure it holds",
+				span,
+				"used here",
+			).withSecondary(
+				stale.change,
+				"the pass ends here, and the next makes the closure again",
+			)
+				.withSecondary(def.span, "`\(variable)` holds a closure made in the loop")
+				.withNote(
+					"a lambda written in a loop makes its closure in the same place on every pass, so a closure kept from one pass would refer to what a later pass captured",
+				)
+				.withHelp(
+					"use the closure on the pass that makes it, or keep what it captures and make the closure where it is called",
+				)
+			self.report(diagnostic)
+			return
+		}
 		// The variable a `for` walks an iterator in has no name a program
 		// wrote.
 		if def.name == Symbol::walked() {
@@ -1114,6 +1298,12 @@ extend Checker {
 			leaving: "a `str` that leaves a function may only borrow what its reference parameters refer to",
 			instead: "keep a copy that owns its bytes with `String::of(…)`",
 		)
+		self.isLentClosure(ty) => Borrowing(
+			stale: "a lent closure refers to what it captured, so that must not change while the closure is still used",
+			leaving: "a lent closure refers to what it captured, and keeps it in the frame of the function that makes it, so it cannot leave that function",
+			instead: "call the closure before then",
+			answer: "make the closure where it is called, or give what it reads to the function that calls it",
+		)
 		self.isSharedRef(ty) => Borrowing(
 			stale: "a `&` reference points into the place it borrows, so that must not change while the reference is still used",
 			leaving: "a `&` reference that leaves a function may only point into what its reference parameters refer to",
@@ -1171,6 +1361,26 @@ extend Checker {
 		}
 	}
 
+	/// Reports a view `pattern` binds from `scrutinee` for the rest of its
+	/// block, where what it borrows is a temporary the statement drops
+	/// (E0437): `val .Some(first) = names().first() else { ... }` keeps a
+	/// reference into a list gone by the next line, as `val first =
+	/// names().first()` would, which is refused so.
+	var fn keptThroughPattern(pattern: &Pattern, scrutinee: ExprId, state: &State) = {
+		var locals: Vec<LocalId> = Vec()
+		pattern.locals(&var locals)
+		for local in locals {
+			if !self.isView(self.body.locals[local].ty) && !self.isKeptRef(local) then
+				continue
+
+			val roots = self.strRoots(scrutinee, &state)
+			if roots.temporary is .Some(temporary) then
+				self.keptTemporary(local, scrutinee, temporary)
+
+			return
+		}
+	}
+
 	/// Reports a `str` kept in `local` that borrows a temporary (E0437).
 	var fn keptTemporary(local: LocalId, value: ExprId, temporary: Span) = {
 		val name = self.interner.resolve(self.body.locals[local].name)
@@ -1192,14 +1402,26 @@ extend Checker {
 		// A check that collects what the body answers holds it to nothing.
 		if leaving == .Result && self.suppose.answers {
 			for path in roots.paths do
-				self.answered.add(path.clone())
+				if !path.isFrame() then
+					self.answered.add(path.clone())
 
 			return
 		}
-		val span = self.body.exprs[value].span
 		if leaving is .Param(param) then
-			self.checkVarContentsKept(param, &roots.paths, span, "points into `{lent}`")
+			self.checkVarContentsKept(
+				param,
+				&roots.paths,
+				self.body.exprs[value].span,
+				"points into `{lent}`",
+			)
 
+		self.checkLeavingRoots(value, &roots, leaving)
+	}
+
+	/// `value`, which borrows `roots`, leaves the function as `leaving` says:
+	/// every root must be something a reference parameter refers to (E0437).
+	var fn checkLeavingRoots(value: ExprId, roots: &Roots, leaving: Leaving) = {
+		val span = self.body.exprs[value].span
 		val what = match leaving {
 			.Result => String::of("return")
 			.Yield => "yield"
@@ -1223,7 +1445,7 @@ extend Checker {
 			// says.
 			var unlent: Option<(Path, i64)> = .None
 			for p in roots.paths {
-				if p.isLent() then
+				if p.isLent() || p.isFrame() then
 					continue
 
 				val .Some(param) = self.body.params.indexOf(&p.local) else continue
@@ -1288,18 +1510,31 @@ extend Checker {
 		}
 		var found: Option<Path> = .None
 		for p in roots.paths {
-			if !p.isLent() && !self.isRefParam(p.local) {
+			if !p.isLent() && !p.isFrame() && !self.isRefParam(p.local) {
 				found = p.clone()
 				break
 			}
 		}
-		val .Some(root) = found else return
+		val .Some(root) = found else {
+			// What the closure captured outlives the call, but where it keeps
+			// that does not.
+			if roots.paths.items().any((p) => p.isFrame()) {
+				val diagnostic = Diagnostic::error(
+					STR_OUTLIVES_ITS_ROOT,
+					"cannot \(what) \(self.aView(value)) that holds a closure made in `\(self.fnName)`",
+					span,
+					"leaves the function here",
+				).withNote(
+					"a closure lent for a call keeps what it captured in the frame of the function that makes it, which ends when that function returns",
+				).withHelp(
+					"make the closure where the value is used, give it nothing from around it, or pass what it reads as a parameter",
+				)
+				self.report(diagnostic)
+			}
+			return
+		}
 		val name = self.rootName(&root)
-		val owner =
-			if self.generator then "`\(name)` is the generator's own, and moves with it"
-			else if self.body.locals[root.local].kind == .Param then
-				"`\(name)` belongs to `\(self.fnName)`, and is dropped when it returns"
-			else "`\(name)` is a local of `\(self.fnName)`, dropped when it returns"
+		val owner = self.ownerOf(&root)
 		val (note, help) = match leaving {
 			.Yield => (
 				"what a generator yields may borrow what it was given, but not what it holds itself, which moves with it",
@@ -1318,32 +1553,55 @@ extend Checker {
 		self.report(diagnostic)
 	}
 
+	/// Whose `root` is, which is dropped where the function returns, as a
+	/// label says it.
+	fn ownerOf(root: &Path): String = {
+		val name = self.rootName(&root)
+		return if self.generator then "`\(name)` is the generator's own, and moves with it"
+		else if self.body.locals[root.local].kind == .Param then
+			"`\(name)` belongs to `\(self.fnName)`, and is dropped when it returns"
+		else "`\(name)` is a local of `\(self.fnName)`, dropped when it returns"
+	}
+
 	/// The value of a block, or of a `match` arm, that borrows one of
-	/// `dying`, which are dropped where it ends (E0437).
+	/// `dying`, which are dropped where it ends (E0437). A lent closure
+	/// refers to what it captured, and one that captured a local of the
+	/// block would read it after it is gone.
 	var fn checkBlockValue(value: ExprId, dying: &[LocalId], what: str, state: &State) = {
-		if !self.borrowsAsView(self.ty(value)) || dying.isEmpty() then
+		val ty = self.ty(value)
+		if !(self.borrowsAsView(ty) || self.isLentClosure(ty)) || dying.isEmpty() then
 			return
 
 		val roots = self.strRoots(value, &state)
 		var found: Option<Path> = .None
 		for p in roots.paths {
-			if dying.contains(&p.local) {
+			// A lent closure's environment lies in the frame, and outlives
+			// the block; what it captured may not.
+			if !p.isFrame() && dying.contains(&p.local) {
 				found = p.clone()
 				break
 			}
 		}
 		val .Some(root) = found else return
 		val name = self.rootName(&root)
+		val (note, help) =
+			if self.isLentClosure(ty) then
+				(
+					"a lent closure refers to what it captured, which must live as long as it does",
+					"declare `\(name)` outside the \(what), where it lives as long as the closure",
+				)
+			else (
+				"a `str`, a view or a `&` reference points into what it borrows, which must live as long as it does",
+				"declare `\(name)` outside the \(what), or answer a value that owns its data",
+			)
 		val diagnostic = Diagnostic::error(
 			STR_OUTLIVES_ITS_ROOT,
 			"the value of this \(what) borrows `\(name)`, which is dropped where it ends",
 			self.body.exprs[value].span,
 			"borrows `\(name)`",
 		).withSecondary(self.body.locals[root.local].span, "`\(name)` declared here")
-			.withNote(
-				"a `str`, a view or a `&` reference points into what it borrows, which must live as long as it does",
-			)
-			.withHelp("declare `\(name)` outside the \(what), or answer a value that owns its data")
+			.withNote(note)
+			.withHelp(help)
 		self.report(diagnostic)
 	}
 }

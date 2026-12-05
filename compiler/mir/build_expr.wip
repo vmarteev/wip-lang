@@ -82,6 +82,7 @@ extend Builder {
 			.Str(symbol) => .Scalar(.Const(.CStr(symbol)))
 			.Here => panic("a place is a struct, built where it is stored")
 			.Table(id: table) => .Scalar(.Const(.Table(id: table, ty: expr.ty)))
+			.CVariable(id: global) => .Scalar(.Const(.CVariable(id: global, ty: expr.ty)))
 			.Local(..) | .Field(..) | .Index(..) | .Deref(..) => {
 				if !self.isScalar(expr.ty) then
 					return .Unit
@@ -274,7 +275,7 @@ extend Builder {
 			}
 			// A call through a closure: what it captured goes first.
 			.CallClosure(callee, args, codeTy) => {
-				val closure = self.place(callee)
+				val closure = self.closurePlace(callee)
 				val code = self.value(codeTy, .Use(.Copy(closure.project(.Field(1)))))
 				val captures = Operand::Copy(closure.project(.Field(0)))
 				self.closureCall(code, captures, &args, expr.ty, .None)
@@ -458,8 +459,10 @@ extend Builder {
 	/// A `@tailrec` function's call to itself. The arguments are built in
 	/// temporaries first, as any call's are, so a parameter that one of them
 	/// reads keeps its value until every one is ready; then the parameters are
-	/// assigned and control goes back to the top of the body. Nothing of this
-	/// frame needs dropping: the checker has made sure of it.
+	/// assigned and control goes back to the top of the body. No local of
+	/// this frame needs dropping, the checker has made sure of it, but the
+	/// temporaries of the arguments and of the statements around the call
+	/// are dropped before the jump, as a `return` drops them.
 	var fn tailCall(args: &[ExprId], order: &[u32]) = {
 		var values: Vec<(i64, Place)> = Vec()
 		for i in evaluationOrder(&order, args.len()) {
@@ -468,6 +471,7 @@ extend Builder {
 			self.storeExpr(args[i], temp.clone())
 			values.push((i, temp))
 		}
+		self.dropPendingTemps()
 		for (i, temp) in move values {
 			val param = Place::of(self.params[i])
 			self.assign(param, .Use(.Copy(temp)))
@@ -479,8 +483,10 @@ extend Builder {
 
 	/// `become f(args)`: the arguments are built as any call's are, and the
 	/// call takes this function's place. An aggregate is a parameter passed
-	/// on, at the address this function was given it. Nothing of this frame
-	/// is left to drop: the checkers made sure of it.
+	/// on, at the address this function was given it. No local of this frame
+	/// is left to drop, the checkers made sure of it; the temporaries the
+	/// arguments and the statements around the call made are dropped before
+	/// the call, which no argument refers to.
 	var fn becomeCall(callee: FnId, args: &[ExprId], order: &[u32]) = {
 		var operands: Vec<Option<Operand>> = [
 			for _ in args do
@@ -497,6 +503,7 @@ extend Builder {
 			for operand in move operands do
 				yield operand.unwrap()
 		]
+		self.dropPendingTemps()
 		self.terminate(.TailCall(callee:, args: given))
 		self.dead = true
 	}
@@ -506,6 +513,16 @@ extend Builder {
 	fn passedOn(arg: ExprId): ExprId = match self.hir.exprs[arg].kind {
 		.Move(inner) => inner
 		_ => arg
+	}
+
+	/// Where the closure a call goes through lies: the callee, or what it
+	/// lends, where the closure changes what it captured and its call lends
+	/// it `&var`.
+	var fn closurePlace(callee: ExprId): Place = {
+		if self.hir.exprs[callee].kind is .Ref(inner) then
+			return self.place(inner)
+
+		return self.place(callee)
 	}
 
 	/// A call through a closure: the code from the pair, and what it captured
@@ -559,8 +576,8 @@ extend Builder {
 		val aggregate = self.isAggregate(ret)
 		val result: Option<Place> = if aggregate {
 			match move dest {
-				.Some(place) => Option::Some(place)
-				.None => Option::Some(Place::of(self.temp(ret)))
+				.Some(place) => place
+				.None => Place::of(self.temp(ret))
 			}
 		} else Option::None
 		// Evaluated in the order written, passed in the order of the
@@ -661,8 +678,8 @@ extend Builder {
 		dest: Option<Place>,
 	): Value = {
 		val result: Option<Place> = match move dest {
-			.Some(place) => Option::Some(place)
-			.None if self.isAggregate(ret) => Option::Some(Place::of(self.temp(ret)))
+			.Some(place) => place
+			.None if self.isAggregate(ret) => Place::of(self.temp(ret))
 			.None => Option::None
 		}
 		if self.tyIsNever(ret) {
@@ -1026,9 +1043,9 @@ extend Builder {
 				"a file embedded is a constant, never a call",
 			)
 			.FrameTables => self.constantAnswer(.FrameTables, dest)
+			.LocationNames => self.constantAnswer(.LocationNames, dest)
 			.RuntimeWords => self.constantAnswer(.RuntimeWords, dest)
 			.ThreadWords => self.constantAnswer(.ThreadWords, dest)
-			.DebugBuild => self.constantAnswer(.DebugBuild, dest)
 			// The value goes through a place of its own, which the statement
 			// hides from the optimiser, and is read back from it.
 			.Opaque => {
@@ -1201,7 +1218,7 @@ extend Builder {
 		val answered: Option<Place> =
 			if op == .Store then .None
 			else match dest {
-				.Some(p) => Option::Some(p.clone())
+				.Some(p) => p.clone()
 				.None => Place::of(self.temp(ty))
 			}
 		val (orders, done) = self.orders(order)

@@ -13,22 +13,46 @@ import syntax::{
 	UNSIZED_SLICE
 }
 
-/// C's `long` is 64 bits where Unix's LP64 says so, and 32 bits on Windows,
-/// which is why bindings must not write `i64` for it.
-@comptime
-val C_LONG: Ty = if TARGET_OS == "windows" then I32 else I64
-@comptime
-val C_ULONG: Ty = if TARGET_OS == "windows" then U32 else U64
+/// C's types that differ between the targets a program is compiled for,
+/// which is why bindings must not write `i64` for `long`.
+pub struct CTypes {
+	/// C's `char` is signed or unsigned by target, not by the standard:
+	/// Apple and Windows make it signed everywhere, and ARM's own ABI makes
+	/// it unsigned, which is what Linux on ARM follows.
+	pub cChar: Ty
+	/// C's `long` is 64 bits where Unix's LP64 says so, and 32 bits on
+	/// Windows.
+	pub cLong: Ty
+	pub cUlong: Ty
+}
 
-/// C's `char` is signed or unsigned by target, not by the standard: Apple
-/// and Windows make it signed everywhere, and ARM's own ABI makes it
-/// unsigned, which is what Linux on ARM follows.
-@comptime
-val C_CHAR: Ty =
-	if TARGET_ARCH == "arm64" && TARGET_OS != "macos" && TARGET_OS != "windows" then U8 else I8
+extend CTypes {
+	/// Those of the target `@target` names by its `os` and its `arch`.
+	pub static fn of(os: str, arch: str): CTypes = {
+		val windows = os == "windows"
+		val apple = os == "macos" || os == "ios"
+		return CTypes(
+			cChar: if arch == "arm64" && !apple && !windows then U8 else I8,
+			cLong: if windows then I32 else I64,
+			cUlong: if windows then U32 else U64,
+		)
+	}
+
+	/// The type of C's that `name` names, where it is one of these.
+	fn named(name: str): Option<Ty> = match name {
+		"c_char" => self.cChar
+		"c_long" => self.cLong
+		"c_ulong" => self.cUlong
+		_ => .None
+	}
+}
+
+/// The names of C's types that differ between targets, which `CTypes`
+/// gives.
+val C_TARGET_TYPES: [str; 3] = ["c_char", "c_long", "c_ulong"]
 
 @comptime
-val BUILTIN_TYPES: [(str, Ty); 37] = [
+val BUILTIN_TYPES: [(str, Ty); 34] = [
 	// What does not return: a `panic`, a `return`, a loop that never ends.
 	("never", NEVER),
 	("i8", I8),
@@ -53,18 +77,16 @@ val BUILTIN_TYPES: [(str, Ty); 37] = [
 	("void", UNIT),
 	// C's own names, fixed per target, so that bindings never write `i64` for
 	// `long`. They are built in rather than declared in `std`, which has no
-	// way to differ per target. Only 64-bit targets are supported, so
-	// `size_t` is `u64` — Wip's `usize` stays its own, and does not cross
+	// way to differ per target; `c_char`, `c_long` and `c_ulong`, which
+	// differ, are the program's `CTypes`. Only 64-bit targets are supported,
+	// so `size_t` is `u64`: Wip's `usize` stays its own, and does not cross
 	// into C.
-	("c_char", C_CHAR),
 	("c_schar", I8),
 	("c_uchar", U8),
 	("c_short", I16),
 	("c_ushort", U16),
 	("c_int", I32),
 	("c_uint", U32),
-	("c_long", C_LONG),
-	("c_ulong", C_ULONG),
 	("c_longlong", I64),
 	("c_ulonglong", U64),
 	("c_float", F32),
@@ -122,7 +144,7 @@ extend Lowerer {
 		)
 		.Slice(elem) => self.hasBareDyn(elem)
 		.Struct(args, ..) | .Enum(args, ..) => self.anyBareDyn(args)
-		.Fn(params, ret) => self.anyBareDyn(params) || self.hasBareDyn(ret)
+		.Fn(params, ret, ..) => self.anyBareDyn(params) || self.hasBareDyn(ret)
 		_ => false
 	}
 
@@ -141,12 +163,12 @@ extend Lowerer {
 		typeId: ast::TypeId,
 	): Option<ast::TypeId> = match self.ast.types[typeId].kind {
 		.Dyn(..) => typeId
-		.Ref(inner, ..) | .Own(inner) if self.ast.types[inner].kind is .Dyn(..) => .None
-		.Ref(inner, ..) | .Own(inner) | .Array(elem: inner, ..) | .Slice(elem: inner) => self.writtenBareDyn(
+		.Ref(inner, ..) | .Own(inner, ..) if self.ast.types[inner].kind is .Dyn(..) => .None
+		.Ref(inner, ..) | .Own(inner, ..) | .Array(elem: inner, ..) | .Slice(elem: inner) => self.writtenBareDyn(
 			inner,
 		)
 		.Named(args, ..) | .Path(args, ..) => self.firstBareDyn(&args.items())
-		.Fn(params, ret) => {
+		.Fn(params, ret, ..) => {
 			for param in params do
 				if self.writtenBareDyn(param.ty) is .Some(found) then
 					return found
@@ -261,7 +283,8 @@ extend Lowerer {
 
 			false
 		}
-		.Fn(ret, ..) => self.holdsVarRef(ret)
+		// A function that lends a `&var` place holds none: its call lends one.
+		.Fn(ret, ..) => self.kind(ret) !is .Ref(..) && self.holdsVarRef(ret)
 		_ => false
 	}
 
@@ -309,6 +332,144 @@ extend Lowerer {
 		return true
 	}
 
+	/// Reports what is wrong with a function type whose result is a
+	/// reference, a value that lends a place as a projection does: it takes
+	/// exactly one reference, which the place is lent from, and a `&var`
+	/// place comes from a `&var` one. `params` are the types of its
+	/// parameters, `inner` and `kind` its result's. Returns whether it did.
+	var fn lendsBadly(
+		params: &Vec<Ty>,
+		written: &[ast::Field],
+		inner: Ty,
+		kind: RefKind,
+		ret: ast::TypeId,
+	): bool = {
+		val span = self.ast.types[ret].span
+		if self.containsRef(inner) {
+			self.report(
+				Diagnostic::error(
+					REF_OUTSIDE_PARAMETER,
+					"a function value lends a place, not a reference",
+					span,
+					"a reference to a reference",
+				).withHelp("lend the place the inner reference is to"),
+			)
+			return true
+		}
+		val .Some(at) = self.lentFrom(&params, span) else return true
+		if kind == .Var && self.kind(params[at]) is .Ref(kind: .Shared, ..) {
+			self.report(
+				Diagnostic::error(
+					REF_OUTSIDE_PARAMETER,
+					"a `&var` place is lent from a `&var` reference",
+					self.ast.types[written[at].ty].span,
+					"only read",
+				).withHelp("take it as `&var`, or lend a `&` place"),
+			)
+			return true
+		}
+		return false
+	}
+
+	/// The one reference parameter a function type that lends a place
+	/// lends from. Where it takes none, or more than one, no call could say
+	/// where the place is, which is said at `span`.
+	var fn lentFrom(params: &[Ty], span: Span): Option<i64> = {
+		val from: Vec<i64> = [
+			for (i, p) in params.indexed() do
+				if self.kind(p) is .Ref(..) then
+					yield i
+		]
+		if from.len() == 1 then
+			return from[0]
+
+		val message =
+			if from.isEmpty() then
+				"a function value that lends a place takes the reference it lends from"
+			else "a function value that lends a place takes one reference, the one it lends from"
+		val label: String =
+			if from.isEmpty() then "lent from nothing" else "lent from one of \(from.len())"
+		self.report(
+			Diagnostic::error(REF_OUTSIDE_PARAMETER, message, span, label).withNote(
+				"a call of it lends a place inside its reference argument, as a projection's call does, and the type says which argument that is",
+			).withHelp(
+				if from.isEmpty() then "take the `&` or `&var` it lends from as a parameter"
+				else "take the others by value, or write a projection of your own",
+			),
+		)
+		return .None
+	}
+
+	/// The writing half of a function type that lends a `&` place from its
+	/// `&` parameter: the same, that parameter and the place `&var`. Of one
+	/// whose place may not be there, `Option<&T>`, the place is lent to a
+	/// function given after the arguments, where it is there, and the half
+	/// answers whether it was: no `&var` is answered that a value could keep.
+	var fn writingHalf(read: Ty): Ty = {
+		val .Fn(params, ret, ..) = self.kind(read) else return read
+		val given = self.program.types.list(params).toVec()
+		var written: Vec<Ty> = [
+			for p in given do
+				yield match self.kind(p) {
+					.Ref(inner, ..) => self.intern(.Ref(inner:, kind: .Var))
+					_ => p
+				}
+		]
+		if self.maybePlace(ret) is .Some(place) {
+			val lent = self.program.types.internList([self.intern(.Ref(inner: place, kind: .Var))])
+			val each = self.intern(.Fn(params: lent, ret: UNIT))
+			written.push(self.intern(.Ref(inner: each, kind: .Var)))
+			val list = self.program.types.internList(&written)
+			return self.intern(.Fn(params: list, ret: BOOL))
+		}
+		val .Ref(inner: place, ..) = self.kind(ret) else return read
+		val list = self.program.types.internList(&written)
+		return self.intern(.Fn(params: list, ret: self.intern(.Ref(inner: place, kind: .Var))))
+	}
+
+	/// The place a result of `Option<&T>` may be, `T`: what a lending pair's
+	/// half that reads answers where its place may not be there.
+	fn maybePlace(ret: Ty): Option<Ty> = {
+		val .Enum(id, args) = self.kind(ret) else return .None
+		if self.program.preludeItems.enumeration(.Option) != id then
+			return .None
+
+		return match self.kind(self.program.types.list(args)[0]) {
+			.Ref(inner, kind: .Shared) => inner
+			_ => .None
+		}
+	}
+
+	/// Whether a lending pair's place may not be there: its half that reads
+	/// answers `Option<&T>`.
+	fn partialPair(ty: Ty): bool = {
+		val .Some((read, _)) = self.lendingHalves(ty) else return false
+		var code = read
+		while self.kind(code) is .Own(inner) | .Ref(inner, ..) do
+			code = inner
+
+		return self.kind(code) is .Fn(ret, ..) && self.maybePlace(ret).isSome()
+	}
+
+	/// The prelude's `LendingPair` of these two halves: what `lend (…) =>
+	/// &T` is, and `own<lend …>` with owned ones.
+	var fn lendingPair(read: Ty, write: Ty): Ty = {
+		val .Some(id) = self.program.preludeItems.structure(.LendingPair) else return ERROR
+		val args = self.program.types.internList([read, write])
+		return self.intern(.Struct(id:, args:))
+	}
+
+	/// The two halves of a lending pair's type, `LendingPair<R, W>`, if it
+	/// is one: plain functions, or owned closures, or lent ones.
+	fn lendingHalves(ty: Ty): Option<(Ty, Ty)> = {
+		val .Struct(id, args) = self.kind(ty) else return .None
+		if self.program.preludeItems.structure(.LendingPair) != id then
+			return .None
+
+		val list = self.program.types.list(args)
+		return if list.len() == 2 then (list[0], list[1]) else .None
+	}
+
 	/// Types for which no further errors should be reported.
 	fn isPoisoned(ty: Ty): bool = ty == NEVER || self.hasError(ty)
 
@@ -318,6 +479,6 @@ extend Lowerer {
 			if name == text then
 				return ty
 
-		return .None
+		return self.program.cTypes.named(text)
 	}
 }

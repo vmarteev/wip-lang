@@ -301,7 +301,8 @@ number is as likely as any other, and an empty range panics. `next()` is
 generator is xoshiro256\*\*, with a seed spread through SplitMix64.
 
 What a game draws is there too: `floatIn(low, high)`, `f32()` and
-`f32In(low, high)`; `onCircle()` and `inDisk()` as `std::math`'s `Vec2`,
+`f32In(low, high)`, which panic where the range is empty or an end is
+infinite, and take ends far apart, `-1e308` to `1e308`, as any others; `onCircle()` and `inDisk()` as `std::math`'s `Vec2`,
 and `onSphere()` and `inSphere()` as its `Vec3`, each point as likely as
 any other; `pick(&items)`, one of them, `.None` where there are none;
 `weighted(&weights)`, an index chosen as often as its weight is of their
@@ -329,7 +330,11 @@ fn main() = {
 ## Other programs: `std::process`
 
 A `Command` names a program and its arguments, which no shell reads: each
-is one argument, whatever it holds. `run()` gives it this program's
+is one argument, whatever it holds. On Windows a batch file, `.bat` or
+`.cmd`, is run by `cmd.exe`, which reads them as a shell does: each is
+written so that it reaches the batch file as it was, a `&` or a `%` in it
+running and reading nothing, and one that cannot be, with a line break in
+it, is refused. `run()` gives it this program's
 terminal and waits for it, `output()` keeps what it printed, `start()`
 keeps it running as a `Child`, which is waited for where it is dropped,
 and `launch()` lets it go:
@@ -413,8 +418,10 @@ fn main() = {
 with `writeText`, it reads on its standard input, and what it writes this
 program reads through `output()`, an `io::Reader`, by lines, by length or
 to the end. Its standard error is this program's. `closeInput()` ends its
-input, which is how many programs know to finish, and `wait()` closes it
-and waits; dropped, it is closed and waited for too. Writing to a program
+input, which is how many programs know to finish, and `wait()` closes it,
+reads what is left of its output and drops it, and waits; dropped, its
+input and its output are closed and it is waited for, so that one with
+output left unread is not left waiting for a reader. Writing to a program
 that has stopped reading answers `.BrokenPipe`. A `Reader` — this one, a
 file's or standard input — may be told how long a read waits for
 something to come, `setTimeout(.Some(Duration::seconds(5)))`, after which
@@ -587,12 +594,40 @@ open `File` reads by lines, whole, or exactly so many bytes,
 `readExact(count, &var into)`, which a message whose header gave its
 length is read by, and `readAt(offset, into)` reads from where it is asked
 without moving where the next read starts, as C's `pread` does; `size()`
-says how long the file is. A `Meta`'s `device` and `inode` say which file
+says how long the file is. A `File` is closed where it ends, and
+`close()` closes it sooner and says whether what was written was kept,
+which a filesystem over a network may say only then: `writeFile` and
+`fs::copy` ask it.
+`fs::copy` refuses to copy a file onto itself, by another name or
+through a link, rather than empty it. A `Meta`'s `device` and `inode` say which file
 a path names, so a program can tell, before it acts, that a name it listed
-still means what it did. Entries come in the order the filesystem gives
+still means what it did. `fs::setModified(path, seconds, nanos)` sets when
+a file last changed, as `modified` and `modifiedNanos` say it, and leaves
+the rest: what a cache marks a file it used by, which a later sweep reads. Entries come in the order the filesystem gives
 them, without `.` and `..`, and sorting is the caller's. `realPath`
 answers where a path really is: absolute, with no `.`, `..` or link on the
 way.
+
+What the system refuses as given, C's `EINVAL` and Windows'
+`ERROR_INVALID_PARAMETER`, is an `IoError` of its own, `InvalidInput`, and
+so is what the library refuses before it asks: a file copied onto
+itself, a Unix-domain socket's path longer than the system has room for,
+a file's time whose nanoseconds are not under a second, or that Windows
+cannot keep, before 1601, and an argument of a batch file on Windows
+that holds a line break.
+
+```wip,run
+import std::fs
+import std::io
+
+fn main() = {
+    val dir = fs::TempDir::new().unwrap()
+    val note = dir.join("note")
+    assert(fs::writeFile(note, "kept").isOk())
+    assert(fs::copy(note, note) == .Err(io::IoError::InvalidInput))
+    assert(fs::readFile(note) == String::of("kept"))
+}
+```
 
 `fs::walk(dir)` is every entry under a directory, at any depth, each an
 `Entry` whose `name` is its path from `dir`, `lang/main.wip`: depth first,
@@ -678,7 +713,9 @@ directory, and `removeAll` a directory and everything in it, or a file;
 `rename` moves a path within its filesystem; `copy` writes a file's bytes
 and its permission bits to another, and answers how many bytes;
 `makeLink(target, at)` makes a symbolic link, which `removeAll` removes
-without what it names.
+without what it names; `makeHardLink(target, at)` makes `at` another name
+of the file at `target`, which is there while either name is, on the
+same filesystem.
 
 `writeFile` writes text as the whole of a file and `writeBytes` bytes
 that need not be text, each making the file or emptying it first. A file
@@ -733,8 +770,13 @@ fn main() = {
     assert(fs::writeFile("\(root)/a/b/note", "hi").isOk())
     assert(fs::copy("\(root)/a/b/note", "\(root)/copy") == 2)
     assert(fs::rename("\(root)/copy", "\(root)/moved").isOk())
+    assert(fs::setModified("\(root)/moved", 1_700_000_000, 0).isOk())
+    assert(fs::meta("\(root)/moved").unwrap().modified == 1_700_000_000)
     assert(fs::makeLink("a", "\(root)/link").isOk())
     assert(fs::readFile("\(root)/link/b/note") == String::of("hi"))
+    assert(fs::makeHardLink("\(root)/moved", "\(root)/again").isOk())
+    assert(fs::removeFile("\(root)/moved").isOk())
+    assert(fs::readFile("\(root)/again") == String::of("hi"))
     assert(fs::removeAll(root).isOk() && !fs::exists(root))
     assert(process::executable().isOk())
     assert(path::name(process::besideProgram("levels")) == "levels")
@@ -755,7 +797,11 @@ a path begins at — `/` on a Unix, a drive's `C:\` or a share's
 `\\server\share\` on Windows — and nothing of a relative path; `join` puts
 the system's separator between, and `joinAsWritten` the one the directory
 is written with, so that a path a person gave as `game/levels` is echoed
-back as they wrote it:
+back as they wrote it. On Windows `C:` alone is the drive's current
+directory, which `clean`'s `..` goes above and in which `C:\x` is not;
+`isWithin` and `relative` compare names as Windows does, either separator
+for the other and ASCII letters in either case; and `join` puts a name
+rooted by a `\` alone on the directory's drive:
 
 ```wip,run,unix
 import std::path
@@ -836,6 +882,56 @@ fn main() = {
 }
 ```
 
+## Running again: `std::rerun`
+
+A program that `wip run` started may end asking to be built again from its
+source and run once more, with the same arguments: `rerun::now(kept)`
+writes `kept` where `wip run` said and ends the program with `RERUN`, 75,
+and the next run reads it back with `rerun::kept()`. What is kept, and how
+it is written, is the program's: a window's state, as JSON, so that an
+edit to the code is seen where the user was. Where the new source does
+not build, `wip run` says why and waits for a file of the program to
+change. `rerun::offered()` says whether `wip run` started the program; a
+program started otherwise cannot ask, and `kept()` answers nothing:
+
+```wip,run
+import std::io
+import std::rerun
+
+fn main() = {
+    match rerun::kept() {
+        .Some(text) => io::println("run again, handed \"\(text)\"")
+        .None =>
+            if rerun::offered() then rerun::now("the first run's")
+            else io::println("run once")
+    }
+}
+```
+
+## The editor: `std::editor`
+
+A program's tool — a window's inspector, a game's editor — may take its
+user from what it shows to the code that made it. `editor::show(at)` asks
+the editor the user has open on the program to show the place `at` names,
+a `Location`: it writes a request, the file made whole, its line and its
+column, into a directory every `wip lsp` watches, `requests()`; the
+language server that has checked a program the file is in asks its
+editor to open it there. Where no editor has the program open, nothing
+happens; a request replaces the one the program made before. A file the
+compiler was given by a relative path is made whole from the directory
+the program runs in, so the program is run from where it was built:
+
+```wip
+import std::editor
+
+fn here(implicit at: Location): Location = at
+
+fn main() = {
+    if editor::show(here()) is .Err(why) then
+        panic("the request cannot be written: \(why)")
+}
+```
+
 ## Files embedded: `std::embed`
 
 `embed::bytes(path)` and `embed::text(path)` read a file when the program
@@ -879,9 +975,13 @@ Four constants the compiler writes say what machine the program is being
 compiled for: `TARGET_OS` is `macos`, `linux`, `windows` or `ios`, which
 the simulator is too; `TARGET_ARCH` is `arm64` or `x86_64`; `TARGET_VENDOR`
 is `apple` on a Mac and on iOS, and empty elsewhere; and `TARGET_FAMILY` is
-`windows` on Windows and `unix` on every other system. A fifth, `SANITIZER`,
-says what the build is sanitized with, `address` or `thread`, and is empty
-where it is none.
+`windows` on Windows and `unix` on every other system. Three more say
+what the build is: `SANITIZER`, what it is sanitized with, `address` or
+`thread`, and empty where it is none; and `DEBUG_BUILD` and `RELEASE_BUILD`,
+whether it is a debug build or a release one, `--release`, always one and
+not the other — for what a library keeps for its developer, a tool or a
+check too slow to ship. The compiler sets these three from its own
+options, and `--define` names none of them.
 
 ```wip,run
 fn main() = {
@@ -890,6 +990,7 @@ fn main() = {
     assert(TARGET_VENDOR == "apple" || TARGET_OS != "macos")
     assert(TARGET_FAMILY == "unix" || TARGET_OS == "windows")
     assert(SANITIZER == "" || SANITIZER == "address" || SANITIZER == "thread")
+    assert(DEBUG_BUILD != RELEASE_BUILD)
 }
 ```
 

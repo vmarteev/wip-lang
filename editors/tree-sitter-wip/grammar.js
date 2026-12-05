@@ -131,7 +131,10 @@ module.exports = grammar({
       field('value', choice($.integer, $.string, $.boolean, $.identifier)),
     ),
 
-    visibility: _ => 'pub',
+    // `pub`, everyone's; `package`, its package's modules'. A word only
+    // here, so a program may still name something `package`.
+    visibility: _ => choice('pub', 'package'),
+
 
     // `package game` in a package.wip.
     package_declaration: $ => seq(
@@ -310,8 +313,10 @@ module.exports = grammar({
     // `@align(16) lightDir: Vec3`: a field may carry annotations.
     field_declaration: $ => seq(
       repeat($.annotation),
-      optional(seq($.visibility, optional('var'))),
-      field('name', $._field_name),
+      // A field reads at one level and writes at one: `pub package var`.
+      optional(seq($.visibility, optional(alias('package', $.visibility)), optional('var'))),
+      // `package: bool`: a field of that name, where the `:` after says so.
+      field('name', choice($._field_name, alias('package', $.field_identifier))),
       ':',
       field('type', $._type),
       optional(seq('=', field('default', $._expression))),
@@ -414,7 +419,8 @@ module.exports = grammar({
 
     reference_type: $ => prec.right(seq('&', optional('var'), field('type', $._type))),
 
-    own_type: $ => seq('own', '<', $._type, '>'),
+    // `own<var (...) => R>`: an owned closure that changes what it captured.
+    own_type: $ => seq('own', '<', optional('var'), $._type, '>'),
 
     array_type: $ => seq('[', field('element', $._type), ';', field('length', choice($.integer, $.identifier)), ']'),
 
@@ -422,7 +428,9 @@ module.exports = grammar({
 
     dyn_type: $ => prec.right(seq('dyn', $._interface_name, optional($.type_arguments))),
 
+    // `lend (s: &S) => &T` is both halves of a function that lends a place.
     function_type: $ => prec.right(seq(
+      optional('lend'),
       '(',
       commaSep($.parameter),
       ')',

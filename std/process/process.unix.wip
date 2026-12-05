@@ -40,6 +40,8 @@ import std::libc::{
 	posix_spawn_file_actions_addopen,
 	posix_spawn_file_actions_destroy,
 	posix_spawn_file_actions_init,
+	pthread_attr_destroy,
+	pthread_attr_init,
 	pthread_create,
 	pthread_detach,
 	read,
@@ -100,9 +102,22 @@ extend Command {
 				&var buffer,
 				&var which,
 			)
-			if got <= 0 then
+			if got == 0 then
 				break
 
+			if got < 0 {
+				// What failed, with the pipes left closed, so that the
+				// program does not wait for a reader, and it waited for.
+				val failed = io::lastError()
+				closeEnd(output as c_int)
+				closeEnd(errors as c_int)
+				closeEnd(input as c_int)
+				if writes then
+					releasePipeSignal(&held)
+
+				waitFor(pid)
+				return .Err(failed)
+			}
 			val read = str::fromBytes(&buffer[0..got])
 			if which == 1 then
 				stdout.push(read)
@@ -124,10 +139,18 @@ extend Command {
 
 	/// Starts it with its streams reading and writing nothing, and lets it
 	/// go: it runs on, after this program too, and a thread of its own
-	/// waits for it, so that nothing is left behind.
+	/// waits for it, so that nothing is left behind. Where no thread can
+	/// be started to, it is ended and waited for at once, and the error
+	/// says why.
 	pub fn launch(): Result<void, io::IoError> = {
 		val (pid, _, _, _) = self.spawn(1, false)?
-		letGo(pid)
+		val failed = letGo(pid)
+		if failed != 0 {
+			kill(pid as c_int, SIGKILL)
+			waitOn(pid, true)
+			errnoAt()[0] = failed
+			return .Err(io::lastError())
+		}
 	}
 
 	/// Starts it with its standard input and output connected to this
@@ -261,8 +284,8 @@ extend Command {
 // for standard output and 2 for standard error; and writes what there is
 // room for of `text` from `written` on into `input`, closing it after the
 // last byte. A pipe that ends is closed, and its number set to -1; 0 is
-// answered once both output pipes have ended, and -1 where reading
-// failed.
+// answered once both output pipes have ended, and -1 where waiting or
+// reading failed, with `errno` saying why and the pipes left open.
 fn readOrWrite(
 	output: &var i64,
 	errors: &var i64,
@@ -317,7 +340,10 @@ fn readOrWrite(
 			if got < 0 && errno() == EINTR then
 				continue
 
-			if got <= 0 {
+			if got < 0 then
+				return -1
+
+			if got == 0 {
 				close(end)
 				if ends[k] == 1 then
 					output = -1
@@ -430,6 +456,41 @@ fn waitFor(pid: i64): Result<Exit, io::IoError> = match waitOn(pid, true) {
 	.Err(error) => .Err(error)
 }
 
+/// Waits for a child talked to, and says how it ended, reading what it
+/// writes on `end` meanwhile and dropping it: so that one with more to
+/// write than its pipe holds is not left waiting for a reader. The end of
+/// what it writes comes only once every program that holds its output has
+/// closed it, one it started and left running among them, which is not
+/// waited for: whether it has ended is asked between reads, the pipe
+/// watched meanwhile for a time that grows to 50 milliseconds while
+/// nothing comes.
+fn drainedUntilEnded(pid: i64, end: c_int): Exit = {
+	var room: Vec<u8> = .filled(65536, 0)
+	var patience = 1
+	while end >= 0 {
+		match waitOn(pid, false) {
+			.Ok(.Some(exit)) => return exit
+			.Ok(.None) => {}
+			.Err(_) => return .Code(-1)
+		}
+		var watched = [PollFd(fd: end, events: POLLIN, answered: 0)]
+		val ready = poll(&var watched[0..1], patience as c_int)
+		if ready < 0 && errno() != EINTR then
+			break
+
+		if ready <= 0 {
+			patience = (patience * 2).min(50)
+			continue
+		}
+		val got = read(end, &var room.items()) as i64
+		if got == 0 || got < 0 && errno() != EINTR && errno() != EAGAIN then
+			break
+
+		patience = 1
+	}
+	return waitFor(pid).unwrapOr(.Code(-1))
+}
+
 // How a child ended, if it has; waiting for it where `block` says to.
 fn waitOn(pid: i64, block: bool): Result<Option<Exit>, io::IoError> = {
 	var status = 0
@@ -464,20 +525,26 @@ fn reap(argument: ptr<u8>): ptr<u8> = {
 	return null
 }
 
-fn letGo(pid: i64) = {
+/// `pid` given a thread of its own that waits for it: 0, or the error
+/// number that says why it was not.
+fn letGo(pid: i64): c_int = {
 	val argument = malloc(8 as size_t)
 	if argument.isNull then
-		return
+		return ENOMEM
 
 	(argument as ptr<i64>)[0] = pid
 	var thread = 0
-	val attributes = hidden()
-	// No attributes: a null would do, and this is one C reads as the
-	// defaults once `pthread_attr_init` has.
-	if pthread_create(&var thread, &attributes, reap, argument) == 0 then
+	// The defaults, which a Mac reads only from attributes made so.
+	var attributes = hidden()
+	pthread_attr_init(&var attributes)
+	val failed = pthread_create(&var thread, &attributes, reap, argument)
+	pthread_attr_destroy(&var attributes)
+	if failed == 0 then
 		pthread_detach(thread)
 	else
 		free(argument)
+
+	return failed
 }
 
 extend Child {
@@ -505,9 +572,12 @@ extend Child {
 		return waitFor(child.id).unwrapOr(.Code(-1))
 	}
 
-	/// Ends it, as `SIGKILL` does; it is still waited for.
+	/// Ends it, as `SIGKILL` does; it is still waited for. Once it has been
+	/// waited for, its number may be another program's, and nothing is
+	/// sent.
 	pub fn kill() = {
-		kill(self.id as c_int, SIGKILL)
+		if !self.finished then
+			kill(self.id as c_int, SIGKILL)
 	}
 }
 
@@ -566,9 +636,9 @@ extend Connected {
 		return exit
 	}
 
-	/// Closes its input, waits for it, and says how it ended. Asked after
-	/// `tryWait` said so already, it has nothing more to say, and answers
-	/// `.Code(-1)`.
+	/// Closes its input, waits for it, reading what it writes meanwhile
+	/// and dropping it, and says how it ended. Asked after `tryWait` said
+	/// so already, it has nothing more to say, and answers `.Code(-1)`.
 	pub move fn wait(): Exit = {
 		var connected = self
 		connected.closeInput()
@@ -576,25 +646,36 @@ extend Connected {
 			return .Code(-1)
 
 		connected.finished = true
-		return waitFor(connected.id).unwrapOr(.Code(-1))
+		val exit = drainedUntilEnded(connected.id, io::descriptorOf(&connected.reading) as c_int)
+		connected.closeOutput()
+		return exit
 	}
 
-	/// Ends it, as `SIGKILL` does; it is still waited for.
+	/// Closes the end of its output this program reads.
+	var fn closeOutput() = {
+		closeEnd(io::descriptorOf(&self.reading) as c_int)
+		self.reading = io::reader(-1)
+	}
+
+	/// Ends it, as `SIGKILL` does; it is still waited for. Once it has been
+	/// waited for, its number may be another program's, and nothing is
+	/// sent.
 	pub fn kill() = {
-		kill(self.id as c_int, SIGKILL)
+		if !self.finished then
+			kill(self.id as c_int, SIGKILL)
 	}
 }
 
 extend Connected: Destroy {
 	/// What a program starts is part of it until it ends: a dropped
 	/// program talked to has its input closed, so that one that reads to
-	/// the end of it ends, and is waited for. Its output is closed after.
+	/// the end of it ends, and its output, so that one still writing to it
+	/// ends rather than waits for a reader; and it is waited for.
 	var fn destroy() = {
 		self.closeInput()
+		self.closeOutput()
 		if !self.finished then
 			waitOn(self.id, true)
-
-		closeEnd(io::descriptorOf(&self.reading) as c_int)
 	}
 }
 

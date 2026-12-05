@@ -32,6 +32,9 @@ if ! "$wip" build --release tests/gate/main.wip -o "$out/gate" >"$out/build" 2>&
     cat "$out/build"
     exit 1
 fi
+# Only what this run writes is kept: a `.snap.new` an earlier run left,
+# of a case this one did not run, is older than the stamp.
+touch "$out/stamp"
 "$out/gate" "$wip" cases bindgen --only "$filter" >"$out/cases"
 status=$?
 
@@ -39,7 +42,7 @@ kept=0
 while IFS= read -r new; do
     mv "$new" "${new%.new}"
     kept=$((kept + 1))
-done < <(find tests -name '*.snap.new')
+done < <(find tests -name '*.snap.new' -newer "$out/stamp")
 
 # A case that failed for a reason no snapshot holds — a program that does
 # not build, or a release build that prints something else — is not mended

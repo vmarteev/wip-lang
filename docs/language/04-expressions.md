@@ -817,7 +817,9 @@ assert(found == 23)
 ```
 
 A `for` binding is the element itself, so writing through it writes into
-what is being walked:
+what is being walked. An owned closure made in the loop that names it
+keeps a copy, where the element is plain data
+([page 3](03-functions.md#functions-as-values)):
 
 ```wip,run
 var numbers = Vec::of([1, 2, 3])

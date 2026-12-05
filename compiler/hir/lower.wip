@@ -35,6 +35,10 @@ pub view struct ModuleAst {
 	/// The names of the packages the module's package depends on, which its
 	/// paths may begin with as they may begin with `std`.
 	pub var depends: Vec<String>
+	/// Its package's own name, which its paths may begin with to name the
+	/// package's root, as a dependent writes it: `ui::text` in `ui`. Nothing
+	/// for a program that is no package, and for the standard library.
+	pub var named: Option<String> = .None
 	/// Where its files are, which the files it embeds are read relative to,
 	/// and its package's root, which they may not leave. Nothing for the
 	/// standard library, which is in the compiler, and for a file checked on
@@ -104,6 +108,8 @@ struct AliasDef {
 	ty: Option<Ty>
 	generics: Vec<GenericParamDef>
 	isPub: bool
+	/// `package`: seen by every module of its package.
+	isPackage: bool = false
 	span: Span
 }
 
@@ -158,6 +164,7 @@ struct ModuleScope {
 	/// The module's package, as `ModuleAst` says.
 	prefix: String
 	depends: Vec<String>
+	named: Option<String> = .None
 	/// Where its files are, and its package's root.
 	dir: Option<String>
 	root: Option<String>
@@ -186,12 +193,14 @@ fn testScope(module: &ModuleAst, inside: i64, what: str): ModuleScope = ModuleSc
 	inside:,
 	prefix: module.prefix.clone(),
 	depends: module.depends.clone(),
+	named: module.named.clone(),
 	dir: module.dir.clone(),
 	root: module.root.clone(),
 	packageFiles: module.packageFiles.clone(),
 )
 
-/// Lowers a program of one file, in the root module.
+/// Lowers a program of one file, in the root module, for the machine the
+/// compiler runs on.
 pub fn lowerFile(file: &ast::Ast, interner: &Interner): Lowered = lower(
 	[
 		ModuleAst(
@@ -206,15 +215,18 @@ pub fn lowerFile(file: &ast::Ast, interner: &Interner): Lowered = lower(
 	&interner,
 	future::cores(),
 	Vec(),
+	CTypes::of(TARGET_OS, TARGET_ARCH),
 )
 
 /// Lowers a program, checking its bodies on up to `threads` threads, with
-/// the constants a build defines set as `defines` says.
+/// the constants a build defines set as `defines` says, for a target whose
+/// C types are `cTypes`.
 pub fn lower(
 	modules: &[ModuleAst],
 	interner: &Interner,
 	threads: i64,
 	defines: Vec<Define>,
+	cTypes: CTypes,
 ): Lowered = {
 	// Every file, with the module it belongs to.
 	var files: Vec<(i64, &ast::Ast)> = Vec()
@@ -226,7 +238,7 @@ pub fn lower(
 		for module in modules do
 			yield module.path.clone()
 	]
-	val program = Program::new(paths)
+	val program = Program::new(paths, cTypes)
 	if files.isEmpty() then
 		return Lowered(program:, diagnostics: Vec())
 
@@ -241,6 +253,7 @@ pub fn lower(
 			path: module.path.clone(),
 			prefix: module.prefix.clone(),
 			depends: module.depends.clone(),
+			named: module.named.clone(),
 			dir: module.dir.clone(),
 			root: module.root.clone(),
 			packageFiles: module.packageFiles.clone(),
@@ -297,6 +310,7 @@ pub fn lower(
 	for i in 0..files.len() {
 		lowerer.enter(files[i].0, files[i].1, seen[i].clone())
 		imports.push(lowerer.resolveImports())
+		lowerer.noPackageInTest()
 	}
 
 	// Names first, so that a type may be used before it is declared and by
@@ -337,6 +351,11 @@ pub fn lower(
 	for i in declarationOrder {
 		lowerer.enter(files[i].0, files[i].1, imports[i].clone())
 		lowerer.constrainDeclared(&types[i], &interfaces[i])
+	}
+	lowerer.declaring = false
+	for i in declarationOrder {
+		lowerer.enter(files[i].0, files[i].1, imports[i].clone())
+		lowerer.pinDeclared(&types[i], &interfaces[i])
 	}
 	// A function for every lambda, before the bodies are checked, and before
 	// the constants, whose values may hold one too.
@@ -479,7 +498,7 @@ pub fn lower(
 	var fns: Vec<Vec<BodyWork>> = Vec()
 	// The parameters with defaults, by file, which are checked once every
 	// function is declared.
-	var paramDefaults: Vec<Vec<(FnId, i64, ast::ExprId)>> = Vec()
+	var paramDefaults: Vec<Vec<(FnId, i64, ast::ExprId, Option<Ty>)>> = Vec()
 	for _ in files {
 		fns.push(Vec())
 		paramDefaults.push(Vec())
@@ -792,6 +811,9 @@ enum Writing {
 	Assign
 	/// `&var place`.
 	Borrow
+	/// `place(...)` of an owned closure that changes what it captured, which
+	/// its call lends `&var`.
+	Call
 }
 
 view struct Lowerer {
@@ -813,6 +835,9 @@ view struct Lowerer {
 	state: BodyState
 	/// How far the checker has come, which says what it can know yet.
 	phase: Phase
+	/// Whether the types' and interfaces' constraints are still being read,
+	/// so that an interface's header may not be known yet.
+	declaring: bool = true
 	/// The bodies being checked around it, outermost first: a lambda's body
 	/// is checked in the middle of the body that writes it, and a name it
 	/// does not declare is looked for in these.
@@ -842,9 +867,9 @@ view struct Lowerer {
 	/// Whether what is being lowered is what `@derive` wrote. It is placed at
 	/// the annotation, so it names nothing for an editor.
 	derived: bool
-	/// The parameters with a default, as `declareFn` finds them: checked once
-	/// every function is declared.
-	paramDefaults: Vec<(FnId, i64, ast::ExprId)>
+	/// The parameters with a default, as `declareFn` finds them, each with
+	/// its method's `Self`: checked once every function is declared.
+	paramDefaults: Vec<(FnId, i64, ast::ExprId, Option<Ty>)>
 	/// The bodies `@derive` wrote for a type with a field that keeps it from
 	/// applying, which is reported where the field is written: they are not
 	/// checked, and say nothing more.
@@ -893,6 +918,9 @@ struct BodyState {
 	/// was already known, whose wrapper that type would say: warned of where
 	/// they are taken as that type.
 	writtenSuccesses: Set<ExprId> = Set()
+	/// Of those, the ones written with their enum's name, `Option::Some`, by
+	/// how each names it.
+	writtenWrappers: Map<ExprId, String> = Map()
 	/// The `String::of(text)`s and `Vec::of([…])`s written where the type
 	/// expected was already known, which that type would make of the text
 	/// or the list alone, written at the span beside each: warned of where
@@ -954,6 +982,11 @@ struct BodyState {
 	/// capture nothing.
 	captures: Vec<Capture> = Vec()
 	captureKind: Option<CaptureKind> = .None
+	/// The lambda is a path's, `.items[at].done`, which its messages say.
+	inPath: bool = false
+	/// The path's kept values were refused where a closure that keeps them
+	/// is not expected, which is said once, of the first index.
+	keptRefused: bool = false
 	/// The lists being built, innermost last, which `yield` hands its value
 	/// to.
 	lists: Vec<ListBuild> = Vec()
@@ -974,6 +1007,16 @@ struct BodyState {
 	/// The lambda about to be checked is a `val`'s whole value, which may
 	/// keep what it captures by `&` for as long as the `val` is used.
 	keepingClosure: bool = false
+	/// Whether the owned closure made here is the half of a pair that reads,
+	/// which takes a share of its own of a `Shared` it captured, so that the
+	/// half that writes may take the value.
+	sharingHalf: bool = false
+	/// The lending pair the halves being made here are expected as, which
+	/// what is said of a path's halves names.
+	halvesOf: Option<Ty> = .None
+	/// The values a path keeps of its indexes that were refused, as no
+	/// value a path may keep: said once, for the first of its closures.
+	unkeptValues: Set<LocalId> = Set()
 	/// The bindings of plain data that are aliases while the body is lowered,
 	/// and copies after it where nothing writes through them.
 	settling: Vec<LocalId> = Vec()
@@ -998,6 +1041,9 @@ struct BodyState {
 	/// The `?`s met while `inferringRet`, which wait for the result to be
 	/// said to be checked against it.
 	pendingTries: Vec<PendingTry> = Vec()
+	/// What each lookup, `slots[at]?`, answered: an `Option` there is the
+	/// element, which a message says a second `?` goes through.
+	lookedUp: Set<ExprId> = Set()
 	/// Whether the body is a lambda's, which a message names as one.
 	lambda: bool = false
 	/// The locals declared with a value that leaves type arguments

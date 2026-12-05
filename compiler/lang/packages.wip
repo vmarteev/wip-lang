@@ -5,17 +5,7 @@ import std::collections::{Deque}
 import std::fs
 import std::path
 import fmt::{Style}
-import syntax::{
-	Annotation,
-	Diagnostic,
-	INTERNAL_MODULE,
-	Interner,
-	PACKAGE,
-	Span,
-	UNKNOWN_MODULE,
-	lexAt,
-	parsePackageAt
-}
+import syntax::{Annotation, Diagnostic, Interner, PACKAGE, Span, lexAt, parsePackageAt}
 
 /// A package of the program: where its modules are, and what its
 /// `package.wip` says. The program's own is first.
@@ -102,15 +92,15 @@ fn manifest(dir: str, loaded: &var Loaded, overlay: &Overlay): Option<Manifest> 
 	for diagnostic in parsed.diagnostics do
 		loaded.diagnostics.push(diagnostic.clone())
 
-	var manifest = Manifest(
-		name: match parsed.name {
-			.Some(name) => (loaded.interner.resolve(name.sym), name.span)
-			.None => .None
-		},
-		version: .None,
-		depends: Vec(),
-		files: Vec(),
-	)
+	var name: Option<(String, Span)> = .None
+	if parsed.name is .Some(said) {
+		val written = loaded.interner.resolve(said.sym)
+		if written is "std" | "package" then
+			loaded.diagnostics.push(takenName(written, said.span))
+		else
+			name = (written, said.span)
+	}
+	var manifest = Manifest(name:, version: .None, depends: Vec(), files: Vec())
 	var filesSaid = false
 	var appSaid = false
 	for annotation in parsed.annotations {
@@ -712,6 +702,16 @@ fn identity(dir: str): String = {
 	}
 }
 
+/// A package named `std` or `package`, by its own `package.wip` or by a
+/// `@depends`: a path that begins with either already means something
+/// else in every package, so a package of that name could not be reached.
+fn takenName(name: str, at: Span): Diagnostic = Diagnostic::error(
+	PACKAGE,
+	"`\(name)` is a name every package has already",
+	at,
+	"taken",
+).withNote("`std` is the standard library, and `package::NAME` is a package's own name")
+
 /// The program's package, whose root is `root`, and every package it
 /// depends on, however far down. A package is identified by its directory,
 /// so two paths to it are one package; its name must be the one it is
@@ -774,16 +774,7 @@ fn packages(root: str, loaded: &var Loaded, overlay: &Overlay): Vec<Package> = {
 		val (owner, said) = move entry
 		for (name, dependency, span) in move said.depends {
 			if name == "std" || name == "package" {
-				loaded.diagnostics.push(
-					Diagnostic::error(
-						PACKAGE,
-						"`\(name)` is a name every package has already",
-						span,
-						"taken",
-					).withNote(
-						"`std` is the standard library, and `package::NAME` is a package's own name",
-					),
-				)
+				loaded.diagnostics.push(takenName(name, span))
 				continue
 			}
 			// `a/..` taken out, so that a dependency's files are named
@@ -953,11 +944,23 @@ pub fn locateModule(packages: &[Package], module: str): Option<(i64, String)> = 
 
 /// The module a path written in `owner`'s package means, as the checker
 /// works it out: `std`'s and a dependency's as written, and one of the
-/// package's own from its root.
+/// package's own from its root, or by the package's name before it.
 pub fn meant(packages: &[Package], owner: Option<i64>, written: str): String = {
 	val .Some(owner) = owner else return written
 	val package = &packages[owner]
 	val first = firstSegment(written)
+	// The package's own name is its root, as a dependent names it.
+	if package.name is .Some(name) && first == name.toStr() {
+		val rest = match written.splitOnce("::") {
+			.Some((_, rest)) => rest
+			.None => ""
+		}
+		return when {
+			package.prefix.isEmpty() => rest
+			rest.isEmpty() => package.prefix.clone()
+			else => "\(package.prefix)::\(rest)"
+		}
+	}
 	var depended = false
 	for (name, _, _) in package.depends do
 		if name == first then
@@ -979,8 +982,8 @@ fn firstSegment(written: str): str = match written.splitOnce("::") {
 }
 
 /// What is wrong with an import that crosses from `owner`'s package into
-/// another: a package it does not depend on, a module of its own named
-/// like a dependency, or one under another package's `internal/`.
+/// another, a package it does not depend on, or that would mean two
+/// things: a module of its own named like a dependency, or like itself.
 pub fn importAcrossPackages(
 	packages: &[Package],
 	owner: Option<i64>,
@@ -999,6 +1002,17 @@ pub fn importAcrossPackages(
 	// A directory of the dependency's name that holds no code is no module:
 	// the dependency's files put beside a program built in the package's
 	// root are one.
+	// So is one named like the package itself, whose name names its root.
+	if packages[owner].name is .Some(name) &&
+		first == name.toStr() &&
+		holdsCode(moduleDir(packages[owner].dir, first)) {
+		return Diagnostic::error(
+			PACKAGE,
+			"`\(first)` is both this package's name and a module of its own",
+			span,
+			"which one is meant",
+		).withHelp("rename the directory `\(first)`: the package's name names its root").withNote("`\(first)::...` names the package's root and what is below it, from any of its modules, as a package that depends on it writes it")
+	}
 	if depends && holdsCode(moduleDir(packages[owner].dir, first)) then
 		return Diagnostic::error(
 			PACKAGE,
@@ -1018,22 +1032,6 @@ pub fn importAcrossPackages(
 			span,
 			"not a dependency",
 		).withHelp("say so in `package.wip`: `@depends(\"\(name)\", path = \"…\")`")
-	}
-	var internal = false
-	for segment in local.split("::") do
-		if segment == "internal" then
-			internal = true
-
-	if internal {
-		val name = packages[target].name.clone().unwrapOr(String())
-		return Diagnostic::error(
-			INTERNAL_MODULE,
-			"`\(written)` is internal to package `\(name)`",
-			span,
-			"not its interface",
-		).withNote(
-			"a module under a directory named `internal` can be imported by its own package's modules and by no other package's",
-		)
 	}
 	return .None
 }
@@ -1061,45 +1059,4 @@ pub fn moduleCFiles(dir: str, target: Target): Vec<String> = {
 	}]
 	files.sort()
 	return files
-}
-
-/// The first import cycle, if the modules form one.
-pub fn importCycle(edges: &[(String, String, Span)]): Option<Diagnostic> = {
-	var trail = Vec::of([String()])
-	var done: Vec<String> = Vec()
-	val .Some((to, from, span)) = importWalk("", &edges, &var trail, &var done) else return .None
-	return Diagnostic::error(
-		UNKNOWN_MODULE,
-		"modules `\(to)` and `\(from)` import each other",
-		span,
-		"this import closes the circle",
-	).withNote("modules form a directed acyclic graph, so each can be compiled on its own")
-}
-
-/// The walk `importCycle` makes from one module: the first import that
-/// leads back onto `trail`.
-fn importWalk(
-	at: str,
-	edges: &[(String, String, Span)],
-	trail: &var Vec<String>,
-	done: &var Vec<String>,
-): Option<(String, String, Span)> = {
-	for (from, to, span) in edges {
-		if from != at then
-			continue
-
-		if trail.contains(&to) then
-			return (to.clone(), from.clone(), span)
-
-		if done.contains(&to) then
-			continue
-
-		trail.push(to.clone())
-		if importWalk(to, &edges, &var trail, &var done) is .Some(found) then
-			return found
-
-		trail.pop()
-		done.push(to.clone())
-	}
-	return .None
 }

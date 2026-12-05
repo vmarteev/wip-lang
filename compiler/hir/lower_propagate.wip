@@ -54,11 +54,18 @@ extend Lowerer {
 		if hint is .Some(h) && h != UNIT && !self.isPoisoned(h) then
 			self.state.wanted.put(value, Wanted::Propagated(ty: h))
 
-		val inferred = self.infer(value, .None)
+		var inferred = self.infer(value, .None)
 		self.state.wanted.remove(&value)
-		val ty = self.tyOf(inferred)
+		var ty = self.tyOf(inferred)
 		if self.isPoisoned(ty) then
 			return self.errorExpr(span)
+
+		// A reference to an `Option`, what `slots[at]?` answers, is gone
+		// through to the `Option`, a place behind it: `slots[at]??`.
+		if self.kind(ty) is .Ref(inner, ..) && self.isOption(inner) {
+			inferred = self.alloc(.Deref(inferred), inner, self.state.body.exprs[inferred].span)
+			ty = inner
+		}
 
 		val .Enum(id, args: _) = self.kind(ty) else {
 			val diagnostic = self.notPropagatable(ty, span)
@@ -92,19 +99,27 @@ extend Lowerer {
 		val taken = 0
 		val other = 1
 		// A value that owns memory is taken; plain data is read where it is, as
-		// a `match` on a place does.
-		val scrutinee = if self.state.body.isPlace(inferred) && self.owns(ty) {
+		// a `match` on a place does. One behind a reference, which nothing may
+		// take from, is lent where it lies: `d.note?` is the note's `&String`.
+		val owned = self.state.body.isPlace(inferred) && self.owns(ty)
+		val lent = owned && self.behindAReference(inferred)
+		val scrutinee = if owned && !lent {
 			val at = self.state.body.exprs[inferred].span
 			self.alloc(.Move(inferred), ty, at)
 		} else inferred
 		val tried = Tried(id:, ty:, alias: self.aliasKind(scrutinee), scrutinee:, span:)
 		// The arm that takes the value.
-		val valueTy = self.program.variantFieldTy(ty, taken, 0)
+		var valueTy = self.program.variantFieldTy(ty, taken, 0)
 		// The arms' bindings are named as the variants' fields are — `value`,
 		// `error` — in a scope of their own, so that they do not hide a
 		// program's own `value` after the `?`.
 		self.state.scopes.push(Map())
-		val (local, body) = self.fieldBinding(&tried, taken)
+		var (local, body) = self.fieldBinding(&tried, taken)
+		// Lent, as an arm that answers `&value` lends it.
+		if lent {
+			valueTy = self.state.body.locals[local].ty
+			body = self.alloc(.Ref(body), valueTy, span)
+		}
 		val takenArm = Arm(
 			pattern: .Variant(variant: taken, binders: [Binder::Bind(local)]),
 			guard: .None,
@@ -175,17 +190,31 @@ extend Lowerer {
 		}
 	}
 
+	fn isOption(ty: Ty): bool =
+		self.kind(ty) is .Enum(id, ..) && self.propagatedEnum(id) is .Some(.Option)
+
+	/// Whether a place is reached through a reference, `&` or `&var`, which
+	/// a value cannot be taken from.
+	fn behindAReference(place: ExprId): bool = match self.state.body.exprs[place].kind {
+		.Deref(inner) => self.kind(self.tyOf(inner)) is .Ref(..) || self.behindAReference(inner)
+		.Field(base, ..) | .Index(base, ..) => self.behindAReference(base)
+		_ => false
+	}
+
 	/// `extend TheirError: From<ThisError>`: the error the returning arm's
-	/// `returned` holds made into the one the function returns, by `from`.
+	/// `returned` holds made into the one the function returns, by `from`,
+	/// called with that error type's own type arguments, where it has any:
+	/// `Wrapped<String>`'s `from` is `Wrapped<T>`'s with `T` a `String`.
 	var fn convertReturned(returned: ExprId, from: FnId) = {
 		val span = self.state.body.exprs[returned].span
-		val made = self.program.fns[from].ret
+		val .Some(made) = self.errorOf(self.tyOf(returned)) else return
+		val typeArgs = self.methodTypeArgs(from, made)
 		var kind = self.state.body.exprs[returned].kind.clone()
 		match kind {
 			.Variant(args, ..) => {
 				val error = args[0]
 				args[0] = self.alloc(
-					.Call(callee: from, args: [error], typeArgs: .empty(), order: Vec()),
+					.Call(callee: from, args: [error], typeArgs:, order: Vec()),
 					made,
 					span,
 				)

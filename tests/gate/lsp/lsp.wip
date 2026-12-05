@@ -5,11 +5,14 @@
 import std::fs
 import std::json::{Json}
 import std::path
+import std::time
 import check::{Checked, Gate, across, write}
 
 val ITEMS = [
 	"a definition in the standard library opens what the compiler reads",
 	"an editor sees what is wrong and how to fix it",
+	"a program asks the editor to show a place in it",
+	"what is not a message is answered or let be, and the next one read",
 ]
 
 pub fn check(gate: &Gate): Checked = {
@@ -26,8 +29,12 @@ pub fn check(gate: &Gate): Checked = {
 			fs::makeDirs(made)
 			// The server names files by their real paths.
 			val root = fs::realPath(made).unwrapOr(made)
-			val found =
-				if index == 0 then libraryDefinition(&gate, root) else editorSees(&gate, root)
+			val found = match index {
+				0 => libraryDefinition(&gate, root)
+				1 => editorSees(&gate, root)
+				2 => showsWhatAProgramAsks(&gate, root)
+				_ => readsPastWhatIsNotAMessage(&gate, root)
+			}
 			return match found {
 				.Some(why) => .Some("\(ITEMS[index]): \(why)")
 				.None => .None
@@ -144,6 +151,164 @@ fn editorSees(gate: &Gate, above: str): Option<String> = {
 		return why.clone()
 
 	return session.end()
+}
+
+/// A program's request to show a place, written where `std::editor`
+/// writes it: the server that has checked the program the file is in asks
+/// its editor to show it there, and one for a file of no program it knows
+/// is let be. The place is read in the file on disk, which the program was
+/// built from, and not in the editor's unsaved text, whose line holds
+/// characters an editor counts as two before it. The editor opened the
+/// project through a link, and the program names the file by its real
+/// path, as a program that makes it whole from the directory it runs in
+/// does: the editor is asked to show the file it has open. Where the
+/// system makes no link, as Windows may not, the project is opened as it
+/// is.
+fn showsWhatAProgramAsks(gate: &Gate, root: str): Option<String> = {
+	val project = path::join(root, "project")
+	write(project, "main.wip", "fn main() = {\n\tval x = 1\n}\n")
+	val runtime = path::join(root, "runtime")
+	val requests = path::join(runtime, "wip-show")
+	fs::makeDirs(requests)
+	val linked = path::join(root, "linked")
+	val opened = if fs::makeLink("project", linked).isOk() then linked else project.clone()
+	var session = match start(&gate, opened, .None, runtime.toStr()) {
+		.Ok(session) => session
+		.Err(why) => return why
+	}
+	val main = path::join(opened, "main.wip")
+	val asked = path::join(project, "main.wip")
+	if askedToShow(&var session, root, requests, main, asked) is .Err(why) then
+		return why.clone()
+
+	return session.end()
+}
+
+/// A server that is sent what is not a message, or one it cannot take,
+/// goes on: a body that is not JSON, whether its length was wrong or not,
+/// a header with no length, one whose length is not a number, and a body
+/// that is not UTF-8 are each answered with JSON-RPC's parse error; a body
+/// that is not an object, with its error for what is not a request; a
+/// request whose parameters are wrong, with an error that names it; and a
+/// notification whose parameters are wrong is let be. Each request after
+/// them is answered, and the server ends as it is asked to.
+fn readsPastWhatIsNotAMessage(gate: &Gate, root: str): Option<String> = {
+	write(root, "main.wip", "fn main() = {}\n")
+	var session = match start(&gate, root, .None) {
+		.Ok(session) => session
+		.Err(why) => return why
+	}
+	if sentWhatIsNotAMessage(&var session) is .Err(why) then
+		return why.clone()
+
+	return session.end()
+}
+
+/// The session `readsPastWhatIsNotAMessage` holds.
+fn sentWhatIsNotAMessage(session: &var Session): Result<void, String> = {
+	session.request("initialize", "{\"capabilities\":{}}")?
+	session.notify("initialized", "{}")?
+	val cut = "{\"jsonrpc\":\"2.0\",\"id\":90,\"method\":\"shutdown\""
+	session.send(cut)?
+	session.refused(-32700)?
+	session.write("Content-Type: text/plain\r\n\r\n")?
+	session.refused(-32700)?
+	session.write("Content-Length: many\r\n\r\n")?
+	session.refused(-32700)?
+	var notText: Vec<u8> = Vec()
+	notText.pushAll("{\"jsonrpc\":\"2.0\",\"method\":\"")
+	notText.pushAll([0xFF as u8, 0xFE])
+	notText.pushAll("\"}")
+	session.write("Content-Length: \(notText.len())\r\n\r\n")?
+	session.write(&notText)?
+	session.refused(-32700)?
+	session.send("[1, 2]")?
+	session.refused(-32600)?
+	// Its length ends within the body: what is left of it comes before the
+	// next message's header, on one line.
+	val whole = "{\"jsonrpc\":\"2.0\",\"id\":91,\"method\":\"shutdown\"}"
+	session.write("Content-Length: 12\r\n\r\n\(whole)")?
+	session.refused(-32700)?
+	session.notify("textDocument/didOpen", "5")?
+	val asked = session.ask("textDocument/hover", "3")?
+	if intAt(&asked, ["error", "code"]) != -32602 then
+		return .Err("a request whose parameters are wrong is answered \(asked)")
+
+	val symbols =
+		session.ask(
+			"textDocument/documentSymbol",
+			"{\"textDocument\":{\"uri\":\"file:///none.wip\"}}",
+		)?
+	if field(&symbols, ["error"]).isSome() then
+		return .Err("a request after what is not one is answered \(symbols)")
+
+	return
+}
+
+/// The session `showsWhatAProgramAsks` holds: the program checked, a
+/// request for a file of no program, then one for its own, which names
+/// it `asked`, and the editor asked to show only that one, by the name it
+/// opened it by, `main`. The second is first there empty, as one a
+/// program writes in two steps is between them, and read so, then holds
+/// the request, written at the same time by the file's clock, as a coarse
+/// clock has it: a request read before it was written is read again once
+/// it is.
+fn askedToShow(
+	session: &var Session,
+	root: str,
+	requests: str,
+	main: str,
+	asked: str,
+): Result<void, String> = {
+	session.request(
+		"initialize",
+		"{\"capabilities\":{\"window\":{\"showDocument\":{\"support\":true}}}}",
+	)?
+	session.notify("initialized", "{}")?
+	session.notify(
+		"textDocument/didOpen",
+		opened(uri(main), "fn main() = {\n\t\u{1F600}\u{1F600} = 1\n}\n"),
+	)?
+	session.diagnostics(uri(main))?
+	val elsewhere = path::join(root, "elsewhere.wip")
+	fs::replaceFile(
+		path::join(requests, "1.json"),
+		"{\"file\":\(quoted(elsewhere)),\"line\":1,\"column\":1}",
+	).unwrap()
+	// The server looks at the requests where it is told to, and where the
+	// directory changes, and answers a request once it has done with what
+	// came before it.
+	val written = time::now()
+	placed(requests, "2.json", "", written)
+	session.notify("wip/show", "{}")?
+	session.request("textDocument/documentSymbol", "{\"textDocument\":\(document(uri(main)))}")?
+	placed(requests, "2.json", "{\"file\":\(quoted(asked)),\"line\":2,\"column\":6}", written)
+	session.notify("wip/show", "{}")?
+	val shown = session.wait((message) => textAt(&message, ["method"]) == "window/showDocument")?
+	if textAt(&shown, ["params", "uri"]) != uri(main) ||
+		!positionIs(&shown, ["params", "selection", "start"], 1, 5) ||
+		field(&shown, ["params", "takeFocus"]) != .Some(&Json::Bool(value: true)) {
+		return .Err("the editor is asked to show what it was not asked to: \(shown)")
+	}
+	// The server reads the requests in the order its directory lists them,
+	// which a system may list the other way round: one more request,
+	// answered once the server has done with what it read, and the other
+	// file is shown before the answer, if at all.
+	session.request("textDocument/documentSymbol", "{\"textDocument\":{\"uri\":\(quoted(uri(main)))}}")?
+	if session.shows.len() != 1 then
+		return .Err("the editor is asked to show more than it was: \(session.shows.map((show) => show.toString()).join("\n"))")
+
+	return
+}
+
+/// The request `name` in `requests` made to hold `text`, written at
+/// `seconds` by its clock, whole: written beside it, under a name the
+/// server passes over, and moved into its place.
+fn placed(requests: str, name: str, text: str, seconds: i64) = {
+	val beside = path::join(requests, ".\(name).new")
+	fs::writeFile(&beside, text).unwrap()
+	fs::setModified(&beside, seconds, 0).unwrap()
+	fs::rename(&beside, path::join(requests, name)).unwrap()
 }
 
 /// The session `editorSees` holds, step by step: what is wrong, and its
@@ -373,6 +538,7 @@ fn edit(session: &var Session, main: str, area: str, kept: str): Result<void, St
 		!edits.any((e) => textAt(&e, ["newText"]) == "x: first" && rangeIs(&e, 6, 15, 6, 17)) {
 		return .Err("the rename of a variable an argument names once is \(onceRenamed)")
 	}
+	labelsRenamed(&var session, main)?
 
 	// What `@derive` writes is placed at its argument, and an editor passes
 	// over it: a field is named where the program names it, and nowhere in
@@ -386,7 +552,7 @@ fn edit(session: &var Session, main: str, area: str, kept: str): Result<void, St
 		for reference in itemsOf(&fields) do
 			yield intAt(&reference, ["range", "start", "line"])
 	]
-	if lines.len() != 2 || lines[0] != 2 || lines[1] != 7 then
+	if lines != Vec::of([2, 6, 7]) then
 		return .Err("the field is named at \(fields)")
 
 	for (line, shown) in [
@@ -440,6 +606,71 @@ fn edit(session: &var Session, main: str, area: str, kept: str): Result<void, St
 	)?
 	if labelsAt(&var session, area, 1, typing.len())?.any((label) => label == "helperOfTests") then
 		return .Err("a test file's helper is offered in its module's own file")
+
+	return
+}
+
+/// A field and a parameter are named where a literal or a call gives them
+/// a value by name, and renamed there: `x: 1` is given the new name, and an
+/// argument written once, `x:`, whose value keeps its own name, is given
+/// the new one with the old as its value, `px: x`. One whose value is the
+/// parameter itself, `down(n:)` in `down`, is renamed as a whole.
+fn labelsRenamed(session: &var Session, main: str): Result<void, String> = {
+	val lines = [
+		"struct Point {",
+		"\tx: i64",
+		"\ty: i64",
+		"}",
+		"",
+		"fn make(x: i64, y: i64): Point = Point(x:, y: y)",
+		"",
+		"fn main() = {",
+		"\tval x = 3",
+		"\tval p = Point(x: 1, y: 2)",
+		"\tval q = make(x:, y: 4)",
+		"\tval n = p.x + q.x",
+		"}",
+		"",
+		"fn down(n: i64): i64 = if n <= 0 then 0 else down(n:)",
+	]
+	session.notify("textDocument/didChange", changed(main, 5, "\(lines.join("\n"))\n"))?
+	val literal = columnOf(lines[5], "Point(x:") + 6
+	val fields = session.request("textDocument/references", withDeclaration(main, 1, 1))?
+	if itemsOf(&fields).len() != 5 then
+		return .Err("the references of a field are \(fields)")
+
+	val field = session.request("textDocument/rename", renaming(main, 1, 1, "px"))?
+	renamedAs(&field, main, [
+		(1, 1, 2, "px"),
+		(5, literal, literal + 2, "px: x"),
+		(9, 15, 16, "px"),
+		(11, 11, 12, "px"),
+		(11, 17, 18, "px"),
+	])?
+	val param = session.request("textDocument/rename", renaming(main, 5, 8, "a"))?
+	renamedAs(&param, main, [
+		(5, 8, 9, "a"),
+		(5, literal, literal + 2, "x: a"),
+		(10, 14, 16, "a: x"),
+	])?
+	val recursive = session.request("textDocument/rename", renaming(main, 14, 8, "m"))?
+	val compared = columnOf(lines[14], "n <=")
+	val call = columnOf(lines[14], "down(n:") + 5
+	return renamedAs(&recursive, main, [
+		(14, 8, 9, "m"),
+		(14, compared, compared + 1, "m"),
+		(14, call, call + 1, "m"),
+	])
+}
+
+/// Whether a rename's edits in `file` are `expected`, each a line, the
+/// columns it begins and ends at, and what it writes, in any order.
+fn renamedAs(renamed: &Json, file: str, expected: &[(i64, i64, i64, str)]): Result<void, String> = {
+	val edits = itemsOf(fieldOf(&renamed, ["changes", file]))
+	val all = expected.all((wanted) => edits.any((e) =>
+		textAt(&e, ["newText"]) == wanted.3 && rangeIs(&e, wanted.0, wanted.1, wanted.0, wanted.2)))
+	if edits.len() != expected.len() || !all then
+		return .Err("the rename is \(renamed)")
 
 	return
 }

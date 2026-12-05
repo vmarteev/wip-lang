@@ -238,14 +238,21 @@ packageFile = annotation* "package" IDENT ;
                                          (* a `package.wip`: its annotations,
                                             and its name *)
 item        = annotation* ( importDecl
-            | "pub"? ( structDecl | enumDecl | fnDecl | interfaceDecl | valDecl
-                     | typeDecl )
+            | visibility? ( structDecl | enumDecl | fnDecl | interfaceDecl | valDecl
+                          | typeDecl )
             | extendBlock
             | externBlock
-            | assertExpr ) ;   (* `pub` exports from the module;
-                                  annotations come first; an
+            | assertExpr ) ;   (* annotations come first; an
                                   assert at the top level is checked while
                                   the program is compiled *)
+visibility  = "pub" | "package" ;        (* `pub` exports from the module to
+                                            everyone; `package` to the
+                                            modules of its package alone.
+                                            `package` is a word only here,
+                                            where an item, a method or a field
+                                            begins and another word follows
+                                            it, so a program may still name
+                                            something `package` *)
 typeDecl    = "type" IDENT generics? "=" type ;
                                         (* another name for a type; inside an extern block `type`
                                            declares a C type *)
@@ -281,7 +288,7 @@ structDecl  = ( "extern" | "view" )? "struct" IDENT generics?
                                generics *)
                                          (* a member is a field, a method or a
                                             constant *)
-field       = annotation* ( "pub" "var"? )? fieldName ":" type ( "=" expr )? ;
+field       = annotation* ( visibility "var"? | "pub" "package" "var" )? fieldName ":" type ( "=" expr )? ;
 fieldName   = IDENT | keyword ;          (* `keyword`: a word of the keywords'
                                             list. A keyword names a field where only a
                                             field's name stands — here, a
@@ -292,8 +299,12 @@ fieldName   = IDENT | keyword ;          (* `keyword`: a word of the keywords'
                                             annotations, `@align(16)`; a
                                             variant's may not *)
                                          (* `pub` exports reading the field and
-                                            `pub var` writing it too; without
-                                            either it is the module's *)
+                                            `pub var` writing it too; `package`
+                                            and `package var` say the same of
+                                            the package's modules, and `pub
+                                            package var` is read by everyone
+                                            and written by the package; without
+                                            any it is the module's *)
                                          (* `= value` is what a literal that
                                             leaves the field out puts there: a
                                             constant *)
@@ -332,11 +343,11 @@ ifaceMethod = ( "var" | "move" | "static" )? fnSig ( "=" expr )? ;
                pair alone *)
 
 member      = field | variant | method | typeConst ;   (* in any order *)
-typeConst   = annotation* "pub"? valDecl ;   (* a constant of the type,
+typeConst   = annotation* visibility? valDecl ;   (* a constant of the type,
                                             `Type::NAME`; not in a block that
                                             implements an interface, nor of a
                                             type with parameters *)
-method      = annotation* "pub"? ( "var" | "move" | "static" | "lend" )? fnDecl ;
+method      = annotation* visibility? ( "var" | "move" | "static" | "lend" )? fnDecl ;
                                          (* the word before `fn` says what the
                                             method does with its receiver;
                                             `lend` both ways *)
@@ -399,7 +410,7 @@ externUnion = "extern" "union" IDENT "{" lsep? ( field ( lsep field )* lsep? )? 
 
 externBlock = "extern" STRING "{" sep? ( externItem ( sep externItem )* sep? )? "}" ;
                                           (* the STRING must be "C" *)
-externItem  = annotation* "pub"? ( externFn | externType | externVar
+externItem  = annotation* visibility? ( externFn | externType | externVar
                                  | structDecl ) ;
                                           (* `@symbol("name")`: what C calls
                                              it; a `struct` or
@@ -417,12 +428,17 @@ externType  = "type" IDENT ;              (* a C type whose contents are not
 
 (* ---- types ---- *)
 
-type        = "own" "<" type ">"           (* `own<(…) => R>` is an owned
-                                              closure *)
+type        = "own" "<" "var"? type ">"    (* `own<(...) => R>` is an owned
+                                              closure; `own<var (...) => R>`
+                                              one that changes what it
+                                              captured, `var` only before a
+                                              function type *)
             | "ptr" "<" type ">"           (* a C pointer; `ptr<void>` is
                                               `void *` *)
             | "&" "var"? type             (* `&var` a parameter's, or a
-                                              projection's result; `&` also
+                                              projection's result, or a
+                                              function type's that lends a
+                                              place; `&` also
                                               kept as a view is, in a local,
                                               a view's field or a type
                                               argument; `&(…) => R` is a
@@ -438,6 +454,11 @@ type        = "own" "<" type ">"           (* `own<(…) => R>` is an owned
             | "(" ( param ( "," param )* ","? )? ")" "=>" type
                                            (* a function type, `=> void` for none;
                                               names are required *)
+            | "lend" "(" ( param ( "," param )* ","? )? ")" "=>" type
+                                           (* a lending pair: both halves of a
+                                              function that lends a place,
+                                              written as the one that reads,
+                                              `lend (s: &S) => &T` *)
             | "(" type ( "," type )+ ","? ")"
                                            (* a tuple, two elements to four:
                                               the prelude's `TupleN` *)
@@ -458,7 +479,13 @@ stmt        = bindStmt | patternStmt | deferStmt | returnStmt | becomeStmt
             | yieldStmt | whileStmt | forStmt | breakStmt | continueStmt | expr ;
 bindStmt    = "implicit"? ( "val" | "var" ) IDENT ( ":" type )? "=" expr ;
 patternStmt = ( "val" | "var" ) pattern "=" expr ( "else" ( block | branch ) )? ;
-                                         (* a pattern that can fail needs `else`,
+                                         (* the pattern begins with ".", "(",
+                                            "[", IDENT "(" or IDENT "::": a
+                                            variant, a tuple or a struct taken
+                                            apart, or a list. A literal, a
+                                            range or "_" is not read here, and
+                                            a name alone is a bindStmt. A
+                                            pattern that can fail needs `else`,
                                             whose block or branch must leave;
                                             after `var`, each name is a variable
                                             of its own *)
@@ -521,7 +548,9 @@ unary       = ( "-" | "!" | "&" "var"? | "move" | "own" ) unary
 postfix     = primary ( "." fieldName typeArgs? | "." INT | "(" args? ")" | "[" index "]" | "?" )* ;
             (* `pair.0` is a tuple's element *)
             (* `expr?` is the value, or an early return of the other variant
-               of an `Option` or a `Result` *)
+               of an `Option` or a `Result`; `x[k]?`, an index straight
+               before it, is `x.get(k)?`, the element where the key finds
+               one *)
             (* `x.name(…)` calls a method of `x`'s type, or a field of
                function type; `Type::name(…)` a static function *)
             (* typeArgs after a fieldName where R7 allows: the method's own,
@@ -585,10 +614,21 @@ jump        = "return" expr? | "become" expr | "break" IDENT? | "continue" IDENT
                                          (* the arm ends the function or the
                                             loop *)
 
-pathExpr    = "." IDENT | exprPath ;    (* "." names a variant of the type
+pathExpr    = "." fieldName | exprPath ; (* "." names a variant of the type
                                            expected, or called, one of its
                                            functions; a longer path names a
-                                           module *)
+                                           module. A keyword after "." is a
+                                           field's name: no variant is
+                                           named by one *)
+            (* where a function that lends a place is expected, "." fieldName
+               and the fields and indices postfix gives it, `.items[at].done`,
+               is a path: `(s) => lend s.items[at].done`; where a pair whose
+               place may not be there is expected, `lend (s: &S) =>
+               Option<&T>`, it may hold postfix `?` after a step that is an
+               `Option`, and a variant's name and `?` before the field of it
+               it goes on to: `.palette?.chosen`, `.mode.Editing?.draft`;
+               `[k]?` is a lookup, read by the container's `get` and written
+               through `x[k]` where it finds the element: `.documents[id]?` *)
 exprPath    = IDENT typeArgs? ( "::" IDENT typeArgs? )* ;
             (* at most one typeArgs, after the generic item's name, and only
                where R7 allows: f<i64>(x), Pair<A, B>(…), Option<i64>::None *)
@@ -720,8 +760,10 @@ From tightest to loosest. All binary operators are left-associative except
 
 A struct is built with a call, so a `{` after a `cond` —
 the condition of `if` and `while`, what a `for` walks or its bounds, and
-the scrutinee of `match` — always begins the block. `IDENT {` followed by
-`IDENT :` there cannot begin a block, and is refused as a struct written
+the scrutinee of `match` — always begins the block. A block begins
+with `IDENT :` only where a labelled loop does, so `IDENT {` followed by
+`IDENT :` and then `while` or `for` there is the block of a labelled loop,
+and followed by `IDENT :` and anything else is refused as a struct written
 with braces (E0133).
 
 ### R2 — `&` is positional
@@ -810,7 +852,7 @@ Each has its own diagnostic rather than a generic "unexpected token"
 - A `fnDecl` needs `= body`; an `externFn` has none (E0106).
 - An unclosed `{` (E0108), pointing at the likely culprit by indentation.
 - `&&` where a borrow or reference type is expected (E0109).
-- An integer literal above `2⁶⁴−1` (E0111).
+- An integer literal above `2¹²⁸−1` (E0111).
 - Two statements, arms or list items on one line without `;` or `,` (E0112).
 - A line that begins with a binary operator (E0113), with a fix that joins
   it to the line above.

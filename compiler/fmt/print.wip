@@ -3,6 +3,7 @@
 // a comma, a binary operator, `=` and `=>` — and the comments found
 // between its tokens.
 
+import std::collections::{Set}
 import syntax::{
 	Annotation,
 	Ast,
@@ -57,6 +58,100 @@ pub view struct Printer {
 	/// block, with an `else` or not: a branch it puts below its `then` is
 	/// followed by a blank line.
 	thenMarked: bool = false
+	/// Each `if` that more of its expression follows, which keeps its
+	/// braces: see `followedIfs`.
+	followed: Set<ExprId> = Set()
+}
+
+/// Each `if` that more of an expression follows: the left operand of an
+/// operator, a range, a cast, an `is` or an assignment, or what a field, a
+/// call, an index or `?` is of, or the `if` such an operand ends with. It
+/// is written with braces, whose `}` ends it, since one expression after
+/// its `else` would take what follows as its own.
+fn followedIfs(ast: &Ast): Set<ExprId> = {
+	var followed: Set<ExprId> = Set()
+	for entry in ast.exprs {
+		val left: Option<ExprId> = match entry.value.kind {
+			.Binary(lhs, ..) => lhs
+			.Range(lo, ..) => lo
+			.Is(scrutinee, ..) => scrutinee
+			.Cast(expr, ..) => expr
+			.Assign(target, ..) => target
+			.Try(inner) => inner
+			.Field(base, ..) | .Index(base, ..) | .SubSlice(base, ..) => base
+			.Call(callee, ..) => callee
+			_ => .None
+		}
+		if left is .Some(operand) && endingIf(&ast, operand) is .Some(found) then
+			followed.add(found)
+
+		match entry.value.kind {
+			.SubSlice(lo: .Some(lo), ..) | .Index(index: lo, ..) => rangedIfs(
+				&ast,
+				lo,
+				&var followed,
+			)
+			_ => {}
+		}
+	}
+	for entry in ast.stmts {
+		match entry.value.kind {
+			.For(source: .Elements(source), ..) | .For(source: .Range(lo: source, ..), ..) => rangedIfs(
+				&ast,
+				source,
+				&var followed,
+			)
+			_ => {}
+		}
+	}
+	return followed
+}
+
+/// In a `for`'s source, or an index or a slice's first bound, where a `..`
+/// that ends its value is the loop's or the slice's, each `if` with a branch that
+/// answers a range, at the top of the bound: written without braces, the
+/// range would end the bound.
+fn rangedIfs(ast: &Ast, id: ExprId, followed: &var Set<ExprId>) = match ast.exprs[id].kind {
+	.If(form: .Written, ..) => { if answersRange(&ast, id) then followed.add(id) }
+	.Binary(lhs, rhs, ..) => {
+		rangedIfs(&ast, lhs, &var followed)
+		rangedIfs(&ast, rhs, &var followed)
+	}
+	.Unary(operand, ..) | .Cast(expr: operand, ..) => rangedIfs(&ast, operand, &var followed)
+	_ => {}
+}
+
+/// Whether `id` answers a range as it is, with nothing around it: a range,
+/// or a block or an `if` with a branch that does.
+fn answersRange(ast: &Ast, id: ExprId): bool = match ast.exprs[id].kind {
+	.Range(..) => true
+	.Block(block) => blockAnswersRange(&ast, &block)
+	.If(thenBlock, elseBranch, form: .Written, ..) =>
+		blockAnswersRange(&ast, &thenBlock) ||
+			(elseBranch is .Some(other) && answersRange(&ast, other))
+	_ => false
+}
+
+/// Whether a block's last statement is a value that answers a range.
+fn blockAnswersRange(ast: &Ast, block: &Block): bool =
+	!block.stmts.isEmpty() &&
+	ast.stmts[block.stmts[block.stmts.len() - 1]].kind is .Expr(value) &&
+	answersRange(&ast, value)
+
+/// The `if` that `id` ends with, nothing closing it after: `id` itself, or
+/// the `if` its last operand ends with.
+fn endingIf(ast: &Ast, id: ExprId): Option<ExprId> = {
+	var at = id
+	while true {
+		match ast.exprs[at].kind {
+			.If(form: .Written, ..) => return at
+			.Binary(rhs, ..) | .Range(hi: rhs, ..) | .Assign(value: rhs, ..) => at = rhs
+			.Unary(operand, ..) => at = operand
+			.Lambda(body, ..) => at = body
+			_ => return .None
+		}
+	}
+	return .None
 }
 
 /// A member of an extern block, by where it is among the block's, which
@@ -80,7 +175,14 @@ extend Printer {
 		ast: &Ast,
 		interner: &Interner,
 		comments: Vec<Comment>,
-	): Printer = Printer(src:, ast: &ast, interner: &interner, comments:, next: 0)
+	): Printer = Printer(
+		src:,
+		ast: &ast,
+		interner: &interner,
+		comments:,
+		next: 0,
+		followed: followedIfs(&ast),
+	)
 
 	fn sym(symbol: Symbol): str from self.interner = self.interner.resolve(symbol)
 
@@ -251,7 +353,7 @@ extend Printer {
 		.Extend(block) => self.extendBlock(&block)
 		.Interface(decl) => self.interfaceDecl(&decl)
 		.Type(alias) => concat([
-			text("\(pubWord(alias.isPub))type \(self.sym(alias.name.sym))\(self.generics(&alias.generics)) = "),
+			text("\(seenWord(alias.isPub, alias.isPackage))type \(self.sym(alias.name.sym))\(self.generics(&alias.generics)) = "),
 			self.ty(alias.ty),
 		])
 	}
@@ -362,7 +464,7 @@ extend Printer {
 	var fn valDecl(decl: &ValDecl): Doc = {
 		val head = concat([
 			self.annotations(&decl.annotations),
-			text("\(pubWord(decl.isPub))val \(self.sym(decl.name.sym))"),
+			text("\(seenWord(decl.isPub, decl.isPackage))val \(self.sym(decl.name.sym))"),
 			self.typeAnnotation(decl.ty),
 		])
 		val value = self.assigned(decl.value)
@@ -389,7 +491,7 @@ extend Printer {
 	}
 
 	var fn structDecl(decl: &StructDecl, inBlock: bool): Doc = {
-		var head = String::of(pubWord(decl.isPub))
+		var head = String::of(seenWord(decl.isPub, decl.isPackage))
 		if decl.isView then
 			head.push("view ")
 
@@ -465,7 +567,7 @@ extend Printer {
 			yield text(" ")
 		}]
 		parts.push(
-			text("\(if f.isImplicit then "implicit " else "")\(pubWord(f.isPub))\(if f.isVar then "var " else "")\(self.sym(f.name.sym)): "),
+			text("\(if f.isImplicit then "implicit " else "")\(seenWord(f.isPub, f.isPackage))\(if f.isVar then "var " else "")\(self.sym(f.name.sym)): "),
 		)
 		parts.push(self.ty(f.ty))
 		if f.default is .Some(default) {
@@ -476,7 +578,7 @@ extend Printer {
 	}
 
 	var fn enumDecl(decl: &EnumDecl): Doc = {
-		val head = "\(pubWord(decl.isPub))\(if decl.isView then "view " else "")enum \(self.sym(decl.name.sym))\(self.generics(&decl.generics))"
+		val head = "\(seenWord(decl.isPub, decl.isPackage))\(if decl.isView then "view " else "")enum \(self.sym(decl.name.sym))\(self.generics(&decl.generics))"
 		var body: Vec<(Span, Doc)> = Vec()
 		for variant in decl.variants {
 			val lead = self.leading(variant.span.lo)
@@ -498,7 +600,7 @@ extend Printer {
 		return concat([annotations, text(head), text(" "), braces])
 	}
 
-	var fn fnSig(keyword: str, isPub: bool, sig: &FnSig): Doc = {
+	var fn fnSig(keyword: str, isPub: bool, isPackage: bool, sig: &FnSig): Doc = {
 		var params: Vec<Doc> = Vec()
 		// `...` where it is written: last, or before what is refused after it,
 		// which the formatter does not move.
@@ -515,7 +617,7 @@ extend Printer {
 			params.push(text("..."))
 
 		var parts = Vec::of([
-			text("\(pubWord(isPub))\(keyword) \(self.sym(sig.name.sym))\(self.generics(&sig.generics))"),
+			text("\(seenWord(isPub, isPackage))\(keyword) \(self.sym(sig.name.sym))\(self.generics(&sig.generics))"),
 			self.listEnding("(", params, ")", !dotsLast),
 		])
 		if sig.ret is .Some(ret) {
@@ -577,7 +679,7 @@ extend Printer {
 			.Some((receiver, _)) => receiver.text()
 			.None => "fn"
 		}
-		val sig = self.fnSig(keyword, decl.isPub, &decl.sig)
+		val sig = self.fnSig(keyword, decl.isPub, decl.isPackage, &decl.sig)
 		val body = match decl.body {
 			.Some(body) => self.body(body)
 			.None => nothing()
@@ -615,13 +717,16 @@ extend Printer {
 				.Fn(at) => {
 					val f = &block.fns[at]
 					val annotations = self.annotations(&f.annotations)
-					val sig = self.fnSig("fn", f.isPub, &f.sig)
+					val sig = self.fnSig("fn", f.isPub, f.isPackage, &f.sig)
 					concat([annotations, group(sig)])
 				}
 				.Type(at) => {
 					val t = &block.types[at]
 					val annotations = self.annotations(&t.annotations)
-					concat([annotations, text("\(pubWord(t.isPub))type \(self.sym(t.name.sym))")])
+					concat([
+						annotations,
+						text("\(seenWord(t.isPub, t.isPackage))type \(self.sym(t.name.sym))"),
+					])
 				}
 				.Global(at) => {
 					val g = &block.globals[at]
@@ -629,7 +734,7 @@ extend Printer {
 					val keyword = if g.isMut then "var" else "val"
 					concat([
 						annotations,
-						text("\(pubWord(g.isPub))\(keyword) \(self.sym(g.name.sym)): "),
+						text("\(seenWord(g.isPub, g.isPackage))\(keyword) \(self.sym(g.name.sym)): "),
 						self.ty(g.ty),
 					])
 				}
@@ -695,11 +800,11 @@ extend Printer {
 
 	var fn interfaceDecl(decl: &InterfaceDecl): Doc = {
 		val annotations = self.annotations(&decl.annotations)
-		val head = "\(pubWord(decl.isPub))interface \(self.sym(decl.name.sym))\(self.generics(&decl.generics))"
+		val head = "\(seenWord(decl.isPub, decl.isPackage))interface \(self.sym(decl.name.sym))\(self.generics(&decl.generics))"
 		var body: Vec<(Span, Doc)> = Vec()
 		for m in decl.methods {
 			val lead = self.leading(m.span.lo)
-			val sig = self.fnSig(m.receiver.0.text(), false, &m.sig)
+			val sig = self.fnSig(m.receiver.0.text(), false, false, &m.sig)
 			val default = match m.default {
 				.Some(body) => self.body(body)
 				.None => nothing()
@@ -765,7 +870,7 @@ extend Printer {
 				else
 					"\(path)<\(self.tyList(&args))>"
 			}
-			.Own(inner) => "own<\(self.tyText(inner))>"
+			.Own(inner, writes) => "own<\(if writes then "var " else "")\(self.tyText(inner))>"
 			.Ref(isVar, inner) => {
 				val written = self.tyText(inner)
 				// `& &i64`: two borrows, which written together are `&&`.
@@ -774,12 +879,12 @@ extend Printer {
 			}
 			.Array(elem, len) => {
 				val length = match len {
-					.Int(value) => "\(value)"
+					.Int(span, ..) => self.source(span)
 					.Name(name) => self.sym(name.sym)
 				}
 				"[\(self.tyText(elem)); \(length)]"
 			}
-			.Length(value) => "\(value)"
+			.Length(..) => self.source(ty.span)
 			.Slice(elem) => "[\(self.tyText(elem))]"
 			.Dyn(module, name, args) => {
 				val written = self.interfacePath(&module, name)
@@ -798,6 +903,7 @@ extend Printer {
 				}
 				"(\(written)) => \(self.tyText(ret))"
 			}
+			.LendFn(inner) => "lend \(self.tyText(inner))"
 			.Error => self.source(ty.span)
 		}
 	}
@@ -1514,6 +1620,10 @@ extend Printer {
 			.Paren(inner) => concat([text("("), self.expr(inner), text(")")])
 			.Block(block) => self.block(&block)
 			.If(form: .When, ..) => self.whenChoice(id, e.span)
+			.If(..) if self.followed.contains(&id) => {
+				self.thenMarked = false
+				self.bracedChain(self.branches(id), false)
+			}
 			.If(..) => self.ifChain(id, false)
 			.Path(leadingDot, segments, typeArgs) => {
 				val dot = if leadingDot then "." else ""
@@ -1583,7 +1693,7 @@ extend Printer {
 			}
 			.ArrayRepeat(elem, count) => {
 				val counted = match count {
-					.Literal(n) => text("\(n)")
+					.Literal(span, ..) => text(self.source(span))
 					.Expr(n) => self.expr(n)
 				}
 				concat([text("["), self.expr(elem), text("; "), counted, text("]")])
@@ -2148,7 +2258,14 @@ extend Printer {
 	}
 }
 
-fn pubWord(isPub: bool): str = if isPub then "pub " else ""
+/// Who sees what is written after it: `pub `, `package `, or for a field
+/// read by everyone and written by its package, `pub package `.
+fn seenWord(isPub: bool, isPackage: bool): str = when {
+	isPub && isPackage => "pub package "
+	isPub => "pub "
+	isPackage => "package "
+	else => ""
+}
 
 /// A tuple's arity, where the name is the prelude's `TupleN`.
 fn tupleArity(symbol: Symbol): Option<i64> = {

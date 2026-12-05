@@ -44,7 +44,12 @@ fn main() = {
 
 What the closure captured is moved into it, and is the thread's alone: an
 owned closure cannot hold a reference or a view, so nothing two threads
-could both reach is ever shared, and nothing needs a lock. A future that is
+could both reach is ever shared, and nothing needs a lock. `Future::run`
+takes an `own<var () => T>`, so the work may change what it moved in as
+it runs: a queue made before the thread, where what goes wrong making it
+is said at once, and waited on in the thread's loop
+([page 3](03-functions.md#functions-as-values)). A closure that only reads
+is taken as well. A future that is
 dropped waits for its thread, so work never outlives what started it.
 
 ## Work that borrows: `both`, `each`, `map` and `std::sync`
@@ -136,7 +141,7 @@ fn main() = {
     assert(queue.tryLock((jobs) => jobs.len()) == .Some(0))
 
     val shared = Shared(
-        words: Lazy::of(own () => {
+        words: Lazy::of(() => {
             var words: Vec<String> = Vec()
             for word in "a b c".split(" ") do
                 words.push(word)
@@ -275,8 +280,10 @@ call, some tens of microseconds a call, which a game that splits its work
 every frame pays every frame. A `future::Pool` starts its threads once and
 keeps them: its `each` and `map` take and answer what the functions do,
 under the same rules on what the closures borrow, and hand the parts to
-threads that are already waiting, spinning a while before they sleep. Its
-end tells its threads to stop, and waits for them:
+threads that are already waiting, spinning a while before they sleep. A
+call changes the pool, so one caller uses it at a time, and a part cannot
+call the pool it runs on. Its end tells its threads to stop, and waits for
+them:
 
 ```wip,run
 import std::future
@@ -288,7 +295,7 @@ struct Body {
 }
 
 fn main() = {
-    val pool = Pool::of(future::cores() - 1)
+    var pool = Pool::of(future::cores() - 1)
     var bodies: Vec<Body> = Vec()
     for i in 0..100 do
         bodies.push(Body(height: i as f64, speed: 0.0))

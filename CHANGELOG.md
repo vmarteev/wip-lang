@@ -2,6 +2,510 @@
 
 Each version published, newest first.
 
+## 0.20.0 - 2026-12-04
+
+**Places as values:** a function value may lend a place, so a control, a
+form or a view keeps which field it changes, and changes it later in the
+state it is given.
+
+- **A function type that lends:** `(s: &var Settings) => &var bool`
+  lends a place of its one reference argument, and its call is a place,
+  read, written and lent on. A projection that takes one reference is a
+  value of it, by its name or as `Type::name`, and so is a lambda whose
+  body lends, `(s) => lend s.darkMode`. A projection of two references is
+  not (E0208), since only its body says which argument the place is in.
+- **A field's path:** where such a function is expected, `.darkMode` or
+  `.items[at].done` is that lambda written short, the same leading dot as
+  `.Some`. An index other than a name or a literal is worked out once,
+  where the path is written, and kept, so both halves name one element; a
+  path that keeps an index is an owned closure, `own .items[at].done`.
+  With nothing expected a path is refused (E0315), and one that keeps an
+  index where a plain function or a lent closure is expected (E0350).
+- **Both halves:** `lend (s: &S) => &T` is a lending pair, called with a
+  `&` to read and with a `&var` to write, as a `lend fn` is; a `lend fn`,
+  a path and a lambda that lends are values of it.
+- **A place that may not be there:** `lend (s: &S) => Option<&T>` answers
+  a view or nothing when read, and when written lends the place to a
+  function and answers whether it was there. A path says with `?` where
+  it may end: `.palette?.chosen`, `.mode.Editing?.draft`, and
+  `.documents[id]?`, an element looked up by the container's `get`. A
+  lambda that lends through such a chain is one too.
+- **Passed on and joined:** a call of a lending value, in a body that
+  lends, lends from the argument it is given, so a projection may pass a
+  path on, and two paths join: `own (a: &A) => lend inner(&outer(&a))`.
+- **Typed by its steps:** a path given to a generic function waits for
+  the other arguments, and where they say what it is a path of, its steps
+  say the type of its place, so `shown(&screen, .rows[1], show)` needs no
+  type argument written.
+- **`x[k]?` in any expression** is `x.get(k)?`: the element where the key
+  finds one, and the function ends with nothing where it finds none, so
+  `people[&key]?.nickname?.len()` chains lookups as fields chain. `?` on
+  a place behind a reference lends what it holds, where it was refused as
+  a move, and goes through a reference to an `Option`.
+
+**The language**
+
+- **An owned closure that captures nothing needs no `own`:**
+  `Future::run(() => 6 * 7)`, and a path that keeps no index, are owned
+  closures as written, and allocate nothing. `own` before one is a
+  warning, E0489, which `wip fix` takes away. A lambda that captures is
+  still written `own`, since what it captured moves to the heap.
+- **`own<var (...) => R>`** is an owned closure that changes what it
+  captured, kept from one call to the next: a count, a list moved into
+  it, a thread's state. It is called only through a place that may be
+  written, so one held in a `val` is refused (E0412), and lent only as a
+  `&var (...) => R`; an owned closure that only reads, and a named
+  function, go where one is expected.
+- **An owned closure copies plain data it names through a reference:** a
+  `for` binding, a `match` or `is` binding, or a `&` parameter holding a
+  number, an enum or a struct of them is copied where the closure is
+  made, where it was refused (E0350) and had to be copied into a local
+  first. A `String` or a slice is still refused, and so is a write to the
+  copy.
+- **`package`:** an item, a method or a field that says `package` is seen
+  by every module of its package and by no other package's. A field reads
+  and writes at a level each: `package`, `package var` and `pub package
+  var`. `package` is a word only where an item or a field begins, so a
+  program may still name something `package`. **Breaking:** a directory
+  named `internal` is an ordinary module again, and what it kept to its
+  package now says `package`.
+- **Modules of one package may import each other in a circle,** since a
+  program is checked and compiled whole; packages still may not. A module
+  names its package's root by the package's name, `import
+  engine::{version}`, as a dependent does. A module directory named like
+  its package is refused at the import, and a package named `std` or
+  `package` where `package.wip` is read.
+- **What the prelude keeps to itself is in no program's scope:** only its
+  `pub` items are, so a program may declare a name the prelude uses
+  inside. **Breaking** for a program that called one of the prelude's
+  private helpers (E0203).
+- **A struct whose every field another module sees is built there,** by a
+  literal and copied with fields changed, `Rect(x: 5, ..rect)`; `pub` and
+  `pub var` say what may be done to it after. A struct with a field
+  another module does not see is still built by its own module (E0210).
+- **A `@comptime` constant may own memory:** a `Vec`, a `String`, a `Map`,
+  an `own` and what is made of them, kept once, as its code built it, in
+  memory nothing writes, so a file embedded and parsed while the program
+  is compiled is what it uses. A use is the place behind a `&`: moving
+  one is refused (E0405) and writing one (E0412), and `.clone()` makes a
+  value to change. A pointer, a function value, a `dyn` and an `Atomic`
+  are refused at the constant (E0423).
+- **A bound on a decided type is relied on:** `interface Shelf<type Book:
+  Clone>` is checked where each implementation decides `Book`, as before,
+  and is now known wherever `S::Book` is read or a parameter pins it, so
+  generic code clones one without asking again. The prelude says
+  `IntoIterator<type Iter: Iterator>`, so a type that answers something
+  else is refused where it says so.
+- **What is expected passes through a method that answers its receiver's
+  type:** a builder's chain, `row(children: [button(onPress:
+  .Add)]).key(id)`, takes its type arguments from what is expected of the
+  whole chain, through as many such methods as it has.
+- **The address of C's variable:** `&name` of a variable an extern block
+  declares without `@header` is its symbol's address, a `&T` that lives as
+  long as the program, and `&var name` lends a `var`. One behind its own
+  `@header` may be a macro and has none (E0432), and `&var` of a `val` is
+  refused (E0412). A variable of an `extern struct` or union is read and
+  written whole, where the backend panicked.
+- **A constant is worked out to what the program would compute:**
+  arithmetic whose answer its type does not hold, `LAST + 10` of a `u8`
+  250, is refused where it is written (E0310), where it wrapped; `+%`,
+  `-%` and `*%` still wrap. `as` keeps a negative number negative and
+  stops a float made an integer at the type's ends, and an `f32` is
+  rounded at each step. **Breaking** for a constant that relied on the
+  wrap.
+- **A value is at most 4 GiB:** an array or a struct larger is refused
+  where a value of it is, and so is `c::sizeOf`, `alignOf` or `offsetOf`
+  of its type (E0372), where the backend panicked or answered a wrong
+  size. A length past the largest `i64` is refused where it is written
+  (E0310).
+- **A buffer and an array of a parameter's length match as slices:** a
+  slice pattern matches an `own<[T]>` met as a field of a variant or a
+  struct, and a `[T; N]` whose `N` is a parameter, whose `match` covers
+  every length, where each was refused (E0313).
+- **E0469 warns of a wrapper written in full,** `Option::Some(value)` or
+  `Result::Ok(value)`, where the type expected says it, as it warned of
+  `.Some(value)`, and `wip fix` writes the value alone. It holds back
+  where the value alone would begin a line with `.`.
+- **A `main` exported to C is C's own,** which a library may export, not
+  the program's entry point; building a program whose only `main` is
+  exported is refused (E0318). `wip check` and the editor say what is
+  wrong with a program's `main`, which only a build said.
+
+**The library**
+
+- **`Location` is plain data,** `copy`, `Eq` and `Hash`, kept in a struct,
+  a `Vec` or a map's key, where a struct holding one was refused.
+  **Breaking:** its file and function are methods, `at.file()` and
+  `at.function()`. They are numbers into the program's table of names, so
+  only the compiler makes a `Location` (a literal is E0210), and one
+  written out names nothing in another program. Its text and a panic's
+  place are as they were.
+- **`DEBUG_BUILD` and `RELEASE_BUILD`,** `bool`s of the prelude's, say
+  whether the build is a debug one or `--release`, for what a library
+  keeps for its developer. The compiler sets them, as it sets
+  `SANITIZER`, and a `--define` that names any of the three is refused.
+- **`std::rerun`:** `rerun::now(kept)` ends a program `wip run` started
+  with `rerun::RERUN`, 75, and `wip run` builds it again from its source
+  and runs it with the same arguments, where `rerun::kept()` answers what
+  it kept; `rerun::offered()` says whether `wip run` started it. A build
+  that fails is said, and `wip run` waits for a file of the program to
+  change.
+- **`std::editor`:** `editor::show(at)` asks the editor that has the
+  program open, through `wip lsp`, to show the place a `Location` names;
+  where none has it open, nothing happens.
+- **An `Arena` and its `Handle`s encode and decode:** a handle as its slot
+  and generation, an arena as its slots, free list and values, so a
+  struct that holds both derives `Encode` and `Decode`, and its handles,
+  read back, name what they named. An arena that disagrees with itself is
+  refused as it is read.
+- **`io::IoError::InvalidInput`** is what the system refuses as given,
+  C's `EINVAL` and Windows' `ERROR_INVALID_PARAMETER`, which were
+  `Other`, and what the library refuses before it asks: a file copied
+  onto itself, a Unix-domain socket's path too long, a file time Windows
+  cannot keep. **Breaking:** a `match` that names every variant names it
+  too.
+- **Files:** `File.close()` closes a file and says whether what was
+  written was kept, which a filesystem over a network may say only then;
+  `writeFile`, `writeBytes`, `replaceBytes` and `fs::copy` ask it.
+  `fs::setModified(path, seconds, nanos)` sets when a file last changed,
+  and `fs::makeHardLink(target, at)` makes another name of a file.
+- **`Stream.waitWritable(duration)`** waits for room to write on a
+  connection that does not block, as `waitReadable` waits for something
+  to read.
+- **`char.presentsAsEmoji()`** says whether a character is shown as an
+  emoji where nothing says otherwise, as Unicode's Emoji_Presentation
+  says: `🎉` is, and `♥` is not.
+- **Owned work may change what it moved in:** `Future::run` and
+  `Lazy::of` take an `own<var () => T>`, and a closure that only reads as
+  well; `c::lentBack` lends a `&var` closure, so a callback writes an
+  answer from inside it.
+- **Breaking: `future::Pool`'s `each` and `map` change the pool,** so a
+  pool is held in a `var`, one caller uses it at a time, and a part
+  cannot call the pool it runs on (E0413, E0412): either gave a thread's slot a
+  second part, and the caller waited for ever.
+- **What is read from outside is bounded:** `bytes::decode` refuses a
+  length past the bytes left, values nested deeper than
+  `bytes::MOST_NESTED`, 512, and bytes after the value, where crafted
+  input hung, overflowed or ran out of stack; a tuple is read only from a
+  sequence of its own length. A regex that would compile to more than
+  `regex::MOST_INSTRUCTIONS`, 200000, or nests deeper than
+  `regex::MOST_NESTED`, 250, is refused, and matching no longer recurses,
+  where a nested pattern overflowed the stack.
+- **A `Url` literal cannot be steered to another server:** a host's value
+  keeps only what a host name may hold, where a `\` could end the host; a
+  literal of `http`, `https`, `ws`, `wss` or `ftp`, or one that begins
+  `//`, has a host, refused while the program is compiled where its own
+  text has none (E0486) and with a panic where a value leaves it empty.
+  A path segment a value makes `.` or `..` panics at the literal, and a
+  value after a joined URL never adds to its host or port, nor becomes a
+  host after a joined `/`.
+- **`Html` links:** the `:` that ends a scheme a value wrote any of is
+  written `%3A`, the literal's own `:` too, so `"\(s):alert(1)"` cannot
+  make a `javascript:` link. SVG's `xlink:href` is a link, and a hole is
+  refused in what SVG's `<set>` and `<animate...>` elements set.
+- **`compress::gunzip`** reads a `.gz` file of several members, as files
+  joined end to end are, and `compress` takes input of 4 GiB or more,
+  where it panicked.
+
+**Tools**
+
+- **The cache is kept to a size:** a build that wrote to it trims it at
+  most once an hour, removing what no build used for a week and then,
+  while it is over its limit, what was used longest ago, sparing the last
+  hour. The limit is 10 GB, or `WIP_CACHE_SIZE`: bytes, a number with
+  `K`, `M` or `G`, or `none`; a value that cannot be read is an error
+  before a build builds. A trim at the same time as a build never fails
+  it.
+- **`wip cache`** says where the cache is, how large it is and its limit,
+  and **`wip cache trim`** trims it now and says how much it removed.
+- **The cache keeps what `clang` makes under what `clang` reads:** the
+  `clang`, the flags and the IR, not the `wip` that wrote it, so a new
+  `wip` compiles only what it writes differently, where each one compiled
+  every part again. A C object is kept under the headers it read, so a
+  header changed and changed back finds it again, and `--cpu native` by
+  the processor it names, so a cache two machines share never gives one
+  the other's instructions.
+- **An edit compiles only the parts that name it:** each part of a debug
+  build declares only what it uses and names the program's symbols by
+  their own names, and a `Location`'s names are numbered by what they
+  say, so a function or a panic's place added to one file leaves the
+  other parts as they were.
+- **`wip run`** builds a program again and runs it once more where it
+  ends asking to (`std::rerun`). It and `wip test` no longer gather debug
+  information for a program they run once and throw away, but a
+  sanitized one.
+- **The language server** shows the place a program's `editor::show`
+  asks for, where the editor shows what a server asks it to.
+- **`--emit llvm-ir,llvm-bc`** writes a program's IR as text and as
+  bitcode from one build, and `--emit llvm-bc` no longer needs a `clang`.
+- **Each command refuses an option it does not take,** as its help lists
+  them, before it runs, where `wip fmt --release` and `wip fix --width
+  80` were taken. `wip test --help` lists `--emit objects` and `-o`.
+- **`wip fix` puts a program back where its fixes broke it,** and says
+  which did, where it left the broken rewrite on disk.
+- **A diagnostic draws a control character as its escape,** `\u{1b}`,
+  in its source lines, file names and messages, so checking someone
+  else's code cannot colour the terminal, forge output or set its title.
+- **`wip bindgen`:** `--within DIR` reads a library that declares in
+  several headers as one, `--package` makes its declarations `package`,
+  and a struct or union written in place as a field's type is named after
+  its holder and the field, `Shape_body`, where its holder was left out.
+  A named struct defined inside another is declared, and fields declared
+  together share their struct.
+- **`wip bindgen`, breaking:** a function pointer a C function answers is
+  an `Option`, as a field's and a variable's are, since C may answer null;
+  and an enum is bound as the integer type C stores it as, not always
+  `c_int`, so a struct that holds one is laid out right.
+- **`wip bindgen` writes the values C gives:** a `static const`, by
+  clang's value, where `-1` was written 1 and `1 << 4` 1; an enumerator
+  past an `i64`; a `#define` number in C's radix, `0755` as 493; a float
+  `#define` worked out as C does, or left out with a line saying so; a
+  string's `\x` and octal escapes as bytes; strings side by side joined;
+  and a float constant of a `typedef` such as `GLfloat`.
+- **`wip bindgen` writes what compiles:** a function's result is read
+  past its own parameters, so one answering a function pointer is not
+  bound as answering nothing; a struct named as a keyword is named as it
+  is declared; a macro defined again is written once, and one undefined
+  not at all; a `-D` value with quotes is escaped; and a header's own
+  declarations are told by the file each is in, so a `types.h` no longer
+  binds `<sys/types.h>`.
+
+**Fixes**
+
+Programs that were accepted and then read freed memory, a stale value or
+another frame are refused:
+
+- A `val` that takes a temporary's view apart, `val .Some(first) =
+  names().first() else return`, as one that names the view is (E0437).
+- A view read from a part of a call's result, `word(&owned).text`, kept
+  past a change to what it points into (E0436).
+- A `str` read from a C string, `text.toCstring().toStr()`, kept past a
+  change to `text` (E0436).
+- A view of what an `is` test binds of a temporary, used after the block,
+  the pass or the arm it holds for (E0436).
+- A view of a local kept by a call in a `&var` parameter,
+  `into.push(local)`, which reached the caller (E0437).
+- A write through one binding of a pattern that replaces what another
+  refers into, and a closure that writes what a binding or a `for` holds
+  while it holds it (E0414).
+- A closure that writes what it captured through a binding, a lending
+  call, `v[0] = 5`, a `&var dyn` or an iterator it walks, which was taken
+  to only read it, so a `val` was written (E0412).
+- A lambda that lends a place of what it captured through another
+  projection, `lend v[0]` of a captured vector (E0418).
+- A lent closure in an array, chosen by an `if`, a `match` or a block, or
+  assigned to a field or an element, used after what it captured was
+  moved or dropped (E0436); one assigned through a `&var` parameter that
+  captured a local (E0437).
+- A lent closure that captured a local of a block, as the value of that
+  block, an `if` or an arm (E0437); a `break` or a `continue` now drops
+  the locals of the blocks it leaves.
+- A lent closure made in a loop, used after the pass that made it, which
+  answered what a later pass captured (E0436).
+- A struct or an `Option` holding a lent closure, leaving the function
+  that made the closure (E0437).
+- A closure that stores one capture in another, `() =>
+  names.push(name.toStr())`: the variable stored in borrows it where the
+  closure is made (E0436), and a function that lends one says so in
+  `keeps` (E0449).
+- A closure handed to generic code as a reference to a value,
+  `cloneOf(&closure)`, or unboxed by generic code from an `own<T>`
+  (E0450), and a closure's `clone()` (E0337): each made code that
+  outlived what it captured.
+- A tail call's argument that borrows the frame through a reference, a
+  view, a `str` or a lent closure kept in a local, and a `@tailrec` call
+  of another instance of a generic function, which jumped into code of
+  other types (E0421).
+- `&var` of a variable C owns beside another reference to it in one call
+  (E0413).
+- A C function that takes a closure, or a function C calls that takes a
+  slice, and a variable C owns that is a reference, a slice, a `str` or a
+  closure (E0314).
+- A field another module reads and does not write, written through a
+  `match` binding (E0210).
+- Two implementations of an interface whose arguments are the same for
+  some choice of the type's parameters, `Conv<T>` beside `Conv<i64>`, of
+  which one was taken without a word (E0340).
+- An implementation's method that asks more of its type parameters than
+  the interface's, or a `static fn` whose first parameter differs from
+  the interface's, each of which failed in the backend (E0341).
+- Type arguments that do not meet a constraint naming another parameter,
+  `V: Maker<A>`, which failed in the backend (E0342); some that do and
+  were refused are taken.
+
+Wrong results:
+
+- A `match` on an `i64`, a `u64` or wider compares the whole value, where
+  `4294967296` took the arm of `0`; `fromIndex` answers nothing for a
+  number far below zero.
+- A slice variable that its index or its loop's body reassigns is read as
+  the slice it began with, where it was read past its end.
+- A generic call of an interface's method on an array gives the array's
+  own implementation the array, where it read a slice's two words as one.
+- A `return` among the parts of a result, `Item(name: n.toString(),
+  count: f()?)`, frees the parts built so far, where the error was
+  written over the half-built value.
+- A `for` over a place works out its index and bounds once, where an
+  index made by a call was called again on each pass.
+- A struct literal works out the value after `..` after its named
+  fields, as they are written.
+- A type's `static fn main` is not run in place of the program's `main`.
+- A debug build's check of moves reads bytes every value writes, where
+  an `Option`'s unwritten payload, or padding, read as a value moved away.
+- A debug build's list of the values alive is locked, where values freed
+  on another thread raced on it.
+
+Each of these crashed or hung the compiler, and the language server with
+it, and now compiles or is refused with an error:
+
+- A parameter's default of a type the call decides, `.None` of an
+  `Option<S::Book>`.
+- `f.clone()` of a function value, which answers the value.
+- A generator a generic function answers, named in an error.
+- Lending from a field of a generic view's instance in a signature.
+- `?` converting into an instance of a generic error type.
+- A `destroy` that drops a larger instance of its own type, checked for
+  ever (E0326).
+- A constant that asks `malloc` for an absurd size (E0442).
+- A tail call after a local, or passing an owned parameter on.
+- A type of 512 MiB or more, described to a debugger.
+- An alias given a type for a length or a length for a type (E0369), a
+  `main` whose error type is not text, and a C variable of `never`.
+- A COFF section of more than 65,535 relocations, which a large Windows
+  debug build makes.
+- In the language server alone: references asked at a path that does not
+  parse, and a message that is not JSON or a header with no length.
+
+Programs refused that are valid are accepted:
+
+- A closure lent to read that captured a `&var` parameter, beside a `&` of
+  it: `both(&x, () => x + 1)`.
+- A closure that writes through a binding, whose binding was then stale,
+  and whose variable was warned of as never changed, a fix that broke the
+  program.
+- A literal built with `..` from what an arm matched, in an `if` or a
+  `match` that is the arm's body (E0130).
+- `Self` in a parameter's default, `other: Point = Self(x: 5)`.
+- A labelled loop first in the block of an `if`, a `while` or a `for`
+  (E0133).
+- A generator as a call's argument, `total(for x in xs do yield x * 10)`.
+- A leading-dot path whose first field is named by a keyword, `.when`.
+- An integer literal in a pattern as wide as `u128`.
+- A `match` on a large array, which took time quadratic in its length, and
+  `val [first, ..] = arr else` on one of a million elements, which did not
+  end; `[.., true]` after `[true, ..]` is no longer said unreachable.
+- A missing case is said as the arm that would match it, `(a: false, b:
+  .None)`, where the one said was refused when written in.
+
+The parser and the formatter:
+
+- `wip fmt` keeps an `if`'s braces where more of an expression follows it,
+  `if c { 1 } else { 2 } + 3`, or where a branch answers a range in a
+  bound, where it wrote a program that read otherwise and refused the
+  file.
+- `// wip fmt: off` counts after a byte order mark, and a length written
+  `1_000` or in hex is printed as written.
+- In an extern block a word other than `fn` where a function begins is
+  refused (E0101), where it was read as `fn`, and a length past 64 bits
+  (E0111), where it was kept as another number.
+- A stray token in an interpolated hole, `"x \(a b) y"`, is reported
+  there, and the literal goes on.
+- An unexpected character no longer swallows a `?`, `@`, `^`, `~` or `'`
+  after it.
+- A list of 13,000 comparisons, or a pattern's path of 26,000 segments,
+  no longer panics the parser.
+
+The language server and the tools:
+
+- Rename and references find a label in a literal or a call, a field a
+  struct pattern names, `b.add(1).add(2)`, `value.value` and an `x:`
+  followed by a comment; a new name must lex as one identifier.
+- Signature help counts arguments from the lexer's tokens, past a character literal such as `','`.
+- `wip fix` takes an unused import's alias with it, and leaves a list
+  whose loop leaves the function a list.
+- `wip doc` lists an array's methods apart from a slice's.
+- A static library built again holds only what it is built of now, where
+  a program linked the old C object.
+- `wip bindgen` is built again for another library home, and `wip debug`
+  loads its scripts from a home whose path holds a space.
+- `wip test` keeps the build options it is given.
+
+The C boundary:
+
+- The C the compiler writes, a wrapper's and a library's header, says a
+  struct's `@packed` and `@align`, its arrays, and the structs it holds,
+  where a packed struct returned through a wrapper was written past.
+- Structs cross to C as clang passes them on x86-64 and on arm64: a
+  packed one, one with an eightbyte of padding, one aligned past eight or
+  to sixteen, and a struct of floats an alignment pads.
+- `c_long`, `c_ulong` and `c_char` are the target's, where every
+  `--target` had the Mac's.
+- A C file beside its module that `@source` names is compiled once, where
+  the program failed to link, and an `@include` path above the module is
+  refused, as `@source` and `@prefix` are.
+
+The library:
+
+- `fs::copy` of a file onto itself, by another name or through a link,
+  is refused, where it emptied the file; it answers what closing its
+  target says.
+- HTTP: a request is sent again only where its kept connection answered
+  nothing, where a POST that timed out reached the server twice; a
+  redirect to another server sends no `Cookie`, `Proxy-Authorization` or
+  `Host` of the caller's; a streamed upload redirected as a GET sends no
+  body; and a relative `Location` is resolved as a URL's reference is.
+- TLS: a socket that ends before TLS says so reads as `.ConnectionReset`,
+  not as the end of the body, on Linux and Windows; on Linux a host that
+  looks like an address and is not one written in full is refused, where
+  any certificate was taken, and a read keeps to its timeout.
+- A program talked to with unread output is not waited for for ever:
+  dropped, its output is closed; `wait()` reads what is left and waits
+  for the program, not for one it left running. `Command.output()`
+  answers a failed read as the error, and `kill` sends nothing to a
+  program waited for.
+- `Signals` puts each signal back as it was before it was caught, so a
+  program under `nohup` no longer dies of a later hang-up.
+- A map's or a set's table is rebuilt at the size of what it holds, where
+  one put into and taken from grew without bound.
+- `Random::floatIn` and `f32In` take ends far apart, where they looped for
+  ever, and panic for an infinite one.
+- `path::matches` takes time the pattern's times the path's, where seven
+  stars took seconds.
+- JSON reads a name written twice as the last one, refuses a number past
+  a `u64`, and reads back keys of `bool`s, floats and large `u64`s it
+  writes.
+- A channel's receiver that ends while values are sent drops each; a
+  thread's stack size is rounded to whole pages, which a Mac refused; a
+  reader's timeout past 24.8 days and the shortest `Duration`'s text no
+  longer panic; and `Utc::at` answers nothing for a year past an `i64` of
+  seconds.
+
+Platforms:
+
+- Windows: a batch file's arguments run no command, `"&calc.exe"` among
+  them, and one with a line break is refused (`InvalidInput`).
+- Windows: `isWithin` and `relative` compare a root whole and names as
+  Windows does, where `\\server\shareholders` was within
+  `\\server\share`; `join` and `clean` treat `\b` and `C:` as Windows
+  does.
+- Windows: a hidden or system file is written over, a read-only one is
+  replaced and renamed over, a listing that fails part way is an error,
+  and a read or write of 2 GiB or more works.
+- Windows: a listener on `::` takes IPv4 connections, as elsewhere; a
+  variable set to the empty text reads as set; a timed read on a pipe or
+  a console keeps to its time; and `embed::textOr` refuses a whole path
+  that is not there.
+- A Mac: a program `launch`ed is waited for, and leaves no zombie.
+
+**Tests and tools**
+
+- **The bootstrap** puts the compiler it builds in place only once its
+  last two stages agree, where one that failed the comparison stayed and
+  was used next time.
+- **The README's example** shows more of the language: errors converted
+  by `?`, a `match`, a list that yields, a reference returned with no
+  lifetime, and named arguments.
+
 ## 0.19.0 — 2026-11-28
 
 **Text cut where Unicode says,** by the default rules of Unicode 16:

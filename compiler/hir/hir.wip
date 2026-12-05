@@ -67,6 +67,10 @@ pub struct Program {
 	/// field by field where it is dropped, which a release build's optimiser
 	/// sees through. The build says so before the program is compiled.
 	pub var dropsByCall: bool
+	/// The names a `Location` worked out while the program compiles holds
+	/// the numbers of: what a constant's value keeps of one is these
+	/// numbers, and the program's table holds them.
+	pub var locationNames: LocationNames
 	/// The C libraries the program links, from `@link("name")` on an extern
 	/// block, in the order they were read and without repeats.
 	pub var libraries: Vec<String>
@@ -99,6 +103,11 @@ pub struct Program {
 	/// The prelude's items the compiler itself uses — the interface `==`
 	/// goes through, the enum `main` may return — by what each is for.
 	pub var preludeItems: PreludeItems
+	/// What an interface's header promises of each type its implementations
+	/// decide, `type Action: Clone`, by the interface, the type's position
+	/// and the arguments of the constraint it is read through: worked out
+	/// where a constraint is read, and read wherever the type is.
+	pub var decidedBounds: Map<(InterfaceId, u32, TyList), Vec<Constraint>>
 	/// The environment of a closure made from a named function: a struct
 	/// with nothing in it, shared by all of them.
 	pub var fnClosureEnv: Option<StructId>
@@ -144,6 +153,8 @@ pub struct Program {
 	/// fields. Known once the monomorphizer has made the instances, and read
 	/// by `fieldTys`.
 	pub var frames: Map<Ty, Vec<Ty>>
+	/// The target's own C types, `c_long`'s and the like.
+	pub cTypes: CTypes
 }
 
 /// What a name written in the program named.
@@ -159,11 +170,18 @@ pub enum Named {
 	/// function of: the type it was looked for in, in a pattern or not,
 	/// which is what an editor completes a name there from.
 	Dotted(owner: TypeDef, pattern: bool)
+	/// The field a struct literal names a value for, `x` in `Point(x: 1)`,
+	/// or a pattern takes apart, `x` in `(x: px, ..)` and in `(x, ..)`.
+	Field(id: StructId, index: u32)
+	/// The parameter a call names an argument for: `scale` in
+	/// `area(scale: 2)`, by its place among the function's parameters.
+	Param(id: FnId, index: u32)
 }
 
 extend Program {
-	/// A program of these modules, with nothing declared yet.
-	pub static fn new(modules: Vec<String>): Program = Program(
+	/// A program of these modules, for a target whose C types are `cTypes`,
+	/// with nothing declared yet.
+	pub static fn new(modules: Vec<String>, cTypes: CTypes): Program = Program(
 		types: Types::new(),
 		interfaces: Arena(),
 		impls: Vec(),
@@ -177,6 +195,7 @@ extend Program {
 		checkMoves: false,
 		tracesErrors: false,
 		dropsByCall: false,
+		locationNames: LocationNames::new(),
 		libraries: Vec(),
 		frameworks: Vec(),
 		cIncludes: Vec(),
@@ -187,6 +206,7 @@ extend Program {
 		opaques: Arena(),
 		globals: Arena(),
 		preludeItems: PreludeItems(),
+		decidedBounds: Map(),
 		fnClosureEnv: .None,
 		fnOwnedClosureEnv: .None,
 		lentHalves: Set(),
@@ -199,6 +219,7 @@ extend Program {
 		implicitFills: Vec(),
 		generatorNext: Map(),
 		frames: Map(),
+		cTypes:,
 	)
 
 	/// Whether `ty` is the prelude's `String`, which text patterns and `==`
@@ -228,21 +249,19 @@ extend Program {
 	}
 
 	/// The type as it is written in source, for diagnostics.
-	pub fn tyName(ty: Ty, interner: &Interner): String = self.nameOf(ty, &interner, false)
+	pub fn tyName(ty: Ty, interner: &Interner): String = self.nameOf(ty, &interner, false, [])
 
 	/// The type as a symbol spells it: every type argument written, and a
 	/// generator named by the number of its struct.
-	pub fn symbolName(ty: Ty, interner: &Interner): String = self.nameOf(ty, &interner, true)
+	pub fn symbolName(ty: Ty, interner: &Interner): String = self.nameOf(ty, &interner, true, [])
 
 	/// Type arguments as a symbol spells them: as a message would, but for a
 	/// generator, which is named by the number of its struct, since every
 	/// one would read `Iterator<T>`.
-	pub fn symbolArgs(args: TyList, interner: &Interner): String = self.argsOf(
-		"",
-		args,
-		&interner,
-		true,
-	)
+	pub fn symbolArgs(
+		args: TyList,
+		interner: &Interner,
+	): String = self.argsOf("", args, &interner, true, [])
 
 	/// A struct or enum with its type arguments, as a message writes it:
 	/// without those at the end that are their defaults, as the program
@@ -253,6 +272,7 @@ extend Program {
 		args: TyList,
 		interner: &Interner,
 		symbol: bool,
+		names: &[String],
 	): String = {
 		val all = self.types.list(args)
 		var shown = all.len()
@@ -269,23 +289,28 @@ extend Program {
 			}
 		}
 		if shown == all.len() then
-			return self.argsOf(name, args, &interner, symbol)
+			return self.argsOf(name, args, &interner, symbol, &names)
 
 		if shown == 0 then
 			return name
 
 		val written: Vec<String> = [
 			for i in 0..shown do
-				yield self.nameOf(all[i], &interner, symbol)
+				yield self.nameOf(all[i], &interner, symbol, &names)
 		]
 		return "\(name)<\(written.join(", "))>"
 	}
 
-	fn nameOf(ty: Ty, interner: &Interner, symbol: bool): String = match self.types.kind(ty) {
+	fn nameOf(
+		ty: Ty,
+		interner: &Interner,
+		symbol: bool,
+		names: &[String],
+	): String = match self.types.kind(ty) {
 		.Error => "{unknown}"
 		.Never => "never"
-		.Ptr(inner) => "ptr<\(self.nameOf(inner, &interner, symbol))>"
-		.Slots(inner) => "Slots<\(self.nameOf(inner, &interner, symbol))>"
+		.Ptr(inner) => "ptr<\(self.nameOf(inner, &interner, symbol, &names))>"
+		.Slots(inner) => "Slots<\(self.nameOf(inner, &interner, symbol, &names))>"
 		.Opaque(id) => interner.resolve(self.opaques[id].name)
 		.Unit => "void"
 		.Int(t) => t.name()
@@ -297,14 +322,25 @@ extend Program {
 		.Cstring => "cstring"
 		.Dyn(interfaceId: id, args) => {
 			val name = "dyn \(interner.resolve(self.interfaces[id].name))"
-			self.argsOf(name, args, &interner, symbol)
+			self.argsOf(name, args, &interner, symbol, &names)
 		}
 		// `I::Item`: the type, and the interface's name for its parameter.
 		.Assoc(base, interfaceId: id, index) => {
 			val generics = &self.interfaces[id].generics
 			val param =
 				if index < generics.len() then interner.resolve(generics[index].name) else "?"
-			"\(self.nameOf(base, &interner, symbol))::\(param)"
+			"\(self.nameOf(base, &interner, symbol, &names))::\(param)"
+		}
+		// Both halves of a function that lends a place, as they are written;
+		// a symbol keeps the struct's own name.
+		.Struct(id, args) if !symbol &&
+			self.preludeItems.structure(.LendingPair) == id &&
+			self.types.list(args).len() == 2 => {
+			val read = self.types.list(args)[0]
+			match self.types.kind(read) {
+				.Own(inner) => "own<lend \(self.nameOf(inner, &interner, symbol, &names))>"
+				_ => "lend \(self.nameOf(read, &interner, symbol, &names))"
+			}
 		}
 		.Struct(id, args) => {
 			val def = &self.structs[id]
@@ -313,7 +349,7 @@ extend Program {
 			if def.isTuple {
 				val written: Vec<String> = [
 					for t in self.types.list(args) do
-						yield self.nameOf(t, &interner, symbol)
+						yield self.nameOf(t, &interner, symbol, &names)
 				]
 				return "(\(written.join(", ")))"
 			}
@@ -321,36 +357,44 @@ extend Program {
 			// by what it is, unless its function named it.
 			if def.generator is .Some(generator) && def.name == Symbol::generator() {
 				if symbol then
-					return self.argsOf("generator\(id.index())", args, &interner, symbol)
+					return self.argsOf("generator\(id.index())", args, &interner, symbol, &names)
 
-				val elem = self.types.substFind(generator.elem, &self.types.list(args))
-				return "Iterator<\(self.nameOf(elem, &interner, symbol))>"
+				// Its element is written in the function's own parameters, which
+				// stand for what its arguments name.
+				val given: Vec<String> = [
+					for t in self.types.list(args) do
+						yield self.nameOf(t, &interner, symbol, &names)
+				]
+				return "Iterator<\(self.nameOf(generator.elem, &interner, symbol, &given))>"
 			}
 			val name = self.declaredName(def.name, def.module, &interner)
-			self.writtenArgs(name, &def.generics, args, &interner, symbol)
+			self.writtenArgs(name, &def.generics, args, &interner, symbol, &names)
 		}
 		.Enum(id, args) => {
 			val def = &self.enums[id]
 			val name = self.declaredName(def.name, def.module, &interner)
-			self.writtenArgs(name, &def.generics, args, &interner, symbol)
+			self.writtenArgs(name, &def.generics, args, &interner, symbol, &names)
 		}
-		.Param(param) => interner.resolve(param.name)
-		.Fn(params, ret) => {
+		.Param(param) =>
+			if param.index < names.len() then names[param.index].clone()
+			else interner.resolve(param.name)
+		.Fn(params, ret, writes) => {
 			val written: Vec<String> = [
 				for t in self.types.list(params) do
-					yield self.nameOf(t, &interner, symbol)
+					yield self.nameOf(t, &interner, symbol, &names)
 			]
 			// Names are not part of the type, so messages leave them out.
-			"(\(written.join(", "))) => \(self.nameOf(ret, &interner, symbol))"
+			val keyword = if writes then "var " else ""
+			"\(keyword)(\(written.join(", "))) => \(self.nameOf(ret, &interner, symbol, &names))"
 		}
-		.Own(inner) => "own<\(self.nameOf(inner, &interner, symbol))>"
-		.Ref(inner, kind: .Shared) => "&\(self.nameOf(inner, &interner, symbol))"
-		.Ref(inner, kind: .Var) => "&var \(self.nameOf(inner, &interner, symbol))"
-		.Array(elem, len) => "[\(self.nameOf(elem, &interner, symbol)); \(len)]"
+		.Own(inner) => "own<\(self.nameOf(inner, &interner, symbol, &names))>"
+		.Ref(inner, kind: .Shared) => "&\(self.nameOf(inner, &interner, symbol, &names))"
+		.Ref(inner, kind: .Var) => "&var \(self.nameOf(inner, &interner, symbol, &names))"
+		.Array(elem, len) => "[\(self.nameOf(elem, &interner, symbol, &names)); \(len)]"
 		.ArrayOf(elem, len) =>
-			"[\(self.nameOf(elem, &interner, symbol)); \(interner.resolve(len.name))]"
+			"[\(self.nameOf(elem, &interner, symbol, &names)); \(interner.resolve(len.name))]"
 		.Count(value) => "\(value)"
-		.Slice(elem) => "[\(self.nameOf(elem, &interner, symbol))]"
+		.Slice(elem) => "[\(self.nameOf(elem, &interner, symbol, &names))]"
 	}
 
 	/// A type's name as a message says it: with its module's path where the
@@ -376,21 +420,26 @@ extend Program {
 	}
 
 	/// `name<A, B>`, or `name` without type arguments.
-	pub fn withArgs(name: str, args: TyList, interner: &Interner): String = self.argsOf(
-		name,
-		args,
-		&interner,
-		false,
-	)
+	pub fn withArgs(
+		name: str,
+		args: TyList,
+		interner: &Interner,
+	): String = self.argsOf(name, args, &interner, false, [])
 
-	fn argsOf(name: str, args: TyList, interner: &Interner, symbol: bool): String = {
+	fn argsOf(
+		name: str,
+		args: TyList,
+		interner: &Interner,
+		symbol: bool,
+		names: &[String],
+	): String = {
 		val all = self.types.list(args)
 		if all.isEmpty() then
 			return name
 
 		val written: Vec<String> = [
 			for t in all do
-				yield self.nameOf(t, &interner, symbol)
+				yield self.nameOf(t, &interner, symbol, &names)
 		]
 		return "\(name)<\(written.join(", "))>"
 	}
@@ -519,7 +568,8 @@ extend Program {
 
 	/// Whether `ty` implements `interfaceId` where the implementation's
 	/// conditions on its parameters hold too: `own<T>` is `Clone` where `T`
-	/// is. A condition's own arguments are not looked at.
+	/// is, and `Vec<Vec<T>>` is `Text` where `T` is. The arguments of an
+	/// interface a condition names are not looked at.
 	pub fn implementsWhere(ty: Ty, interfaceId: InterfaceId): bool = {
 		if self.isClone(interfaceId) && self.clonesByCopy(ty) then
 			return true
@@ -528,14 +578,18 @@ extend Program {
 			return self.answeredThroughReferences(interfaceId) &&
 				self.implementsWhere(inner, interfaceId)
 
-		val args: Vec<Ty> = match self.types.kind(ty) {
+		val kind = self.types.kind(ty)
+		val args: Vec<Ty> = match kind {
 			.Struct(args, ..) | .Enum(args, ..) => self.types.list(args).toVec()
 			.Own(inner) | .Slice(elem: inner) | .Slots(inner) => [inner]
+			.Array(elem, ..) | .ArrayOf(elem, ..) => [elem]
 			_ => Vec()
 		}
+		// An array's own, `extend [T; N]`.
 		val owner: TypeDef = match self.typeDef(ty) {
 			.Some(def) => def
-			.None => match BuiltinOwner::of(self.types.kind(ty)) {
+			.None if kind is .Array(..) | .ArrayOf(..) => .Builtin(.Array)
+			.None => match BuiltinOwner::of(kind) {
 				.Some(builtin) => .Builtin(builtin)
 				.None => return false
 			}
@@ -831,7 +885,7 @@ extend Program {
 		.Enum(id, args) => self.markHeldArgs(args, &self.enums[id].holds, &var holds)
 		.Array(elem: inner, ..) | .ArrayOf(elem: inner, ..) | .Own(inner) | .Slice(elem: inner)
 		| .Slots(inner) | .Ref(inner, ..) | .Ptr(inner) => self.markHeld(inner, &var holds)
-		.Fn(params, ret) => {
+		.Fn(params, ret, ..) => {
 			for p in self.types.list(params) do
 				self.markNamed(p, &var holds)
 
@@ -864,7 +918,7 @@ extend Program {
 			for a in self.types.list(args) do
 				self.markNamed(a, &var holds)
 		}
-		.Fn(params, ret) => {
+		.Fn(params, ret, ..) => {
 			for p in self.types.list(params) do
 				self.markNamed(p, &var holds)
 
@@ -893,7 +947,9 @@ extend Program {
 			// A block of slots frees itself.
 			.Own(..) | .Slots(..) => true
 			.Param(param) => !param.copy
-			.Assoc(..) => true
+			// What an implementation decides is `copy` where the header says.
+			.Assoc(interfaceId, index, ..) =>
+				!self.interfaces[interfaceId].generics[index as i64].copy
 			.Struct(..) => {
 				if !seen.add(ty) then
 					return false
@@ -991,6 +1047,8 @@ pub struct InterfaceDef {
 	/// The module that declares it, and whether it is exported.
 	pub module: u32
 	pub isPub: bool
+	/// `package`: seen by every module of its package, and no other's.
+	pub isPackage: bool = false
 	pub span: Span
 }
 
@@ -1185,6 +1243,8 @@ pub struct StructDef {
 	/// The module that declares it, and whether it is exported.
 	pub module: u32
 	pub isPub: bool
+	/// `package`: seen by every module of its package, and no other's.
+	pub isPackage: bool = false
 	/// The name in the declaration.
 	pub span: Span
 }
@@ -1206,6 +1266,10 @@ pub struct FieldDef {
 	/// Whether another module may read it. A field is the declaring module's
 	/// unless it says `pub`.
 	pub isPub: bool
+	/// `package`: read by every module of its package, written there too
+	/// with `var`, and with `pub`, `pub package var`, read by everyone and
+	/// written by the package.
+	pub isPackage: bool = false
 	/// Whether another module may write it: `pub var`. A `pub` field is read
 	/// out there and written here.
 	pub isVar: bool
@@ -1232,6 +1296,8 @@ pub struct EnumDef {
 	/// The module that declares it, and whether it is exported.
 	pub module: u32
 	pub isPub: bool
+	/// `package`: seen by every module of its package, and no other's.
+	pub isPackage: bool = false
 	/// `view enum`: its variants may borrow.
 	pub isView: bool
 	pub span: Span
@@ -1337,6 +1403,8 @@ pub struct FnDef {
 	/// The module that declares it, and whether it is exported.
 	pub module: u32
 	pub isPub: bool
+	/// `package`: seen by every module of its package, and no other's.
+	pub isPackage: bool = false
 	/// The signature.
 	pub span: Span
 }
@@ -1568,6 +1636,9 @@ pub enum Intrinsic {
 	/// `frameTables()`: the program's tables of functions and lines, one for
 	/// each module, listed in the prelude's object.
 	FrameTables
+	/// `locationNames()`: the program's table of the names its `Location`s
+	/// hold the numbers of, which the compiler writes.
+	LocationNames
 	/// `embed::bytes(path)` and `embed::text(path)`: a file's contents, read
 	/// when the program is compiled, as a constant of the program;
 	/// `embed::textOr(path, otherwise)`, or `otherwise` where there is no
@@ -1581,9 +1652,6 @@ pub enum Intrinsic {
 	/// `threadWords()`: the address of a block of zeroed words each thread
 	/// has of its own, which the allocator keeps the thread's allocator in.
 	ThreadWords
-	/// `debugBuild()`: whether the program is built for debugging rather
-	/// than optimised, for what the library keeps only while debugging.
-	DebugBuild
 	/// `opaque(value)`: the value, read back from memory the optimiser may
 	/// not reason about, so that nothing after it is worked out from what it
 	/// was: what keeps a comparison in constant time from ending early.
@@ -1598,6 +1666,8 @@ pub struct OpaqueDef {
 	/// Exported from its module, so that a module of bindings can name it in
 	/// what it exports.
 	pub isPub: bool
+	/// `package`: seen by every module of its package, and no other's.
+	pub isPackage: bool = false
 	pub span: Span
 }
 
@@ -1664,6 +1734,8 @@ pub struct GlobalDef {
 	pub setter: Option<FnId>
 	pub module: u32
 	pub isPub: bool
+	/// `package`: seen by every module of its package, and no other's.
+	pub isPackage: bool = false
 	pub span: Span
 }
 
@@ -1682,6 +1754,8 @@ pub struct ConstDef {
 	pub var code: Option<FnId>
 	pub module: u32
 	pub isPub: bool
+	/// `package`: seen by every module of its package, and no other's.
+	pub isPackage: bool = false
 	pub span: Span
 	/// The type it is a constant of, `i64` for `i64::MAX`; nothing for a
 	/// module's.
@@ -1710,6 +1784,11 @@ pub enum ConstValue {
 	/// An array written where a slice is wanted: a `&[T]`, pointing at the
 	/// values where the program keeps them, beside the table that holds it.
 	List(values: Vec<ConstValue>)
+	/// What a `@comptime` constant owns, which its code built: the value an
+	/// `own<T>` points at, the elements of an `own<[T]>`, or a vector's
+	/// slots that hold values, kept beside the table, where nothing writes
+	/// them or frees them. The pointer's type says which.
+	Block(values: Vec<ConstValue>)
 }
 
 extend ConstValue {
@@ -1717,7 +1796,7 @@ extend ConstValue {
 	/// which is read where the program keeps it, never made again where it
 	/// is used.
 	pub fn holdsKept(): bool = match self {
-		.Bytes(..) | .List(..) => true
+		.Bytes(..) | .List(..) | .Block(..) => true
 		.Array(parts) | .Struct(parts) => {
 			for part in parts do
 				if part.holdsKept() then
@@ -1740,7 +1819,7 @@ extend ConstValue {
 	/// number, a `bool`, a string or a bare variant is written where it is
 	/// used.
 	pub fn isTable(): bool = match self {
-		.Array(..) | .Struct(..) | .Bytes(..) | .List(..) => true
+		.Array(..) | .Struct(..) | .Bytes(..) | .List(..) | .Block(..) => true
 		.Variant(fields, ..) => !fields.isEmpty()
 		.Int(..) | .Float(..) | .Bool(..) | .Str(..) => false
 	}
@@ -1819,6 +1898,9 @@ pub struct Body {
 	/// The statements `var pattern = value else …`, whose `var` comes first
 	/// and binds every name of the pattern.
 	pub var varGuards: Set<StmtId> = Set()
+	/// The variables an owned closure that writes was given a copy of and
+	/// changes: each is a `var` that changes, though nothing here writes it.
+	pub var changedByClosures: Set<LocalId> = Set()
 	/// The callees, and the parameter of each, that a call gives an
 	/// argument by name: `area(scale: 2)`. A parameter named so is not
 	/// renamed `_` where nothing reads it.
@@ -2033,6 +2115,9 @@ pub enum ExprKind {
 	/// A `&T` to a constant table, which the program keeps once, in read-only
 	/// data: a use of the table is this, dereferenced.
 	Table(id: ConstId)
+	/// A `&T`, or a `&var T`, to a variable C owns, at the address the linker
+	/// gives its symbol: `&name`, where it has no `@header`.
+	CVariable(id: GlobalId)
 	/// `null`: a C pointer that points at nothing.
 	Null
 	/// A value of its type with every byte zero: what a field of an
@@ -2202,8 +2287,8 @@ extend ExprKind {
 	/// A walk written against this keeps working when a kind is added: the
 	/// structure of an expression is described here, once.
 	pub fn children(): Vec<ExprId> = match self {
-		.Int(..) | .LengthOf(..) | .Float(..) | .Bool(..) | .Str(..) | .Table(..) | .Null | .Zeroed
-		| .Local(..) | .FnRef(..) | .DropRef(..) | .Here | .Error => Vec()
+		.Int(..) | .LengthOf(..) | .Float(..) | .Bool(..) | .Str(..) | .Table(..) | .CVariable(..)
+		| .Null | .Zeroed | .Local(..) | .FnRef(..) | .DropRef(..) | .Here | .Error => Vec()
 		.Panic(note, at, ..) => {
 			var found: Vec<ExprId> = Vec()
 			if note is .Some(e) then

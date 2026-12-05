@@ -7,8 +7,10 @@
 // one function.
 //
 // What `clang` makes of a program is kept in the cache, as the C a module
-// carries is, under the hash of everything it depends on: this compiler, the
-// `clang`, the flags and the bitcode.
+// carries is, under the hash of what each step reads: an object `clang`
+// compiled, under the `clang`, the flags and the bitcode; what this compiler
+// writes into one, the tables a panic reads its calls from, under those, this
+// compiler and the names a panic gives the files.
 
 import std::collections::{Map}
 import std::digest::{Sha256}
@@ -16,13 +18,13 @@ import std::fs
 import std::future
 import std::io
 import std::path
-import std::process
 import std::process::{Command}
 import llvm::{Format, Ir, frameListAssembly, withFrameTables}
 import llvm
 
 /// A `clang` that compiles the LLVM backend's IR, and who it is: its name
 /// and what it says its version is.
+@derive(Clone)
 pub struct FoundClang {
 	pub path: String
 	pub identity: Vec<u8>
@@ -38,7 +40,7 @@ pub fn findClang(unique: &Unique): Result<FoundClang, String> = {
 		.None => defaultClang()
 	}
 	val identity = toolIdentity(clang)
-	if !readsTheIr(clang, &identity) then
+	if !readsTheIr(clang, &identity, &unique) then
 		return .Err("wip builds with a clang 15 or newer: \(missing())")
 
 	return FoundClang(path: clang, identity:)
@@ -56,12 +58,13 @@ fn missing(): String = match io::env("WIP_CLANG") {
 /// `clang` 15 reads by default and 14 does not: 15 is the version whose
 /// bitcode the backend writes. Apple counts its versions as LLVM does not, so
 /// the module answers rather than the number.
-fn readsTheIr(clang: str, identity: &[u8]): bool = compilesModule(
+fn readsTheIr(clang: str, identity: &[u8], unique: &Unique): bool = compilesModule(
 	clang,
 	&identity,
 	"reads the LLVM backend's IR",
 	"probe.ll",
 	&"define ptr @probe(ptr %p) {\n  ret ptr %p\n}\n".items(),
+	&unique,
 )
 
 /// How the IR marks a local's life for the `clang` that compiles it,
@@ -72,15 +75,23 @@ fn readsTheIr(clang: str, identity: &[u8]): bool = compilesModule(
 /// is no `clang`, the IR asked for is written as every `clang` from 15
 /// reads it. `WIP_LLVM_LIFETIMES` says `sized` or `unsized` instead: a seed,
 /// which any `clang` from 15 builds, is written `sized`.
-pub fn lifetimesOf(found: &Result<FoundClang, String>): llvm::Lifetimes = {
+pub fn lifetimesOf(found: &Result<FoundClang, String>, unique: &Unique): llvm::Lifetimes = {
 	if io::env("WIP_LLVM_LIFETIMES") is .Some(said) then
 		return if said == "unsized" then .Unsized else .Sized
 
 	if found is .Ok(clang) {
 		val probe = llvm::unsizedLifetimeProbe()
 		val asked = "compiles, optimised, bitcode that marks a life without its size"
-		if compilesModule(&clang.path, &clang.identity, asked, "probe.bc", &probe.items()) then
+		if compilesModule(
+			&clang.path,
+			&clang.identity,
+			asked,
+			"probe.bc",
+			&probe.items(),
+			&unique,
+		) {
 			return .Unsized
+		}
 	}
 	return .Sized
 }
@@ -90,14 +101,22 @@ pub fn lifetimesOf(found: &Result<FoundClang, String>): llvm::Lifetimes = {
 /// checks the module it is given, which at `-O0` it may compile unchecked.
 /// The answer is kept in the cache under the question and the `clang`, so
 /// that it is asked once.
-fn compilesModule(clang: str, identity: &[u8], asked: str, name: str, probe: &[u8]): bool = {
+fn compilesModule(
+	clang: str,
+	identity: &[u8],
+	asked: str,
+	name: str,
+	probe: &[u8],
+	unique: &Unique,
+): bool = {
 	var key = Sha256()
 	field(&var key, &asked)
 	field(&var key, &identity)
 	val answer = path::join(cache(), hex(key.finish()))
-	if fs::readFile(answer) is .Ok(known) then
-		return known.toStr() == "yes"
-
+	if knownAnswer(answer) is .Some(known) {
+		markUsed(answer)
+		return known
+	}
 	val .Ok(dir) = fs::TempDir::new() else return false
 	val module = dir.join(name)
 	val object = dir.join("probe.o")
@@ -119,11 +138,31 @@ fn compilesModule(clang: str, identity: &[u8], asked: str, name: str, probe: &[u
 	// Only an answer from a `clang` that was there, and said its version, is
 	// kept: one installed later is asked again.
 	val there = identity.len() > clang.len()
-	if there {
-		fs::makeDirs(cache())
-		fs::writeFile(answer, if reads then "yes" else "no")
-	}
+	if there then
+		keepAnswer(answer, reads, &unique)
+
 	return reads
+}
+
+/// The answer kept at `path`: nothing where there is none, or where what is
+/// there is not a whole answer, which is asked again.
+fn knownAnswer(path: str): Option<bool> = {
+	val .Ok(known) = fs::readFile(path) else return .None
+	return match known.toStr() {
+		"yes" => true
+		"no" => false
+		_ => .None
+	}
+}
+
+/// Keeps an answer at `path`, whole or not at all: builds at once, and the
+/// threads of one, ask and read it at the same time, and one that read half
+/// of it would take a `clang` that answered yes for one that answered no.
+fn keepAnswer(path: str, yes: bool, unique: &Unique) = {
+	if fs::makeDirs(path::parent(path)).isErr() then
+		return
+
+	writeAtomically(path, if yes then "yes" else "no", &unique)
 }
 
 /// Whether the `clang` that said `identity` is Apple's.
@@ -151,9 +190,9 @@ pub fn llvmObjects(
 	optimize: bool,
 	unique: &Unique,
 ): Result<Vec<Vec<u8>>, BuildError> = {
-	val llvm = Clang::new(&found, &options, optimize, &unique)
-	return if optimize then llvm.optimized(&ir.modules, &ir.files)
-	else llvm.parts(&ir.modules, &ir.files)
+	val llvm = Clang::new(&found, &options, optimize, thisCompiler(&unique), cache(), &unique)
+	return if optimize then llvm.optimized(&ir.modules, &ir.locationNames, &ir.files)
+	else llvm.parts(&ir.modules, &ir.locationNames, &ir.files)
 }
 
 /// The symbol of the table of what is kept under `key`: named by what it is
@@ -186,8 +225,16 @@ view struct Clang {
 	format: Format
 	/// What compiles a module, before what it compiles.
 	compile: Vec<String>
-	/// This compiler, as far as an object depends on it.
-	compiler: Vec<u8>
+	/// The processor `-mcpu=native` names on this machine, as `clang` says
+	/// it, where the build is for this machine's: what the objects are for,
+	/// which the word alone does not say.
+	native: String
+	/// What of the environment `clang` reads.
+	environment: String
+	/// This compiler, as far as what it writes depends on it.
+	compiler: String
+	/// Where what is made is kept.
+	cache: String
 	unique: &Unique
 }
 
@@ -196,6 +243,8 @@ extend Clang {
 		found: &FoundClang,
 		options: &BuildOptions,
 		optimize: bool,
+		compiler: String,
+		cache: String,
 		unique: &Unique,
 	): Clang = {
 		val format =
@@ -244,30 +293,69 @@ extend Clang {
 		for arg in target do
 			compile.push(arg.clone())
 
+		val native =
+			if options.cpu.level(&options.target).isNone() then nativeCpu(&found.path, &target)
+			else String()
 		return Clang(
 			found: &found,
 			target:,
 			format:,
 			compile:,
-			compiler: thisCompiler(),
+			native:,
+			environment: clangEnvironment(),
+			compiler:,
+			cache:,
 			unique: &unique,
 		)
 	}
 
-	/// Where the cache keeps what is made of `parts`: what compiles them, and
-	/// each part's bitcode, or each part's key.
-	fn key(what: str, parts: &[&[u8]]): String = {
-		var key = Sha256()
-		field(&var key, &what)
-		field(&var key, &self.compiler)
-		field(&var key, &self.found.identity)
-		for arg in self.compile do
-			field(&var key, arg.toStr())
-
+	/// Where the cache keeps what `clang` makes of `parts`, which is all it
+	/// reads: who it is, how it is asked, and the bitcode. Not this compiler,
+	/// whose code is in none of it: a part another build of the compiler
+	/// wrote the same is the same object.
+	fn objectKey(what: str, parts: &[&[u8]]): String = {
+		var key = self.hashed(what)
 		for part in parts do
 			field(&var key, &part)
 
 		return hex(key.finish())
+	}
+
+	/// Where the cache keeps what this compiler writes of the objects kept
+	/// under `keys`: a table of calls, which its code writes, of files named
+	/// as `files` says a panic names them. This compiler, by what it holds,
+	/// and `files`, besides what `objectKey` holds.
+	fn writtenKey(what: str, keys: &[String], files: &Map<String, String>): String = {
+		var key = self.hashed(what)
+		field(&var key, &self.compiler)
+		var names: Vec<String> = [
+			for file in files do
+				yield file.key.clone()
+		]
+		names.sort()
+		for name in names {
+			field(&var key, &name)
+			if files.get(&name) is .Some(shown) then
+				field(&var key, &shown)
+		}
+		for part in keys do
+			field(&var key, &part)
+
+		return hex(key.finish())
+	}
+
+	/// The start of every key: what is kept, who `clang` is and how it is
+	/// asked.
+	fn hashed(what: str): Sha256 = {
+		var key = Sha256()
+		field(&var key, &what)
+		field(&var key, &self.found.identity)
+		for arg in self.compile do
+			field(&var key, arg.toStr())
+
+		field(&var key, &self.native)
+		field(&var key, &self.environment)
+		return key
 	}
 
 	/// `clang` with what compiles a module, and then `args`.
@@ -308,6 +396,7 @@ extend Clang {
 	/// others and kept on its own, and the list of their tables.
 	fn optimized(
 		modules: &[llvm::Module],
+		names: &[(u32, String)],
 		files: &Map<String, String>,
 	): Result<Vec<Vec<u8>>, BuildError> = {
 		val built = future::map(&modules, (module) => self.optimizedPart(&module, &files))
@@ -318,61 +407,67 @@ extend Clang {
 			keys.push(key)
 			objects.push(object)
 		}
-		objects.push(self.list(&keys)?)
+		objects.push(self.list(&keys, &names, &files)?)
 		return objects
 	}
 
-	/// One part of a release build, its bitcode compiled with its table, from
-	/// the cache or compiled there, with the key the cache keeps it under.
+	/// One part of a release build, its bitcode compiled with its table, with
+	/// the key its table is named by. What `clang` made of it is kept, and
+	/// found by another compiler that writes the same part; the table, which
+	/// this compiler's code writes, is written into it again on each build,
+	/// which costs little beside what `clang` does, rather than kept a
+	/// second time.
 	fn optimizedPart(
 		part: &llvm::Module,
 		files: &Map<String, String>,
 	): Result<(String, Vec<u8>), BuildError> = {
 		val module = llvm::bitcode(&part)
-		val key = self.key("an optimised LLVM part", [module.items()])
-		val symbol = tableSymbol(key)
-		val kept = path::join(cache(), "\(key).o")
-		if readBytes(kept) is .Ok(object) then
-			return (key, object)
-
-		val dir = temporaryDir()?
-		val object = dir.join("program.o")
+		val compiledKey = self.objectKey("an LLVM part", [module.items()])
+		val key = self.writtenKey("an LLVM part's table", [compiledKey.clone()], &files)
+		val compiled = self.compiled(&module.items(), compiledKey)?
 		// The object, written again with the table in it, with no assembly
 		// between, whose names an assembler may read as registers.
-		val compiled = self.object(&module.items(), &dir)?
-		val built = match withFrameTables([compiled], &files, symbol, tableKey(key), true) {
-			.Ok(built) => built
-			.Err(error) => return .Err(dwarf(error))
+		return match withFrameTables([compiled], &files, tableSymbol(key), tableKey(key), true) {
+			.Ok(built) => (key, built)
+			.Err(error) => .Err(dwarf(error))
 		}
-		if writeBytes(object, &built) is .Err(error) then
-			return .Err(.Link("cannot write the object: \(error)"))
-
-		keepObject(kept, object, self.unique)
-		return (key, built)
 	}
 
 	/// The list of the tables, kept under `keys`: an object of its own, which
-	/// says only their numbers and their shared pieces' names, kept under
-	/// them.
-	fn list(keys: &[String]): Result<Vec<u8>, BuildError> = {
-		var all: Vec<&[u8]> = Vec()
-		var tables: Vec<(u64, String)> = Vec()
-		for key in keys {
-			all.push(key.toStr())
-			tables.push((tableKey(key), tableSymbol(key)))
-		}
-		val kept = path::join(cache(), "\(self.key("an LLVM list of tables", &all)).list.o")
-		if readBytes(kept) is .Ok(list) then
-			return list
+	/// says only their numbers and their shared pieces' names, and holds the
+	/// table of the names a `Location` holds the numbers of, `names`, kept
+	/// under them both.
+	fn list(
+		keys: &[String],
+		names: &[(u32, String)],
+		files: &Map<String, String>,
+	): Result<Vec<u8>, BuildError> = {
+		val tables: Vec<(u64, String)> = [
+			for key in keys do
+				yield (tableKey(key), tableSymbol(key))
+		]
+		var listed: Vec<String> = [
+			for key in keys do
+				yield key.clone()
+		]
+		for (number, name) in names do
+			listed.push("\(number) \(name)")
 
+		val key = self.writtenKey("an LLVM list of tables", &listed, &files)
+		val kept = path::join(self.cache, "\(key).list.o")
+		if readBytes(kept) is .Ok(list) {
+			markUsed(kept)
+			return list
+		}
 		val dir = temporaryDir()?
 		val assembly = dir.join("list.s")
 		val list = dir.join("list.o")
-		if fs::writeFile(assembly, frameListAssembly(&tables, self.format)) is .Err(error) then
+		if fs::writeFile(assembly, frameListAssembly(&tables, &names, self.format)) is .Err(error) {
 			return .Err(.Link("cannot write the assembly: \(error)"))
+		}
 
 		self.assemble(assembly, list)?
-		keepObject(kept, list, self.unique)
+		keepFile(list, kept, self.unique)
 		return readObject(list)
 	}
 
@@ -381,6 +476,7 @@ extend Clang {
 	/// list of it.
 	fn parts(
 		modules: &[llvm::Module],
+		names: &[(u32, String)],
 		files: &Map<String, String>,
 	): Result<Vec<Vec<u8>>, BuildError> = {
 		val built = future::map(&modules, (module) => self.part(&module))
@@ -393,19 +489,18 @@ extend Clang {
 		}
 
 		// The table, made of every part, kept under all their keys.
-		var all: Vec<&[u8]> = Vec()
-		for key in keys do
-			all.push(key.toStr())
-
-		val key = self.key("an LLVM table", &all)
-		val kept = path::join(cache(), "\(key).table.o")
+		val key = self.writtenKey("an LLVM table", &keys, &files)
+		val kept = path::join(self.cache, "\(key).table.o")
 		val table = match readBytes(kept) {
-			.Ok(table) => table
+			.Ok(table) => {
+				markUsed(kept)
+				table
+			}
 			.Err(..) => self.table(&objects, &files, key, kept)?
 		}
 		// The table is the first part, written again with it.
 		objects[0] = table
-		objects.push(self.list([key])?)
+		objects.push(self.list([key], &names, &files)?)
 		return objects
 	}
 
@@ -430,7 +525,7 @@ extend Clang {
 		if writeBytes(table, &first) is .Err(error) then
 			return .Err(.Link("cannot write the object: \(error)"))
 
-		keepObject(kept, table, self.unique)
+		keepFile(table, kept, self.unique)
 		return readObject(table)
 	}
 
@@ -439,17 +534,22 @@ extend Clang {
 	/// compiles it.
 	fn part(part: &llvm::Module): Result<(String, Vec<u8>), BuildError> = {
 		val module = llvm::bitcode(&part)
-		val key = self.key("an LLVM part", [module.items()])
-		val name = "\(key).o"
-		val kept = path::join(cache(), name)
-		if readBytes(kept) is .Ok(object) then
-			return (key, object)
+		val key = self.objectKey("an LLVM part", [module.items()])
+		return (key.clone(), self.compiled(&module.items(), key)?)
+	}
 
+	/// What `clang` makes of `module`: the object kept under `key`, or one
+	/// compiled and kept there.
+	fn compiled(module: &[u8], key: str): Result<Vec<u8>, BuildError> = {
+		val kept = path::join(self.cache, "\(key).o")
+		if readBytes(kept) is .Ok(object) {
+			markUsed(kept)
+			return object
+		}
 		val dir = temporaryDir()?
-		val object = self.object(&module.items(), &dir)?
-		val made = dir.join("program.o")
-		keepObject(kept, made, self.unique)
-		return (key, object)
+		val object = self.object(&module, &dir)?
+		keepFile(dir.join("program.o"), kept, self.unique)
+		return object
 	}
 }
 
@@ -480,40 +580,4 @@ fn readBytes(path: str): Result<Vec<u8>, io::IoError> = {
 fn writeBytes(path: str, bytes: &[u8]): Result<void, io::IoError> = {
 	var file = fs::File::create(path)?
 	file.writeAll(&bytes)?
-}
-
-/// Puts an object in the cache, whole or not at all: written beside where it
-/// goes under a name no other writer uses — the parts of a build are kept at
-/// once, on threads — then renamed there. A cache that cannot be written is a
-/// build that is not kept, and nothing worse.
-fn keepObject(kept: str, object: str, unique: &Unique) = {
-	val dir = path::parent(kept)
-	if fs::makeDirs(dir).isErr() then
-		return
-
-	val partial = "\(kept).\(unique.next()).partial"
-	if fs::copy(object, partial).isOk() && fs::rename(partial, kept).isErr() then
-		fs::removeFile(partial)
-}
-
-/// This compiler, as far as an object it made depends on it: the table of
-/// calls is written by its code, which the IR does not say. Its path, size
-/// and time, which a new build of it changes.
-fn thisCompiler(): Vec<u8> = {
-	var id: Vec<u8> = Vec()
-	val .Ok(exe) = process::executable() else return id
-	id.pushAll(exe.toStr())
-	if fs::meta(exe) is .Ok(meta) {
-		pushLittle(&var id, meta.size as u64, 8)
-		val nanos = meta.modified * 1_000_000_000 + meta.modifiedNanos
-		pushLittle(&var id, nanos as u64, 16)
-	}
-	return id
-}
-
-/// `value`'s bytes, least first, in `width` bytes: those past eight are
-/// zeros.
-fn pushLittle(out: &var Vec<u8>, value: u64, width: i64) = {
-	for i in 0..width do
-		out.push(if i < 8 then (value >> (8 * i) as u64) as% u8 else 0)
 }

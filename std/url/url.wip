@@ -60,6 +60,21 @@ pub struct Url {
 	place: Place = .Start
 	/// How many hexadecimal digits of a `%` are still to come.
 	escape: i64 = 0
+	/// Whether what was written last leaves a `/` the literal's next `/`
+	/// would make `//`, the start of a host the literal did not write: a
+	/// value with no text, which leaves the place where it was, or a
+	/// joined URL that ends at a `/` that may begin `//`.
+	vacant: bool = false
+	/// How much of the text a joined URL wrote, the URL the rest goes on
+	/// from; none where there is none.
+	joined: i64 = 0
+	/// Where the path's segment being written begins.
+	segment: i64 = 0
+	/// Whether a value wrote any of that segment.
+	valued: bool = false
+	/// The first segment a value wrote any of that is `.` or `..`, which
+	/// steps to another resource, as written.
+	stepped: Option<String> = .None
 }
 
 /// Where in a URL a byte goes, read from the bytes before it.
@@ -145,8 +160,7 @@ extend Url {
 	/// no authority.
 	pub fn host(): Option<str> = {
 		val .Some((start, end)) = parts(self.text.toStr()).host else return .None
-		val host = self.text.toStr()[start..end]
-		return if host.startsWith("[") && host.endsWith("]") then host[1..host.len() - 1] else host
+		return unbracketed(self.text.toStr()[start..end])
 	}
 
 	/// What is before its host's `@`, which `std::http` refuses to send.
@@ -178,17 +192,77 @@ extend Url {
 	/// The text, as it is.
 	pub fn toStr(): str = self.text.toStr()
 
-	/// The bytes written so far, read for where the next goes.
+	/// The bytes written so far, read for where the next goes, and where
+	/// each of the path's segments begins and ends. Where a path begins,
+	/// after an empty value, a `/` would make `//` and begin a host the
+	/// literal did not write: the value is written `.`, the segment that
+	/// means none, as one with text would have been a segment.
 	var fn read(text: str) = {
-		for byte in text {
+		if self.vacant && text.startsWith("/") && self.place is .Slash | .AfterScheme {
+			self.segment = self.text.len()
+			self.text.push(".")
+			self.place = .Path
+		}
+		if !text.isEmpty() then
+			self.vacant = false
+
+		val start = self.text.len()
+		self.text.push(text)
+		for i in 0..text.len() {
+			val byte = text[i]
 			if self.escape > 0 then
 				self.escape -= 1
 			else if byte == b'%' then
 				self.escape = 2
-			else
-				self.place = self.place.after(byte)
+			else {
+				val was = self.place
+				if was is .Path && byte is b'/' | b'?' | b'#' then
+					self.endSegment(start + i)
+
+				self.place = was.after(byte)
+				if self.place is .Path && (byte == b'/' || was !is .Path) then
+					self.segment = if byte == b'/' then start + i + 1 else start + i
+			}
 		}
-		self.text.push(text)
+	}
+
+	/// The path's segment ends at `end`: kept where a value wrote any of
+	/// it and it is `.` or `..`.
+	var fn endSegment(end: i64) = {
+		if self.valued && self.stepped.isNone() {
+			val segment = self.text.toStr()[self.segment..end]
+			if isDotSegment(segment) then
+				self.stepped = String::of(segment)
+		}
+		self.valued = false
+	}
+
+	/// The first segment a value wrote any of that is `.` or `..`, the
+	/// one still being written among them.
+	fn steppedSegment(): Option<str> = {
+		if self.stepped is .Some(segment) then
+			return segment.toStr()
+
+		if !self.valued || self.place !is .Path then
+			return .None
+
+		val last = self.text.toStr()[self.segment..self.text.len()]
+		return if isDotSegment(last) then last else .None
+	}
+
+	/// Whether the next byte goes in the host or the port a joined URL
+	/// ended in, which the literal has written nothing to end since: no
+	/// `/` of its own `//`, and no `@`, `:`, `[` or `]` that begins another
+	/// part of the authority.
+	fn inJoinedAuthority(): bool = {
+		if self.joined == 0 || self.place !is .Host | .Bracket | .Port then
+			return false
+
+		for byte in self.text.toStr()[self.joined..self.text.len()] do
+			if byte is b'/' | b'@' | b':' | b'[' | b']' then
+				return false
+
+		return true
 	}
 
 	/// Its text from and to where `span` says, if it says.
@@ -315,7 +389,10 @@ extend Url: Template {
 	/// The URL's own text, as written.
 	var fn pushLiteral(text: str) = self.read(text)
 
-	/// A URL the rest goes on from, at the start, and nowhere else.
+	/// A URL the rest goes on from, at the start, and nowhere else. One
+	/// that ends at a `/` that may begin `//`, `/` or `https:/`, is as an
+	/// empty value there is, so that the literal's `/` after it begins no
+	/// host: the literal alone would have begun a path.
 	var fn pushBuilt(built: &Url, implicit at: Location) = {
 		if !self.text.isEmpty() then
 			panic(
@@ -326,13 +403,49 @@ extend Url: Template {
 		self.text.push(built.text.toStr())
 		self.place = built.place
 		self.escape = built.escape
+		self.vacant = built.vacant || built.place is .Slash
+		self.joined = built.text.len()
+		self.segment = built.segment
+		self.valued = built.valued
+		self.stepped = built.stepped.clone()
+	}
+}
+
+extend Url {
+	/// What a literal built; a panic where a value left it a URL whose
+	/// scheme needs a host with none, which a literal's own text never
+	/// reaches, since the compiler asks `refusal` of it, or made a segment
+	/// of its path `.` or `..`, which steps to another resource. No
+	/// encoding keeps such a segment from it, since a reader decodes
+	/// `%2E` to a `.` before it steps. A joined URL with no host is the
+	/// one the rest goes on from, as `Url::parse` read it, unless what
+	/// follows it stands where a reader would take a host from.
+	pub move fn finished(implicit at: Location): Url = {
+		if hostless(self.text.toStr()) is .Some(needing) &&
+			hostReach(self.text.toStr()) > self.joined {
+			if self.joined == 0 then
+				panic("a value left the host empty, which \(needing) needs", at:)
+
+			panic(
+				"the URL has no host, which \(needing) needs, and what follows the joined URL would be read as one",
+				at:,
+			)
+		}
+
+		if self.steppedSegment() is .Some(segment) then
+			panic("a value made the path's segment `\(segment)`, a step to another resource", at:)
+
+		return self
 	}
 }
 
 extend Url {
 	/// A hole's value, encoded as the part it stands in needs, so that it
-	/// is that part and no other; a panic where it would be the scheme, or
-	/// inside a `%` and its digits.
+	/// is that part and no other; a panic where it would be the scheme,
+	/// inside a `%` and its digits, or part of the host or the port a
+	/// joined URL ended in, since it would name another server. A path's
+	/// segment it makes `.` or `..` is refused at the literal's end, by
+	/// `finished`, where the segment is whole.
 	pub var fn pushValue<T: Text>(value: &T, implicit at: Location) = {
 		if self.escape > 0 then
 			panic("a hole inside a `%` and its two digits", at:)
@@ -342,8 +455,15 @@ extend Url {
 
 		var written = String()
 		value.appendTo(&var written)
+		if !written.isEmpty() && self.inJoinedAuthority() {
+			val part = if self.place is .Port then "port" else "host"
+			panic(
+				"a hole in the \(part) a joined URL ended in, where it would name another server",
+				at:,
+			)
+		}
 		val encoded = match self.place {
-			// A host keeps its own characters, and encodes the URL's.
+			// A host keeps what a name may hold, and encodes the rest.
 			.Host => encodeHost(written.toStr())
 			// An IPv6 address keeps its digits, `:` and `.`, and nothing else.
 			.Bracket => encodeExcept(
@@ -353,14 +473,29 @@ extend Url {
 			.Port => encodeExcept(written.toStr(), (byte) => byte.isDigit())
 			_ => encode(written.toStr())
 		}
-		// What is encoded leaves the place as it was.
-		self.text.push(encoded)
+		// A value moves the place on as any byte of the part would, as
+		// `refusal`'s stand-in does: after a leading `/`, a value is a path's
+		// first segment, and the `/` after it is the path's.
+		if encoded.isEmpty() then
+			self.vacant = true
+		else {
+			if self.place is .Slash | .AfterScheme then
+				self.segment = self.text.len()
+
+			if self.place is .Path | .Slash | .AfterScheme then
+				self.valued = true
+
+			self.text.push(encoded)
+			self.place = self.place.after(b'x')
+			self.vacant = false
+		}
 	}
 
 	/// What `Url` refuses in a literal, which the compiler asks of each
 	/// literal that builds one: a hole in the scheme or inside a `%`
 	/// escape, a `Url` joined anywhere but the start, and the literal's own
-	/// text where it is not a URL. After a `Url` joined at the start, where
+	/// text where it is not a URL, or is one of a scheme that needs a host
+	/// with none. After a `Url` joined at the start, where
 	/// the rest goes is the joined one's, known as the program runs, which
 	/// asks it then.
 	pub static fn refusal(pieces: &[str], joined: &[bool]): Option<Refusal> = {
@@ -399,20 +534,99 @@ extend Url {
 		// What follows a joined URL may be any part of one: only what
 		// holds anywhere is asked of it.
 		val result = if based then checkedBytes(text.toStr()) else checked(text.toStr())
-		val .Err(error) = result else return .None
-		val at = error.at()
-		for (i, (start, end)) in holes.indexed() do
-			if at >= start && at < end then
-				return .Hole(index: i, why: error.said())
+		if result is .Err(error) {
+			val at = error.at()
+			for (i, (start, end)) in holes.indexed() do
+				if at >= start && at < end then
+					return .Hole(index: i, why: error.said())
 
-		var piece = 0
-		for (i, start) in starts.indexed() do
-			if start <= at then
-				piece = i
+			return textRefusal(&starts, at, error.said())
+		}
+		if based then
+			return .None
 
-		return .Text(piece:, at: at - starts[piece], why: error.said())
+		val .Some(needing) = hostless(text.toStr()) else return .None
+		// Where the host is, or would be: after the `//`, or after the
+		// scheme's `:` where there is none. A value written in a host is a
+		// stand-in there, so an empty one is the literal's own text.
+		val spans = parts(text.toStr())
+		val at = match (spans.host, spans.scheme) {
+			(.Some((start, _)), _) => start
+			(.None, .Some((_, end))) => end + 1
+			(.None, .None) => 0
+		}
+		return textRefusal(&starts, at, "no host, which \(needing) needs")
 	}
 }
+
+/// A refusal of the literal's own text at `at`, a byte of the text with
+/// each hole's stand-in, said of the piece it is in.
+fn textRefusal(starts: &Vec<i64>, at: i64, why: str): Option<Refusal> = {
+	var piece = 0
+	for (i, start) in starts.indexed() do
+		if start <= at then
+			piece = i
+
+	return .Text(piece:, at: at - starts[piece], why:)
+}
+
+/// What needs a host that `text` has none of, or an empty one, said as
+/// it reads after "which": a scheme that names one, `http`, `https`, `ws`,
+/// `wss` or `ftp`, or a URL with no scheme that begins `//`, which takes
+/// the page's. A URL of one of them with no host is not one, and a reader
+/// may take what comes after its slashes as the host: against an `https`
+/// page, `///x` is a request to `x`. `file` names none, and other schemes
+/// say for themselves.
+fn hostless(text: str): Option<String> = {
+	val spans = parts(text)
+	val needing = match spans.scheme {
+		.Some((start, end)) => {
+			val scheme = text[start..end]
+			val lower = scheme.toAsciiLower()
+			if lower != "http" &&
+				lower != "https" &&
+				lower != "ws" &&
+				lower != "wss" &&
+				lower != "ftp" {
+				return .None
+			}
+
+			"`\(scheme)`"
+		}
+		.None => {
+			if !text.startsWith("//") then
+				return .None
+
+			"a URL that begins `//`"
+		}
+	}
+	return match spans.host {
+		.Some((start, end)) if !unbracketed(text[start..end]).isEmpty() => .None
+		_ => needing
+	}
+}
+
+/// Where a reader that takes a host from a URL with none, as a browser
+/// does of one of a scheme that names a host, stops reading it: past the
+/// slashes after the scheme's `:`, or after the start where there is no
+/// scheme, at the next `/`, `?` or `#`. A browser takes `\` for `/`.
+fn hostReach(text: str): i64 = {
+	var at = match parts(text).scheme {
+		.Some((_, end)) => end + 1
+		.None => 0
+	}
+	while at < text.len() && text[at] is b'/' | b'\\' do
+		at += 1
+
+	while at < text.len() && text[at] !is b'/' | b'\\' | b'?' | b'#' do
+		at += 1
+
+	return at
+}
+
+/// A host without an IPv6 address's brackets.
+fn unbracketed(host: str): str =
+	if host.startsWith("[") && host.endsWith("]") then host[1..host.len() - 1] else host
 
 /// What holds of every byte of a URL, whatever part it is in: no space,
 /// and a `%` before two hexadecimal digits.
@@ -428,10 +642,12 @@ fn checkedBytes(text: str): Result<void, UrlError> = {
 	}
 }
 
-/// A host's value: its own characters as they are, and what would end it,
-/// a space, and every byte beyond ASCII, encoded.
+/// A host's value: what a name may hold as it is, RFC 3986's unreserved
+/// characters and its sub-delimiters, and every other byte encoded. A `\`
+/// above all, which a browser reads as `/` and so as the end of the host.
 fn encodeHost(text: str): String = encodeExcept(text, (byte) =>
-	byte > b' ' && byte < 0x7F && byte !is b'/' | b'?' | b'#' | b'@' | b':' | b'[' | b']' | b'%')
+	isUnreserved(byte) ||
+		byte is b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=')
 
 /// `text` with every byte `kept` does not keep as `%` and two digits.
 fn encodeExcept(text: str, kept: &(byte: u8) => bool): String = {
@@ -499,6 +715,12 @@ pub fn decode(text: str): Result<String, UrlError> = {
 		at += 3
 	}
 	return out
+}
+
+/// Whether a path's segment is `.` or `..`, as a reader decodes it.
+fn isDotSegment(segment: str): bool = match decode(segment) {
+	.Ok(decoded) => decoded == "." || decoded == ".."
+	.Err(_) => false
 }
 
 /// Whether `byte` stands in any part of a URL as it is.

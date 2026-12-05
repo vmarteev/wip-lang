@@ -26,6 +26,9 @@ pub enum Emit {
 	LlvmIr
 	/// The same, as LLVM's bitcode.
 	LlvmBc
+	/// Both, from one build: each part as text and as bitcode, named by the
+	/// output with `.ll` and `.bc` in place of its extension.
+	LlvmBoth
 	/// The program's objects, which a linker on another machine links: a
 	/// directory of them, with what the link takes beside them in
 	/// `link.txt`, an object or a library a line. A Windows program is built so from
@@ -35,7 +38,7 @@ pub enum Emit {
 
 extend Emit {
 	/// Whether what is written needs a `main` — a library does not.
-	pub fn isProgram(): bool = self is .Program | .LlvmIr | .LlvmBc | .Objects
+	pub fn isProgram(): bool = self is .Program | .LlvmIr | .LlvmBc | .LlvmBoth | .Objects
 
 	/// What the flag's value is written as, for a message.
 	pub fn text(): str = match self {
@@ -44,6 +47,7 @@ extend Emit {
 		.Dynamic => "dynamic"
 		.LlvmIr => "llvm-ir"
 		.LlvmBc => "llvm-bc"
+		.LlvmBoth => "llvm-ir,llvm-bc"
 		.Objects => "objects"
 	}
 
@@ -54,6 +58,7 @@ extend Emit {
 		"dynamic" => .Dynamic
 		"llvm-ir" => .LlvmIr
 		"llvm-bc" => .LlvmBc
+		"llvm-ir,llvm-bc" | "llvm-bc,llvm-ir" => .LlvmBoth
 		"objects" => .Objects
 		_ => .None
 	}
@@ -110,6 +115,16 @@ pub struct BuildOptions {
 	pub var targetFlags: Vec<String> = Vec()
 	/// What checks the program's memory as it runs, where a build asks.
 	pub var sanitize: Option<Sanitizer> = .None
+	/// Whether the debug information is gathered where a debugger finds it: a
+	/// `.dSYM` beside a Mac's program, and a release build's `.debug` file
+	/// elsewhere. A program `wip run` or `wip test` builds is run once and
+	/// thrown away, and a panic's trace is read from its own table, so it
+	/// needs none, but where a sanitizer reports, whose lines come from it.
+	pub var gathersDebugInfo: bool = true
+	/// The `clang` that compiles the IR, where the command found it before
+	/// loading the program, so that it is asked once; found by the build
+	/// where nothing did.
+	pub var clang: Option<FoundClang> = .None
 }
 
 /// A sanitizer `clang` builds a program with: AddressSanitizer, which faults
@@ -168,7 +183,8 @@ pub enum BuildError {
 
 /// Compiles a loaded program as `options` say, to `output`, and answers the
 /// warnings. What the build writes on the way is named by `unique`, which
-/// the process shares with whatever else names a file.
+/// the process shares with whatever else names a file; where it wrote to the
+/// cache, it trims it, at most once an hour.
 pub fn buildLoaded(
 	loaded: &var Loaded,
 	output: str,
@@ -176,6 +192,7 @@ pub fn buildLoaded(
 	unique: &Unique,
 	timings: &var Timings,
 ): Result<Vec<Diagnostic>, BuildError> = {
+	val limit = limitOfCache()?
 	val checked = checkLoaded(&var loaded, &var timings)
 	var program = checked.program
 	val diagnostics = checked.diagnostics
@@ -193,16 +210,45 @@ pub fn buildLoaded(
 			.Err(diagnostic) => return .Err(.Diagnostics([diagnostic]))
 		}
 	}
-	match writeBinary(&loaded, &program, main, output, &options, &unique, &var timings) {
+	match writeBinary(&loaded, &program, main, output, &options, limit, &unique, &var timings) {
 		.Ok(..) => {}
 		.Err(error) => return .Err(error)
 	}
 	return diagnostics
 }
 
+/// What the cache is kept to, read before a build checks anything, so that
+/// a limit no build can read is said by every build, a test runner's too,
+/// before anything is built.
+fn limitOfCache(): Result<Option<i64>, BuildError> = match cacheLimit() {
+	.Ok(limit) => limit
+	.Err(message) => .Err(.Link(message))
+}
+
 /// Compiles a checked program that starts at `entry` and links it, writing
-/// the declarations of what a library exports where one was asked for.
+/// the declarations of what a library exports where one was asked for:
+/// what every build does, a program's and a test runner's. One that wrote
+/// to the cache then trims it to `limit`, at most once an hour, once the
+/// program is written and before it is run.
 fn writeBinary(
+	loaded: &Loaded,
+	program: &Program,
+	entry: Option<llvm::Entry>,
+	output: str,
+	options: &BuildOptions,
+	limit: Option<i64>,
+	unique: &Unique,
+	timings: &var Timings,
+): Result<void, BuildError> = {
+	writeProgram(&loaded, &program, entry, output, &options, &unique, &var timings)?
+	if unique.keptAny() then
+		trimHourly(cacheDir(), limit)
+
+	return
+}
+
+/// Compiles and links what `writeBinary` builds.
+fn writeProgram(
 	loaded: &Loaded,
 	program: &Program,
 	entry: Option<llvm::Entry>,
@@ -221,8 +267,11 @@ fn writeBinary(
 	val sources = &loaded.sources
 	// The `clang` that compiles the IR says how it marks a local's life;
 	// IR asked for is written for it too, where there is one.
-	val clang = findClang(&unique)
-	val lifetimes = lifetimesOf(&clang)
+	val clang: Result<FoundClang, String> = match options.clang {
+		.Some(found) => found.clone()
+		.None => findClang(&unique)
+	}
+	val lifetimes = lifetimesOf(&clang, &unique)
 	var started = Instant::now()
 	var ir = llvm::compile(
 		&program,
@@ -240,16 +289,28 @@ fn writeBinary(
 		ir.dropDebugInfo()
 
 	timings.record("codegen", started)
-	if options.emit is .LlvmIr | .LlvmBc {
+	if options.emit is .LlvmIr | .LlvmBc | .LlvmBoth {
+		val (text, bitcode) = match options.emit {
+			.LlvmBoth => {
+				val stem = withoutIrExtension(output)
+				(Option::Some("\(stem).ll"), Option::Some("\(stem).bc"))
+			}
+			.LlvmBc => (.None, Option::Some(output))
+			_ => (Option::Some(output), .None)
+		}
 		for (index, module) in ir.modules.indexed() {
-			val path = partPath(output, index)
+			if text is .Some(first) {
+				val path = partPath(&first, index)
+				if fs::writeFile(path, module.text()) is .Err(error) then
+					return .Err(.Link("cannot write `\(path)`: \(error)"))
+			}
 			// Bitcode is bytes, which a `str` holds as any others.
-			val written = if options.emit == Emit::LlvmBc {
+			if bitcode is .Some(first) {
+				val path = partPath(&first, index)
 				val bytes = llvm::bitcode(&module)
-				fs::writeFile(path, str::fromBytes(&bytes.items()))
-			} else fs::writeFile(path, module.text())
-			if written is .Err(error) then
-				return .Err(.Link("cannot write `\(path)`: \(error)"))
+				if fs::writeFile(path, str::fromBytes(&bytes.items())) is .Err(error) then
+					return .Err(.Link("cannot write `\(path)`: \(error)"))
+			}
 		}
 		return
 	}
@@ -314,6 +375,7 @@ fn linkProgram(
 		target: &options.target,
 		targetFlags: &options.targetFlags,
 		sanitized: options.sanitize.isSome(),
+		gathersDebugInfo: options.gathersDebugInfo || options.sanitize.isSome(),
 	)
 	if options.emit == Emit::Objects then
 		return writeObjects(&objects, &linking, output)
@@ -459,7 +521,8 @@ val WINDOWS_MANIFEST: str = """
 /// ones whose name, as the runner prints it — `board::placesABall` — holds
 /// it. The count is how many tests the runner holds. What `options` say of
 /// what is written and where its declarations go is not asked: tests are a
-/// program of their own, with no header to write.
+/// program of their own, with no header to write. It is built as any
+/// program is, the cache's limit read first and the cache trimmed after.
 pub fn buildTests(
 	loaded: &var Loaded,
 	output: str,
@@ -469,6 +532,7 @@ pub fn buildTests(
 	timings: &var Timings,
 ): Result<(Vec<Diagnostic>, i64), BuildError> = {
 	val profile = options.profile
+	val limit = limitOfCache()?
 	val checked = checkLoaded(&var loaded, &var timings)
 	var program = checked.program
 	val diagnostics = checked.diagnostics
@@ -489,17 +553,22 @@ pub fn buildTests(
 	}]
 	val count = tests.len()
 	val written = BuildOptions(
-		search: options.search.clone(),
 		emit: if options.emit == Emit::Objects then Emit::Objects else Emit::Program,
 		header: .None,
-		profile: move profile,
-		cpu: options.cpu,
-		target: options.target,
-		targetFlags: options.targetFlags.clone(),
-		sanitize: options.sanitize,
+		..options.clone(),
 	)
-	writeBinary(&loaded, &program, .Tests(tests), output, &written, &unique, &var timings)?
+	writeBinary(&loaded, &program, .Tests(tests), output, &written, limit, &unique, &var timings)?
 	return (diagnostics, count)
+}
+
+/// `output` without the `.ll` or `.bc` it ends with, if it ends with one:
+/// what both kinds of IR are named by, each with its own after it.
+fn withoutIrExtension(output: str): str = {
+	for extension in [".ll", ".bc"] do
+		if output.endsWith(extension) then
+			return output[0..output.len() - extension.len()]
+
+	return output
 }
 
 /// Where the part `index` of a debug build's IR is written: the first at
@@ -509,22 +578,12 @@ fn partPath(output: str, index: i64): String = {
 	if index == 0 then
 		return output
 
-	var slash: Option<i64> = .None
-	for i in 0..output.len() do
-		if output[i] == b'/' then
-			slash = i
-
-	val (dir, name) = match slash {
-		.Some(at) => (output[0..at + 1], output[at + 1..output.len()])
-		.None => ("", output)
-	}
-	var dot: Option<i64> = .None
-	for i in 1..name.len() do
-		if name[i] == b'.' then
-			dot = i
-
-	return match dot {
-		.Some(at) => "\(dir)\(name[0..at]).\(index).\(name[at + 1..name.len()])"
+	// The directory as it was written, its separator kept: `/`, or on
+	// Windows `\` as well.
+	val name = path::name(output)
+	val dir = if output.endsWith(name) then output[0..output.len() - name.len()] else ""
+	return match path::extension(name) {
+		.Some(extension) => "\(dir)\(path::stem(name)).\(index).\(extension)"
 		.None => "\(dir)\(name).\(index)"
 	}
 }
@@ -593,7 +652,13 @@ fn cSources(
 
 		c.prefix = prefixOf(&program, &dirs, module)
 		c.defines = definesOf(&program, module)
-		files.push(c)
+		// A file found beside the module's own is compiled once: `@source`
+		// naming it says what it is written in.
+		val same = path::clean(&c.source)
+		match files.indexWhere((f) => path::clean(f.source) == same) {
+			.Some(at) => files[at] = c
+			.None => files.push(c)
+		}
 	}
 	return files
 }
@@ -742,6 +807,8 @@ view struct Linking {
 	/// Whether it is built with a sanitizer, whose `clang` compiles its C and
 	/// links it.
 	sanitized: bool
+	/// Whether its debug information is gathered for a debugger.
+	gathersDebugInfo: bool
 }
 
 /// The C the compiler writes for the calls it cannot make itself: the ones
@@ -753,10 +820,11 @@ fn shims(program: &Program, interner: &Interner, target: &Target): Option<String
 
 /// The rules C calls by on `target`: Apple's arm64 packs what goes on the
 /// stack, as Linux's does not; Windows on Arm64 passes a struct as AAPCS64
-/// does, its variadic calls aside, which LLVM lays out for the target; and
-/// Windows on x86-64 by Microsoft's own rules, not System V's.
+/// does, its variadic calls and what aligns a struct aside, which LLVM lays
+/// out for the target; and Windows on x86-64 by Microsoft's own rules, not
+/// System V's.
 fn abiOf(target: &Target): Option<mir::Arch> = match (target.os, target.arch) {
-	(.Windows, .Arm64) => .Arm64
+	(.Windows, .Arm64) => .WindowsArm64
 	(.Windows, .X86_64) => .WindowsX64
 	(_, .X86_64) => .X86_64
 	(_, .Arm64) => .Some(if target.isApple() then .AppleArm64 else .Arm64)
@@ -785,19 +853,22 @@ fn link(
 
 	// The C the compiler wrote for the calls C has to make is kept where its
 	// path depends only on what it says, so it compiles once. A person can
-	// read it there if a call ever goes wrong. The runtime is Wip, in the
-	// prelude: a program that brings no C and needs no wrapper compiles no C.
+	// read it there if a call ever goes wrong. The build compiles its own
+	// copy. The runtime is Wip, in the prelude: a program that brings no C
+	// and needs no wrapper compiles no C.
 	val cache = cacheDir()
 	var files: Vec<CFile> = [
 		for file in linking.cFiles do
 			yield file.clone()
 	]
 	if linking.shims is .Some(source) {
-		val generated = match generated(cache, [("wip_shims.c", source)], &unique) {
+		val (kept, mine) = match generated(cache, dir.path, [("wip_shims.c", source)], &unique) {
 			.Ok(generated) => generated
 			.Err(message) => return .Err(.Link(message))
 		}
-		files.push(CFile::c(path::join(generated, "wip_shims.c")))
+		var shims = CFile::c(path::join(mine, "wip_shims.c"))
+		shims.kept = path::join(kept, "wip_shims.c")
+		files.push(shims)
 	}
 
 	// The modules' directories first, then the command line's, so a module's
@@ -823,6 +894,7 @@ fn link(
 		&files,
 		&includes,
 		cache,
+		dir.path,
 		positionIndependent,
 		linking.profile.optimizes(),
 		linking.cpu,
@@ -847,6 +919,13 @@ fn link(
 		return run(windowsArchiver(), strs(&args))
 	}
 	if linking.emit == Emit::Static {
+		// `ar` adds to an archive that is there, and keeps what it had: the
+		// objects of an earlier build, of C since changed or removed, would
+		// stay in it, and a program linked against it could take theirs.
+		match fs::removeFile(output) {
+			.Ok(_) | .Err(.NotFound) => {}
+			.Err(error) => return .Err(.Link("cannot replace `\(output)`: \(error)"))
+		}
 		var args: Vec<String> = Vec()
 		args.push("rcs")
 		args.push(output)
@@ -915,7 +994,10 @@ fn link(
 	// is gathered beside it first, as `clang -g` does. What the linker left
 	// in the program, naming the objects, is then of no use, and is taken
 	// out, as Xcode does for a release: the debugger finds the `.dSYM` by the
-	// program's UUID.
+	// program's UUID. A program nothing debugs is left as the linker wrote it.
+	if !linking.gathersDebugInfo then
+		return
+
 	if linking.target.isApple() {
 		val symbols = "\(output).dSYM"
 		run("dsymutil", [output, "-o", symbols.toStr()])?

@@ -36,8 +36,28 @@ pub fn area(square: Square): i64 = square.side * square.side
 ```
 
 A module below another is named through it: `geometry::shapes`. Modules
-may not import each other in a circle, and the compiler says where the
-circle is.
+may import each other in a circle, directly or through others, as the
+files of one module see each other, since a program is checked and
+compiled whole; each still names what it uses by an import, and keeps to
+itself what it does not `pub`:
+
+```wip,run
+import even
+
+fn main() = {
+    assert(even::isEven(10) && !even::isEven(7))
+}
+
+// file: even/even.wip
+import odd
+
+pub fn isEven(n: i64): bool = if n == 0 then true else odd::isOdd(n - 1)
+
+// file: odd/odd.wip
+import even
+
+pub fn isOdd(n: i64): bool = if n == 0 then false else even::isEven(n - 1)
+```
 
 ## A file may be for one target
 
@@ -177,8 +197,7 @@ pub struct Counter {
 
 `pub` on a field exports the *reading* of it. A module that wants everyone
 to be able to write one says `pub var`, and a field with only `pub` is
-written by the module that declares it — including where another module
-builds the value from a literal:
+written by the module that declares it:
 
 ```wip,error=E0210
 import counter::{Counter}
@@ -199,9 +218,76 @@ extend Counter {
 }
 ```
 
+A struct whose every field another module sees is built there by a literal,
+and copied with fields changed, `pub` or `pub var`: it hides nothing that
+its fields must agree with. What may be done to the value once it is made
+is what `pub` and `pub var` say:
+
+```wip,run
+import shapes::{Rect}
+
+fn main() = {
+    val rect = Rect(width: 3, height: 2)
+    val moved = Rect(x: 5, ..rect)
+    assert(moved.x == 5 && moved.width == 3)
+}
+
+// file: shapes/shapes.wip
+pub struct Rect {
+    pub x: f64 = 0
+    pub y: f64 = 0
+    pub width: f64
+    pub height: f64
+}
+```
+
 A `pub` type with private fields is made by the module that declares it and
 used by everyone else through its methods, which is how the standard
-library's `Vec`, `Map` and `String` are written.
+library's `Vec`, `Map` and `String` are written; a literal of it elsewhere
+is refused (E0210). A type whose fields must agree with each other — a
+range whose start is not past its end — keeps them private, so that it is
+built, and changed, where the promise is kept.
+
+Between a module's own and everyone's is a package's: an item, a method or
+a field that says `package` is seen by every module of its package, and by
+no other package's. A program's modules are one package, and so are those
+of a package with a `package.wip`. A field reads at one level and writes at
+one, as `pub` and `pub var` say, and `pub package var` is read by everyone
+and written by its package:
+
+| Written | Read by | Written by |
+|---|---|---|
+| nothing | its module | its module |
+| `package` | its package | its module |
+| `package var` | its package | its package |
+| `pub` | everyone | its module |
+| `pub package var` | everyone | its package |
+| `pub var` | everyone | everyone |
+
+```wip,run
+import shapes::{Rect, area}
+
+fn main() = {
+    var rect = Rect(width: 3, height: 2)
+    // `pub package var`: this package writes it.
+    rect.width = 4
+    assert(area(&rect) == 8 && rect.drawn == 0)
+}
+
+// file: shapes/shapes.wip
+pub struct Rect {
+    pub package var width: i64
+    pub height: i64
+    package drawn: i64 = 0
+}
+
+package fn area(rect: &Rect): i64 = rect.width * rect.height
+```
+
+`package` is a word only where an item, a method or a field begins, so a
+program may still name something `package`, and `package::NAME` is what it
+was. A test file's names are its tests' (page 12), and `package` there is
+refused, since `pub` is what shares one among them.
 
 A private field is often named as the method that reads it. In its module,
 `self.count` is the field; everywhere, `c.count()` is the method. Another
@@ -250,6 +336,7 @@ fn main() = {
     assert(render::frame(4) == 40)
     // `package::` in `engine`'s code means `engine`.
     assert(engine::version() == "0.3.0")
+    assert(engine::frames() == 10 && render::named() == "render 0.3.0")
     io::println("\(package::NAME) \(package::VERSION)")
 }
 
@@ -263,15 +350,22 @@ package game
 package engine
 
 // file: libs/engine/engine.wip
+import engine::render
+
 pub fn version(): str = package::VERSION
 
+pub fn frames(): i64 = render::frame(1)
+
 // file: libs/engine/render/render.wip
-import internal::pool
+import engine::{version}
+import pool
 
 pub fn frame(n: i64): i64 = n * pool::size()
 
-// file: libs/engine/internal/pool/pool.wip
-pub fn size(): i64 = 10
+pub fn named(): String = "render \(version())"
+
+// file: libs/engine/pool/pool.wip
+package fn size(): i64 = 10
 ```
 
 - **`package.wip`** is annotations and `package NAME`, and nothing else.
@@ -280,10 +374,17 @@ pub fn size(): i64 = 10
   dependency's own `package.wip` must give it that name.
 - **A dependency's name begins a path,** as `std` does: `import
   engine::render`. A package's own modules are named from its root, as
-  every program's are.
-- **`internal/`:** a module under a directory named `internal` is its
-  package's own. `engine`'s modules import `internal::pool`; no other
-  package may.
+  every program's are, and by the package's own name before that, as a
+  dependent writes them: in `engine`'s code `engine::render` is its
+  `render`, and `engine` its root, so that a module below the root
+  imports what the root declares, `import engine::{version}`, while the
+  root imports it. A module directory named like its package would make
+  that name mean two things, and the import is refused, with the fix:
+  rename the directory. Packages may not depend on each other in a
+  circle, as modules may import each other.
+- **`package`:** what a package keeps to itself says `package`.
+  `engine`'s modules call `pool::size()`; another package's are refused,
+  "`size` is package `engine`'s own".
 - **`package::NAME` and `package::VERSION`** are constants of the package
   the code is written in, known when it is compiled.
 - **`@files("levels", "help.txt")`** names the files and directories,
@@ -332,6 +433,12 @@ the tuple structs; the interfaces `Eq`, `Ord`, `Hash`, `Text`, `Clone`,
 and `One`, and `Encode`, `Decode`, `Encoder` and `Decoder`; the functions
 `destroy`, `cloneOf`, `unbox` and `madeBy`; and `assert` and `panic` as
 forms of the language.
+
+Those are what the prelude exports, `pub`. What it keeps to itself, the
+helpers its own code calls, is in no program's scope, as any module's
+private items are not, so a program may declare a name of its own that
+the prelude also uses inside, and the prelude may change its helpers
+without breaking a program.
 
 The prelude is the outermost scope, read only for a name found nowhere
 nearer: a name a module declares, or imports, is the module's own, of
@@ -388,7 +495,8 @@ fn main() = {
 ```
 
 A constant may be a table: an array, a struct or tuple, or a variant, of
-constants, to any depth. It cannot own memory. The
+constants, to any depth. Written so, it cannot own memory; one the
+compiler builds by running code may, below. The
 program keeps a table once, in memory nothing writes, and a use of it
 reads it where it lies, so a large table costs nothing to use. Every
 element is worked out while the program is compiled, so a table holds at
@@ -489,10 +597,59 @@ fn main() = {
 ```
 
 What it computes is what a constant may hold: numbers, `bool`, `char`,
-`str`, and tables of them, not what owns memory, and not a slice, which
-would point into memory the compiler used while it ran; a list is kept only
+`str`, tables of them, and what owns memory. Not a slice, which would
+point into memory the compiler used while it ran; a list is kept only
 where it is written. Such a constant is not known while types are checked,
 so it cannot be an array's length.
+
+A `@comptime` constant that owns memory, a `Vec`, a `String`, a `Map`, an
+`own` and what is made of them, is kept as its code built it, once, in
+memory nothing writes or frees, and a use of it is that place, read
+through a `&`: it is read, walked, searched and lent, and `.clone()` makes
+a value of its own to change. So a file embedded and parsed while the
+program is compiled is what the program uses, with no second parse when
+it runs. Moving one out is refused (E0405), and so is writing one (E0412).
+What it may not hold is what points where only the compiler's run knew,
+or is changed through a `&`: a pointer, a function value, a `dyn`, an
+`Atomic`, and so a `Shared`, a lock or a channel (E0423, at the constant):
+
+```wip,run
+import std::collections::{Map}
+
+@comptime
+val WORDS: Vec<String> = ["red", "green", "blue"].copies()
+    .map(String::of)
+    .toVec()
+
+@comptime
+val LENGTHS: Map<String, i64> = lengths()
+
+fn lengths(): Map<String, i64> = {
+    var made: Map<String, i64> = Map()
+    for word in WORDS do
+        made.put(word.clone(), word.len())
+
+    return made
+}
+
+fn main() = {
+    assert(WORDS.len() == 3 && WORDS[1] == "green")
+    val key = "blue".toString()
+    assert(LENGTHS.get(&key) == .Some(&4))
+    var mine = WORDS.clone()
+    mine.push("cyan".toString())
+    assert(mine.len() == 4 && WORDS.len() == 3)
+}
+```
+
+```wip,error=E0405
+@comptime
+val WORDS: Vec<String> = ["red"].copies().map(String::of).toVec()
+
+fn main() = {
+    val taken = WORDS
+}
+```
 
 A constant may belong to a type: a `val` written among the type's
 members — in its body, beside its fields and methods, or in an `extend`

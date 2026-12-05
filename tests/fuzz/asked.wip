@@ -13,7 +13,7 @@ import std::json
 import std::json::{Json}
 import std::path
 import std::process::{Command, Connected}
-import std::time::{Duration}
+import std::time::{Duration, Instant, sleep}
 
 /// How long an answer is waited for before the server counts as hung.
 val PATIENCE: i64 = 30
@@ -36,8 +36,16 @@ extend Server {
 		}
 		server.output().setTimeout(Duration::seconds(PATIENCE))
 		var started = Server(server:, next: 1)
-		started.asked("initialize", "{\"capabilities\":{}}")?
-		started.notify("initialized", "{}")?
+		// One that does not answer is ended, as one that hangs would not end
+		// of itself, and dropping it waits for it to end.
+		if started.asked("initialize", "{\"capabilities\":{}}") is .Err(why) {
+			started.server.kill()
+			return .Err(why)
+		}
+		if started.notify("initialized", "{}") is .Err(why) {
+			started.server.kill()
+			return .Err(why)
+		}
 		return started
 	}
 
@@ -103,12 +111,26 @@ extend Server {
 		}
 	}
 
-	/// Told to end, as an editor ends it; what it does then is not asked.
-	move fn ended() = {
+	/// Told to end, as an editor ends it: why it did not, where it did not
+	/// answer `shutdown` or did not end in `PATIENCE` seconds after `exit`.
+	/// How it ended is not asked. One that did not end is ended.
+	move fn ended(): Option<String> = {
 		var server = self
-		server.asked("shutdown", "null")
+		if server.asked("shutdown", "null") is .Err(why) {
+			server.server.kill()
+			return "asked to shut down: \(why)"
+		}
 		server.notify("exit", "null")
-		server.server.wait()
+		server.server.closeInput()
+		val start = Instant::now()
+		while start.elapsed() < Duration::seconds(PATIENCE) {
+			if server.server.tryWait().isSome() then
+				return .None
+
+			sleep(Duration::millis(20))
+		}
+		server.server.kill()
+		return "the server has not answered in \(PATIENCE) seconds: told to exit, it did not end"
 	}
 }
 
@@ -163,8 +185,9 @@ fn askedAll(
 ): Option<String> = {
 	for (method, params) in requests {
 		asked.push("\(method) \(params)")
+		// `didOpen` and `didClose` are notifications, which nothing answers.
 		val sent =
-			if method == "textDocument/didOpen" then server.notify(method, params)
+			if method.startsWith("textDocument/did") then server.notify(method, params)
 			else server.asked(method, params)
 		if sent is .Err(why) then
 			return why.clone()
@@ -211,10 +234,7 @@ fn askedAbout(
 
 		var asked: Vec<String> = Vec()
 		if askedAll(&var server, &requests, &var asked) is .Some(why) {
-			val kind =
-				if why.contains("has not answered") then "the language server hangs"
-				else "the language server ends"
-			faults.push((index, kind, "\(why)\n\nasked, in order:\n\(asked.join("\n"))"))
+			faults.push((index, kindOf(why), "\(why)\n\nasked, in order:\n\(asked.join("\n"))"))
 			// Ended, as one that hangs would not end of itself, and another in
 			// its place.
 			server.server.kill()
@@ -227,8 +247,32 @@ fn askedAbout(
 			}
 			continue
 		}
-		server.notify("textDocument/didClose", "{\"textDocument\":{\"uri\":\(quotedJson(uri))}}")
+		// A notification is written whether or not the server lives on: a
+		// request after it, answered, says it did, so that what the close
+		// does is this program's and not the next one's.
+		val closed: Vec<(str, String)> = [
+			("textDocument/didClose", "{\"textDocument\":{\"uri\":\(quotedJson(uri))}}"),
+			("textDocument/documentSymbol", "{\"textDocument\":{\"uri\":\(quotedJson(uri))}}"),
+		]
+		if askedAll(&var server, &closed, &var asked) is .Some(why) {
+			faults.push((index, kindOf(why), "\(why)\n\nasked, in order:\n\(asked.join("\n"))"))
+			server.server.kill()
+			server = match Server::started(wip) {
+				.Ok(started) => started
+				.Err(why) => {
+					faults.push((index, "the language server does not start", why))
+					return faults
+				}
+			}
+		}
 	}
-	server.ended()
+	if server.ended() is .Some(why) then
+		faults.push((indices[indices.len() - 1], kindOf(why), why))
+
 	return faults
 }
+
+/// The kind of a server's failure, by why it failed: it hung, or it ended.
+fn kindOf(why: str): str =
+	if why.contains("has not answered") then "the language server hangs"
+	else "the language server ends"

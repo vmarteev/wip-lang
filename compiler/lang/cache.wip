@@ -1,0 +1,411 @@
+// The cache: where it is, what the compiler keeps in it, which compiler a
+// build is, where what it keeps depends on that, and how it is kept to a
+// size.
+//
+// A file read from the cache is marked used, its time of change set to now
+// where it is more than an hour old. A build that wrote to the cache trims
+// it, at most once an hour: it removes what no build used for a week, then,
+// while what is left is larger than the limit, what was used longest ago.
+// A file that is gone is not there, and is made again; and what a build
+// hands another program by its path — an object to the linker, C to the C
+// compiler, a tool to run — it first makes its own, another name of the
+// file in a directory of the build's (`hold`), which a trim's removing the
+// cache's name leaves. So a trim at the same time as a build, the hourly
+// one or `wip cache trim`, costs that build time and never its result.
+
+import std::collections::{Set}
+import std::fs
+import std::io
+import std::path
+import std::process
+import std::time
+
+/// Where the cache is: `$WIP_CACHE_DIR`, or the platform's cache directory.
+pub fn cacheDir(): String = {
+	if io::env("WIP_CACHE_DIR") is .Some(dir) && !dir.isEmpty() then
+		return dir
+
+	// Windows keeps what each user's programs cache in their local
+	// application data.
+	if TARGET_OS == "windows" && io::env("LOCALAPPDATA") is .Some(dir) && !dir.isEmpty() then
+		return path::join(dir, "wip")
+
+	val home = io::env("HOME")
+	if TARGET_OS == "macos" && home is .Some(home) then
+		return path::join(home, "Library/Caches/wip")
+
+	if io::env("XDG_CACHE_HOME") is .Some(dir) && !dir.isEmpty() then
+		return path::join(dir, "wip")
+
+	return match home {
+		.Some(home) => path::join(home, ".cache/wip")
+		.None => path::join(fs::temporaryRoot(), "wip-cache")
+	}
+}
+
+/// What the cache holds, each a directory of its own in it: what each
+/// compiler that used it hashed to (`compilers`), the C the compiler writes
+/// (`generated`), the objects compiled from C (`objects`) and by LLVM
+/// (`llvm`), and the tools written in Wip that `wip` builds (`tools`); and
+/// the standard library that versions which carried it inside themselves
+/// wrote out for a debugger and an editor to read (`std`), which `wip
+/// cache clean` removes too.
+pub val CACHED: [str; 6] = ["compilers", "generated", "llvm", "objects", "std", "tools"]
+
+/// Empties the cache of what the compiler keeps there, and of nothing else,
+/// since `WIP_CACHE_DIR` may name a directory that holds more: how many
+/// bytes it held. A build that runs meanwhile writes what it compiles
+/// again.
+pub fn cleanCache(): Result<i64, String> = {
+	val cache = cacheDir()
+	var freed = 0
+	for part in CACHED {
+		val dir = path::join(cache, part)
+		if !isDirectory(dir) then
+			continue
+
+		freed += sizeOf(dir)
+		if fs::removeAll(dir) is .Err(error) then
+			return .Err("cannot remove `\(dir)`: \(error)")
+	}
+	fs::removeFile(path::join(cache, TRIMMED))
+	return freed
+}
+
+/// How many bytes the directories the compiler writes in `cache` hold.
+pub fn cacheSize(cache: str): i64 = {
+	var size = 0
+	for part in CACHED do
+		size += sizeOf(path::join(cache, part))
+
+	return size
+}
+
+/// An hour, in seconds: how often a file read is marked used, and how often
+/// a build trims the cache.
+val HOUR = 3600
+
+/// How long what no build used is kept, in seconds: a week.
+val WEEK = 7 * 24 * HOUR
+
+/// The file in the cache whose time is when it was last trimmed.
+val TRIMMED = "trimmed"
+
+/// How large the cache is kept where `WIP_CACHE_SIZE` does not say: 10 GB.
+val DEFAULT_LIMIT: i64 = 10_000_000_000
+
+/// Marks a file read from the cache as used: its time of change set to now
+/// where it is more than an hour old, so that a cache used all day writes
+/// each mark once an hour at most. The time a file was read is not asked:
+/// many systems do not keep it.
+pub fn markUsed(path: str) = {
+	val .Ok(meta) = fs::meta(path) else return
+	val now = time::now()
+	if now - meta.modified >= HOUR then
+		fs::setModified(path, now, 0)
+}
+
+/// Makes the file at `file`, in the cache, the build's own at `at`, in a
+/// directory of the build's: another name of the same file, which costs
+/// nothing and which a trim's removing `file` leaves, or where the file
+/// system makes none, as across two, a copy. Whether it did: a file that is
+/// gone, which a trim may have removed the moment after it was found, is
+/// not there, and is made again.
+pub fn hold(file: str, at: str): bool = {
+	if fs::makeHardLink(file, at).isOk() then
+		return true
+
+	// A copy is read from the file it opened, which a trim's removing the
+	// name leaves; one that ends early is not used.
+	if fs::copy(file, at).isOk() then
+		return true
+
+	fs::removeFile(at)
+	return false
+}
+
+/// Keeps the file at `file`, the build's own, in the cache at `kept`, whole
+/// or not at all: put beside it under a name of its own, as `hold` does,
+/// and renamed into place. Whether it was.
+pub fn keepFile(file: str, kept: str, unique: &Unique): bool = {
+	if fs::makeDirs(path::parent(kept)).isErr() then
+		return false
+
+	val partial = "\(kept).\(unique.next()).partial"
+	if !hold(file, partial) then
+		return false
+
+	if fs::rename(partial, kept).isErr() {
+		fs::removeFile(partial)
+		return false
+	}
+	unique.keep()
+	return true
+}
+
+/// How large the cache is kept: 10 GB, or what `WIP_CACHE_SIZE` says, and
+/// nothing where it says `none`, which keeps whatever was used in a week.
+pub fn cacheLimit(): Result<Option<i64>, String> = {
+	val said = io::env("WIP_CACHE_SIZE").unwrapOr(String())
+	return if said.isEmpty() then Option::Some(DEFAULT_LIMIT) else limitOf(&said)
+}
+
+/// The limit `said` says: bytes, or a number with `K`, `M` or `G`, powers of
+/// 1024, or `none`.
+fn limitOf(said: str): Result<Option<i64>, String> = {
+	if said == "none" then
+		return .None
+
+	if said.isEmpty() then
+		return .Err(
+			"WIP_CACHE_SIZE is empty, which is no size: it is bytes, or a number with K, M or G, or `none`",
+		)
+
+	val refused = "WIP_CACHE_SIZE is `\(said)`, which is no size: it is bytes, or a number with K, M or G, or `none`"
+	val (digits, unit) = match said[said.len() - 1] {
+		b'K' => (said[..said.len() - 1], 1024)
+		b'M' => (said[..said.len() - 1], 1024 * 1024)
+		b'G' => (said[..said.len() - 1], 1024 * 1024 * 1024)
+		_ => (said, 1)
+	}
+	if digits.isEmpty() then
+		return .Err(refused)
+
+	for digit in digits do
+		if digit < b'0' || digit > b'9' then
+			return .Err(refused)
+
+	val .Ok(number) = digits.toInt() else return .Err(refused)
+	if number > i64::MAX / unit then
+		return .Err(refused)
+
+	return Option::Some(number * unit)
+}
+
+/// What a trim did: how many bytes it removed, and how many the cache holds
+/// after.
+pub struct Trimmed {
+	pub freed: i64
+	pub left: i64
+}
+
+/// Trims the cache at `cache` to `limit`, unless it was trimmed in the last
+/// hour: what a build that wrote to it does once the program is written.
+/// The time of the last trim is `trimmed`'s, marked before the walk, so that
+/// builds at the same time do not all walk it.
+pub fn trimHourly(cache: str, limit: Option<i64>) = {
+	val now = time::now()
+	val stamp = path::join(cache, TRIMMED)
+	// A time ahead of now is a clock set back, and no reason to wait.
+	if fs::meta(stamp) is .Ok(meta) && meta.modified <= now && now - meta.modified < HOUR then
+		return
+
+	if fs::writeFile(stamp, "").isErr() then
+		return
+
+	trim(cache, limit, now, true)
+}
+
+/// Something the cache holds, which a trim removes whole: a file, or a tool,
+/// whose directory holds its source and what it was built into.
+struct Held {
+	path: String
+	size: i64
+	/// When it was last used, in seconds since 1970: its time of change, or
+	/// a tool's newest file's.
+	used: i64
+	directory: bool
+}
+
+/// Removes from the directories the compiler writes in `cache` everything no
+/// build used for a week before `now`, then, while what is left is larger
+/// than `limit`, what was used longest ago; then every directory that left
+/// empty. What was used in the last hour is kept where `spare` says, as a
+/// trim after a build does, since a build that uses something uses it again
+/// soon; and each is asked again when it was used just before it goes, a
+/// build having marked it since the walk. A file that cannot be removed is
+/// left for the next trim.
+pub fn trim(cache: str, limit: Option<i64>, now: i64, spare: bool): Trimmed = {
+	var held = heldIn(cache)
+	held.sortByKey((it) => it.used)
+	var left = 0
+	for it in held do
+		left += it.size
+
+	var freed = 0
+	var emptied: Set<String> = Set()
+	for it in held {
+		if !goes(it.used, now, limit, left, spare) || !goes(usedNow(&it), now, limit, left, spare) {
+			continue
+		}
+
+		val removed = if it.directory then fs::removeAll(it.path) else fs::removeFile(it.path)
+		if removed.isOk() {
+			freed += it.size
+			left -= it.size
+			emptied.add(path::parent(it.path))
+		}
+	}
+	removeEmpty(cache, &var emptied, now)
+	return Trimmed(freed:, left:)
+}
+
+/// What the directories the compiler writes in `cache` hold, as a trim
+/// removes it: each file, and each tool whole.
+fn heldIn(cache: str): Vec<Held> = {
+	var held: Vec<Held> = Vec()
+	for part in CACHED {
+		val dir = path::join(cache, part)
+		val tools = part == "tools"
+		// A tool is `tools/<name>/<key>`, and nothing in it is entered.
+		val .Ok(entries) = fs::walk(dir, (entry) =>
+			!tools || path::parent(entry.name) == ".") else {
+			continue
+		}
+		for entry in entries {
+			val at = path::join(dir, entry.name)
+			val tool = tools && entry.isDirectory() && path::parent(entry.name) != "."
+			if tool {
+				held.push(Held(
+					path: at.clone(),
+					size: sizeOf(at),
+					used: newest(at),
+					directory: true,
+				))
+				continue
+			}
+			if entry.isDirectory() then
+				continue
+
+			val .Ok(meta) = fs::linkMeta(at) else continue
+			held.push(Held(path: at, size: meta.size, used: meta.modified, directory: false))
+		}
+	}
+	return held
+}
+
+/// Whether a trim removes what was last used at `used`: where no build
+/// used it for a week before `now`, or the cache holds more than `limit`,
+/// `left`, and it was not used in the last hour where `spare` says.
+fn goes(used: i64, now: i64, limit: Option<i64>, left: i64, spare: bool): bool =
+	used < now - WEEK || limit is .Some(most) && left > most && !(spare && used >= now - HOUR)
+
+/// When `it` was last used, asked again.
+fn usedNow(it: &Held): i64 = {
+	if it.directory then
+		return newest(it.path)
+
+	return match fs::linkMeta(it.path) {
+		.Ok(meta) => meta.modified
+		.Err(..) => it.used
+	}
+}
+
+/// When the newest file under `dir` last changed: not a directory's time,
+/// which changes as what is in it does. Where it holds no file, its own.
+fn newest(dir: str): i64 = {
+	var newest: Option<i64> = .None
+	for entry in fs::walk(dir).unwrapOr(Vec()) {
+		if entry.isDirectory() then
+			continue
+
+		if fs::linkMeta(path::join(dir, entry.name)) is .Ok(about) &&
+			newest.unwrapOr(0) < about.modified {
+			newest = about.modified
+		}
+	}
+	return match newest {
+		.Some(newest) => newest
+		.None => fs::linkMeta(dir).map((meta) => meta.modified).unwrapOr(0)
+	}
+}
+
+/// Removes each directory under those the compiler writes in `cache` that is
+/// empty, deepest first, where a trim emptied it, as `emptied` says, or it
+/// has not changed for an hour: one made this hour and empty may be one a
+/// build at the same time is about to write into. The directories the
+/// compiler writes are kept.
+fn removeEmpty(cache: str, emptied: &var Set<String>, now: i64) = {
+	for part in CACHED {
+		val dir = path::join(cache, part)
+		var dirs: Vec<String> = [
+			for entry in fs::walk(dir).unwrapOr(Vec()) do
+				if entry.isDirectory() then
+					yield path::join(dir, entry.name)
+		]
+		// A directory comes before what it holds, so the reverse is deepest
+		// first.
+		dirs.reverse()
+		for at in dirs {
+			val old = fs::linkMeta(at) is .Ok(meta) && meta.modified < now - HOUR
+			if !(emptied.contains(&at) || old) then
+				continue
+
+			if fs::removeDir(at).isOk() then
+				emptied.add(path::parent(at))
+		}
+	}
+}
+
+/// How many bytes the files under `path` hold, not following a link.
+fn sizeOf(path: str): i64 = {
+	val .Ok(meta) = fs::linkMeta(path) else return 0
+	if !meta.isDirectory() then
+		return meta.size
+
+	val .Ok(walked) = fs::walk(path) else return 0
+	var size = 0
+	for entry in walked do
+		if !entry.isDirectory() && fs::linkMeta(path::join(path, entry.name)) is .Ok(about) then
+			size += about.size
+
+	return size
+}
+
+/// This compiler, as far as what it makes depends on it: the hash of its
+/// executable's contents. The tables a panic reads its calls from are
+/// written by its code, which the IR does not say, so what holds one is
+/// kept under it; a copy of the compiler, or one written again the same, is
+/// the same compiler, and one changed with its size and time kept is
+/// another.
+fn thisCompiler(unique: &Unique): String = {
+	val .Ok(exe) = process::executable() else return String()
+	return contentsOf(exe, cacheDir(), &unique)
+}
+
+/// The hash of what the file at `file` holds, worked out once for each file
+/// and remembered in `cache`, under where it is, its size, its time and
+/// which file it is, since hashing a compiler takes longer than a small
+/// build. Where it cannot be read, or changes while it is, it is those
+/// alone.
+fn contentsOf(file: str, cache: str, unique: &Unique): String = {
+	val .Ok(before) = fs::meta(file) else return file
+	val stamp = "\(file) \(before.size) \(before.modified).\(before.modifiedNanos) \(before.device) \(before.inode)"
+	val remembered = path::join(path::join(cache, "compilers"), hexOf(&stamp))
+	if fs::readFile(remembered) is .Ok(known) && isDigest(&known) {
+		markUsed(remembered)
+		return known
+	}
+	val .Ok(bytes) = fs::readBytes(file) else return stamp
+	if !(fs::meta(file) is .Ok(after) && after == before) then
+		return stamp
+
+	val digest = hexOf(&bytes)
+	if fs::makeDirs(path::parent(remembered)).isOk() then
+		writeAtomically(remembered, &digest, &unique)
+
+	return digest
+}
+
+/// Whether `text` is a whole digest, as `hexOf` writes one: what is kept
+/// is read whole or not at all, and anything else is worked out again.
+fn isDigest(text: str): bool = {
+	if text.len() != 64 then
+		return false
+
+	for byte in text do
+		if !(byte >= b'0' && byte <= b'9' || byte >= b'a' && byte <= b'f') then
+			return false
+
+	return true
+}

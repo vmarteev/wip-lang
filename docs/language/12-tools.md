@@ -76,7 +76,7 @@ a `package.wip` only names a package and says which others it uses.
 
 | Command | Does |
 |---|---|
-| `wip run file.wip [args]` | compiles to a temporary place and runs it, passing the arguments on and exiting with its code; `--target` runs it on iOS ([below](#ios)) |
+| `wip run file.wip [args]` | compiles to a temporary place and runs it, passing the arguments on and exiting with its code; builds it again and runs it once more where it ends asking to, with what it kept ([`std::rerun`](10-library-system.md#running-again-stdrerun)); `--target` runs it on iOS ([below](#ios)) |
 | `wip build file.wip` | writes an executable, named after the file unless `-o` says otherwise |
 | `wip build dir` | builds the package whose root is `dir`, named as the package names itself, into that root |
 | `wip test file.wip [filter]` | compiles the program with its `.test.wip` files and runs the `@test` functions; given a package, only that package's |
@@ -87,7 +87,9 @@ a `package.wip` only names a package and says which others it uses.
 | `wip doc path::to::item` | prints one item's documentation: `std::collections::Map`, `str::lastIndexOf` |
 | `wip debug program [args]` | starts lldb on a Mac, gdb elsewhere, or the one `--debugger` names, on a program `wip build` wrote, with the scripts that show Wip's values; `--scripts` prints where the scripts are |
 | `wip lsp` | serves an editor: the Language Server Protocol on standard input and output |
-| `wip cache clean` | removes everything `wip` keeps in its cache, and nothing else there ([below](#the-cache)) |
+| `wip cache` | says where the cache is, how large it is, and the size it is kept to ([below](#the-cache)) |
+| `wip cache trim` | trims the cache now to its size, and says how much it removed |
+| `wip cache clean` | removes everything `wip` keeps in its cache, and nothing else there |
 | `wip bindgen header.h -o out.wip` | writes the `extern "C"` block for a C header, with clang ([page 11](11-c.md)) |
 | `wip mir file.wip` | prints the mid-level IR [as a build compiles the program](#the-program-as-it-is-compiled); `--release` as a release build does; `--library` the standard library's own functions too |
 | `wip parse file.wip` | prints the syntax tree of one file |
@@ -164,7 +166,9 @@ and, where it was built from a git checkout, the commit and its day:
 compiles a module's C `-O0 -g`, and checks moves; a release build is
 optimised, compiles the C `-O2 -g`, and does not check moves. The program
 does the same either way: arithmetic that overflows, an index out of bounds
-and an `assert` that fails panic in both.
+and an `assert` that fails panic in both. It asks which it is by the
+prelude's `DEBUG_BUILD` and `RELEASE_BUILD`, which the compiler sets and a
+`--define` cannot.
 
 Every build's code is **LLVM's**, which a `clang` of version 15 or newer
 compiles — the one `WIP_CLANG` names, or `clang`. On Windows, where Visual
@@ -245,7 +249,11 @@ are, for lldb's `command script import` or gdb's `source`. On a Mac it is
 gathered into `program.dSYM`, beside the program, where lldb looks for it.
 On Linux a debug build keeps it in the program, and a release build moves
 it into `program.debug`, beside the program, which the program names and
-gdb reads; it takes `objcopy`, which comes with the C toolchain.
+gdb reads; it takes `objcopy`, which comes with the C toolchain. A
+program `wip run` or `wip test` builds is run once and thrown away, so its
+debug information is not gathered: a panic reads where it was from the
+program itself, and a sanitizer's report, which reads its lines from the
+debug information, is the exception, gathered as `wip build` gathers it.
 
 `--no-debug-info` writes none, as `cc -g0` does: the program does what it
 does, and is smaller, but a panic says where it was without the calls
@@ -257,7 +265,7 @@ that led there, and a debugger sees only the names of functions.
 |---|---|
 | `-o name` | where to write it, making its directory if there is none |
 | `-I dir`, `-L dir` | where C headers and libraries are on this machine |
-| `--emit program\|static\|dynamic\|llvm-ir\|llvm-bc\|objects` | an executable, a library C links against, the program's LLVM IR, as text or as bitcode, or its objects, for a linker on another machine |
+| `--emit program\|static\|dynamic\|llvm-ir\|llvm-bc\|llvm-ir,llvm-bc\|objects` | an executable, a library C links against, the program's LLVM IR, as text or as bitcode or both, or its objects, for a linker on another machine |
 | `--header board.h` | write the C declarations of what the library exports |
 | `--cpu baseline\|native\|level` | the processor it is for, as above |
 | `--no-debug-info` | write no debug information, as above |
@@ -290,8 +298,9 @@ a program that recurses deeper stops with it; `TSAN_OPTIONS` tunes it.
 Windows has no runtime for it, and the flag is refused there.
 
 What a build is sanitized with, the prelude's `SANITIZER` says: `address`,
-`thread`, or empty where it is none, as a build defines it, for a test that
-needs what a sanitizer does not give, as more of the stack.
+`thread`, or empty where it is none, as the compiler sets it from
+`--sanitize`, for a test that needs what a sanitizer does not give, as
+more of the stack.
 
 `--emit static` writes an archive C links against, `libboard.a`, or on
 Windows `board.lib`, made with `llvm-lib`, which comes with Visual Studio's
@@ -310,6 +319,9 @@ cut into parts that are compiled at once, and writes each, `main.ll` and
 beside it `main.1.ll`, `main.2.ll` and on; a small program is one part.
 `--emit llvm-bc` writes the same modules as LLVM's bitcode, which is what
 `clang` is given to compile: `main.bc`, and `main.1.bc` and on.
+`--emit llvm-ir,llvm-bc` writes both from one build, each named by the
+output with its own extension: `-o main` writes `main.ll` and `main.bc`,
+and the parts beside them.
 
 `--emit objects` writes the program's objects into a directory, `-o main`
 or `main.objects`, each part an object of its own, and `link.txt` beside
@@ -457,6 +469,12 @@ after a leading `.` (an enum's variants, and, in a value, the type's
 functions that answer it), and the names in scope. It finds every reference
 to a name, across the packages that use it, renames one everywhere it is
 written, and shows a call's signature as its arguments are typed.
+
+A program may ask the editor to show a place in it: `editor::show(at)`
+([`std::editor`](10-library-system.md#the-editor-stdeditor)) writes a
+request where every `wip lsp` looks, and the server that has checked the
+file's program asks its editor to open the file there and take the focus,
+where the editor shows what a server asks it to.
 
 A file is checked as part of its program: the package whose `package.wip`
 is nearest above it; or else the program of the highest directory above it
@@ -610,26 +628,50 @@ wait on one another to do.
 | 0 | it worked |
 | 1 | the program was refused, or `main` answered an error |
 | 2 | the entry could not be read |
+| 75 | a program `wip run` started asks to be built again and run once more (`std::rerun`); `wip run` does, and ends with the code it ends with at last |
 | 101 | it panicked, or a test failed |
 
 ## The cache
 
-C compiled with a program — a module's own files, and the shims the compiler
-writes — is cached by the compiler's identity, the flags, the file and the
-headers it reads. A second build compiles none of it again. What LLVM makes
-of a program is kept the same way, by this compiler, the `clang`, the flags
-and the IR — a debug build's part by part — so that a program built again
-unchanged compiles none of it, and one built after an edit only what the
-edit changed. The cache is `$WIP_CACHE_DIR`, or the platform's cache
-directory when that is not set: `~/Library/Caches/wip` on a Mac,
+C compiled with a program, a module's own files and the shims the compiler
+writes, is cached by the C compiler, the flags, the file and the headers it
+reads, each object under the headers it was made from: a second build
+compiles none of it again, and a header changed and changed back finds the
+object it made before. What `clang` makes of a program is kept by what
+`clang` reads: the `clang`, the flags and the IR, a debug build's part by
+part, and not the `wip` that wrote the IR. A program built again unchanged
+compiles none of it, one built after an edit only what the edit changed,
+and one built by a new `wip` only what that `wip` writes differently. The
+tables a panic reads its calls from are written by `wip`'s own code, so
+they are kept by what the `wip` executable holds, and by the names a panic
+gives the files. `--cpu native` is kept by the processor it names on the
+machine that builds, so a cache that two machines share never gives one
+the other's instructions. The cache is `$WIP_CACHE_DIR`, or the platform's
+cache directory when that is not set: `~/Library/Caches/wip` on a Mac,
 `%LOCALAPPDATA%\wip` on Windows, and `$XDG_CACHE_HOME/wip` or
 `~/.cache/wip` elsewhere.
 
-Nothing is ever removed from it by a build, and each edit to a debug build
-adds what it compiled, so it grows. `wip cache clean` empties it of what
-`wip` keeps there, and says how much that was; a build afterwards compiles
-everything again. It removes only the directories `wip` writes, so a
-`$WIP_CACHE_DIR` that names a directory holding more keeps the rest.
+The cache is kept to a size. A build that wrote to it trims it, at most
+once an hour, once the program is written and before it is run: it
+removes what no build used for a week, then, while the cache is larger
+than its limit, what was used longest ago, leaving what was used in the
+last hour, which a build is likely to use again. The limit is
+10 GB, or what `WIP_CACHE_SIZE` says: bytes, or a number with `K`, `M` or
+`G`, which are powers of 1024, or `none`, which keeps whatever was used in
+the week. A value it cannot read is an error that names it, which a build
+says before it builds. A program not built for a week compiles again, and
+a build that finds a file of the cache gone makes it again. What a build
+hands the C compiler, the linker or a tool's run by its path is first
+made its own, another name of the file in a directory of the build's, or
+a copy; so a trim at the same time, or `wip cache trim`, costs a running
+build time and never its result.
+
+`wip cache` says where the cache is, how large it is and its limit. `wip
+cache trim` trims it now, down to its limit, and says how much it removed.
+`wip cache clean` empties it of what `wip` keeps there, and says how much
+that was; a build afterwards compiles everything again. Each touches only
+the directories `wip` writes, so a `$WIP_CACHE_DIR` that names a directory
+holding more keeps the rest.
 
 ## Diagnostics
 
@@ -709,12 +751,15 @@ compiler would make (E0451), a copy where a move would do (E0448), a
 `clone()` of plain data (E0464), a `@derive` of what the type implements
 without being told, as `Eq` on an enum of names or `Clone` on plain data
 (E0467), a character literal made a byte, `'[' as u8` for `b'['` (E0468),
-a `.Some(value)` or an `.Ok(value)` where the type expected says it, and a
+a `.Some(value)` or an `.Ok(value)` where the type expected says it, written
+short or in full, `Option::Some(value)`, and a
 `return .Ok()` where the result is a `Result<void, E>` (E0469), a
 `String::of(text)` or a `Vec::of([…])` where the type expected says it
 (E0483 and E0484), a list walked by `forwards().enumerate()`, which its
 `indexed()` is (E0482), a named argument `x: x`, which `x:` says
-(E0485, [page 3](03-functions.md#arguments)), what is never used but a
+(E0485, [page 3](03-functions.md#arguments)), an `own` before a lambda
+that captures nothing, where an owned closure is expected (E0489,
+[page 3](03-functions.md#functions-as-values)), what is never used but a
 function (E0470 to E0474), and a lambda that only calls a function with
 its parameters, which the function's name says (E0478,
 [page 3](03-functions.md#functions-as-values)); and loops that say in

@@ -142,6 +142,61 @@ fn fsSaysWhichFileAPathIs() = {
 }
 
 @test
+fn fsSetsWhenAFileLastChanged() = {
+	val path = freshFile("dated")
+	assert(fs::writeFile(path.toStr(), "kept").isOk())
+	// A week before a moment in 2026, to a hundred nanoseconds, which is
+	// as fine as every system keeps it.
+	val week = 1_790_000_000 - 7 * 24 * 3600
+	assert(fs::setModified(path.toStr(), week, 123_456_700).isOk())
+	val .Ok(about) = fs::meta(path.toStr()) else {
+		assert(false, "it was just written")
+		return
+	}
+	assert(about.modified == week, "the second is set")
+	assert(about.modifiedNanos == 123_456_700, "and the nanoseconds past it")
+	assert(fs::readFile(path.toStr()) is .Ok(text) && text == "kept", "and nothing else")
+	assert(fs::removeFile(path.toStr()).isOk())
+	assert(fs::setModified(path.toStr(), week, 0) is .Err(.NotFound), "where nothing is")
+}
+
+/// A time before 1970 is set and read back as a Unix says it: its seconds
+/// below 0, and the nanoseconds past them not; nanoseconds that are not
+/// under a second are refused.
+@test
+fn fsSetsATimeBefore1970() = {
+	val path = freshFile("old")
+	assert(fs::writeFile(path.toStr(), "kept").isOk())
+	val day = -24 * 3600
+	assert(fs::setModified(path.toStr(), day, 123_456_700).isOk())
+	val .Ok(about) = fs::meta(path.toStr()) else {
+		assert(false, "it was just written")
+		return
+	}
+	assert(about.modified == day && about.modifiedNanos == 123_456_700, "\(about.modified)")
+	assert(fs::setModified(path.toStr(), -1, 0).isOk(), "the second before 1970")
+	assert(fs::meta(path.toStr()) is .Ok(meta) && meta.modified == -1 && meta.modifiedNanos == 0)
+	assert(fs::setModified(path.toStr(), 0, 1_000_000_000) is .Err(.InvalidInput))
+	assert(fs::setModified(path.toStr(), 0, -1) is .Err(.InvalidInput))
+	assert(fs::removeFile(path.toStr()).isOk())
+}
+
+/// Windows keeps a file's time from 1601, in 64 bits of hundreds of
+/// nanoseconds: a time before or past that is refused, not wrapped.
+@test
+@target(os = "windows")
+fn fsRefusesATimeWindowsCannotKeep() = {
+	val path = freshFile("unkept")
+	assert(fs::writeFile(path.toStr(), "kept").isOk())
+	assert(fs::setModified(path.toStr(), -12_000_000_000, 0) is .Err(.InvalidInput), "before 1601")
+	assert(
+		fs::setModified(path.toStr(), 1_000_000_000_000, 0) is .Err(.InvalidInput),
+		"past 64 bits",
+	)
+	assert(fs::removeFile(path.toStr()).isOk())
+}
+
+@test
 fn fsMakesANewFileAndNoOtherWay() = {
 	// `freshFile` made it with `createNew`, where nothing was.
 	val path = freshFile("new")
@@ -280,6 +335,31 @@ fn fsRenamesAndCopiesAFile() = {
 	fs::removeFile(copied)
 }
 
+// A copy onto the file copied, by its own name or through a link, is
+// refused, and the file keeps what it held; a copy onto a file that is
+// longer is emptied first.
+@test
+fn fsCopiesNoFileOntoItself() = {
+	val kept = freshFile("copied-onto-itself")
+	assert(fs::writeFile(kept, "precious").isOk())
+	assert(fs::copy(kept, kept) == .Err(io::IoError::InvalidInput), "the same name")
+	val link = "\(kept).link"
+	if fs::makeLink(path::name(kept), link).isOk() {
+		assert(
+			fs::copy(kept, link) == .Err(io::IoError::InvalidInput) &&
+				fs::copy(link, kept) == .Err(io::IoError::InvalidInput),
+			"through a link",
+		)
+		fs::removeFile(link)
+	}
+	assert(fs::readFile(kept) == .Ok("precious"), "and it holds what it held")
+	val longer = freshFile("copied-onto-longer")
+	assert(fs::writeFile(longer, "a longer text than the other").isOk())
+	assert(fs::copy(kept, longer) == 8 && fs::readFile(longer) == .Ok("precious"))
+	fs::removeFile(kept)
+	fs::removeFile(longer)
+}
+
 // When a file last changed, to the nanosecond where the filesystem keeps
 // it; and the program's own directory, file and number.
 @test
@@ -376,6 +456,22 @@ fn fsWritesAWholeFileOfBytes() = {
 	assert(fs::readBytes(file) == Vec::of([7 as u8]), "emptied first")
 }
 
+/// A file closed by `close` says it was kept, holds what was written, and
+/// is not closed again where it ends.
+@test
+fn fsClosesAFileAndSaysSo() = {
+	val dir = fs::TempDir::new().unwrap()
+	val name = dir.join("closed")
+	var file = fs::File::create(name).unwrap()
+	assert(file.write("kept").isOk())
+	assert(file.close().isOk())
+	// Opened again, it may be given the descriptor the closed one had,
+	// which the closed one does not close as it ends.
+	var again = fs::File::open(name).unwrap()
+	var text = String()
+	assert(again.readAll(&var text).isOk() && text == "kept")
+}
+
 /// A file replaced whole keeps its permission bits, replaces what a link
 /// names and not the link, is made where none was, and leaves nothing
 /// beside it.
@@ -398,6 +494,54 @@ fn fsReplacesAFileWhole() = {
 	assert(fs::readFile(save) == String::of("x"), "what it names replaced")
 	val left = fs::readDir(dir.path).unwrap()
 	assert(left.len() == 2, "nothing beside")
+}
+
+/// A hard link is another name of the same file: what is written through
+/// one is read through the other, and removing either leaves the other
+/// with all it held. Something at the new name, and a target that is not
+/// there, are refused.
+@test
+fn fsMakesAnotherNameOfAFile() = {
+	val dir = fs::TempDir::new().unwrap()
+	val first = dir.join("first")
+	val second = dir.join("second")
+	assert(fs::writeFile(first, "held").isOk())
+	assert(fs::makeHardLink(first, second).isOk())
+	assert(fs::writeFile(first, "both").isOk())
+	assert(fs::readFile(second) == String::of("both"))
+	assert(fs::makeHardLink(first, second) == .Err(.AlreadyExists))
+	assert(fs::removeFile(first).isOk())
+	assert(fs::readFile(second) == String::of("both"))
+	assert(fs::makeHardLink(first, dir.join("third")) == .Err(.NotFound))
+}
+
+/// A file that is read only is replaced whole, as one whose directory may
+/// be written is on a Unix, and is read only after.
+@test
+fn fsReplacesAFileThatIsReadOnly() = {
+	val dir = fs::TempDir::new().unwrap()
+	val save = dir.join("save.json")
+	assert(fs::writeFile(save, "old").isOk() && fs::setMode(save, 0o444).isOk())
+	assert(fs::replaceFile(save, "new").isOk())
+	assert(fs::readFile(save) == String::of("new"))
+	assert(fs::meta(save) is .Ok(about) && about.mode == 0o444, "still read only")
+	assert(fs::readDir(dir.path).unwrap().len() == 1, "nothing beside")
+}
+
+/// A file Windows marks hidden and a system file is written over, emptied
+/// first, as any other is: `attrib` marks it.
+@test
+@target(family = "windows")
+fn fsWritesOverAHiddenFile() = {
+	val dir = fs::TempDir::new().unwrap()
+	val file = dir.join("desktop.ini")
+	val named = file.replace("/", by: "\\")
+	assert(fs::writeFile(file, "a longer text").isOk())
+	val marked = Command::of("attrib").args(["+h", "+s", named.toStr()]).run()
+	assert(marked is .Ok(.Code(0)), "attrib marks it")
+	assert(fs::writeFile(file, "short").isOk())
+	assert(fs::readFile(file) == String::of("short"))
+	Command::of("attrib").args(["-h", "-s", named.toStr()]).run()
 }
 
 /// The permission bits of what is at `path` set, as `chmod` sets them:

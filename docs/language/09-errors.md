@@ -101,6 +101,37 @@ fn main() = {
 }
 ```
 
+A wrapper written where the type expected says it is warned of (E0469),
+with the fix that writes the value alone, however it is written:
+`.Some(value)`, `Option::Some(value)` or `Option<i64>::Some(value)`, and
+the same of `Ok`. It stays where it decides something: a `val` with no
+type, an arm that decides a `match`'s type, `Option::Some` named as a
+function, and a pattern. A wrapper that begins a line around a value
+written short, `Option::Some(.Light)`, also stays, since the value alone
+would begin the line with `.` and continue the line above:
+
+```wip,run
+enum Shade {
+    Light
+    Dark
+}
+
+fn first(dark: bool): Option<Shade> = {
+    if dark then
+        return .None
+
+    Option::Some(.Light)
+}
+
+fn main() = {
+    // Warned of: the type expected says the wrapper.
+    val warned: Option<i64> = Option::Some(1)
+    // Not warned of: nothing else says it.
+    val kept = Option::Some(1)
+    assert(warned == kept && first(false).isSome())
+}
+```
+
 A value is wrapped where it is of the success's type exactly, and once: an
 `Option<i64>` where an `Option<Option<i64>>` is expected is its `.Some`, and
 an `i64` there is refused. In generic code the type is matched first, so
@@ -217,6 +248,41 @@ fn main() = {
     assert(port("http").isErr())
 }
 ```
+
+What is taken out is the value where it is the function's own; where it is
+behind a reference, which nothing may move out of, `?` lends it, as an arm
+that answers `&value` would. A reference to an `Option` is gone through to
+the `Option`. An index that may find nothing, `x[k]?`, asks `x.get(k)`, so
+lookups chain as fields do:
+
+```wip,run
+import std::collections::{Map}
+
+struct Person {
+    name: String = ""
+    nickname: Option<String> = .None
+}
+
+fn nicknameLength(
+    people: &Map<String, Person>,
+    key: &String,
+): Option<i64> = people[&key]?.nickname?.len()
+
+fn main() = {
+    var people: Map<String, Person> = Map()
+    val ada = "ada".toString()
+    people.put(
+        ada.clone(),
+        Person(name: "Ada".toString(), nickname: "Countess".toString()),
+    )
+    val bob = "bob".toString()
+    assert(nicknameLength(&people, &ada) == .Some(8))
+    assert(nicknameLength(&people, &bob).isNone())
+}
+```
+
+`people[&key]?` lends the person where the key finds one, and `nickname?`
+lends the `String` behind it.
 
 A `?` in a lambda leaves the lambda, and is held to what the lambda
 answers. Where nothing says that — no result written, and none expected of

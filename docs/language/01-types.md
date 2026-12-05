@@ -170,6 +170,17 @@ state = state *% 1099511628211
 assert(state != 0)
 ```
 
+A constant is worked out where it is written, to what the program would
+compute, so a constant whose arithmetic cannot hold its answer is refused
+there (E0310), as one that divides by zero is:
+
+```wip,error=E0310
+val LAST: u8 = 250
+val NEXT: u8 = LAST + 10
+
+fn main() = {}
+```
+
 Where a program asks whether the answer fits, every integer type has
 `checkedAdd`, `checkedSub`, `checkedMul`, `checkedDiv`, `checkedRem`,
 `checkedNeg` and `checkedShl`, which answer nothing where the operator
@@ -432,6 +443,30 @@ fn main() = {
 }
 ```
 
+In a function that answers an `Option`, `x[i]?` is `x.get(i)?`: the
+element where there is one, and the function ends with nothing where there
+is none. Any container with a `get` is looked into so, a map by its key
+and an arena by its handle ([page 9](09-errors.md)). Where the element
+is itself an `Option`, a second `?` goes through it:
+
+```wip,run
+fn third(numbers: &[i64]): Option<i64> = numbers[2]? + 1
+
+fn shorter(
+    names: &Vec<Option<String>>,
+    at: i64,
+): Option<i64> = names[at]??.len()
+
+fn main() = {
+    val three = [10, 20, 30]
+    val one = [10]
+    assert(third(&three) == .Some(31) && third(&one).isNone())
+    val names = Vec::of([Option::Some("Ada".toString()), Option::None])
+    assert(shorter(&names, 0) == .Some(3))
+    assert(shorter(&names, 1).isNone() && shorter(&names, 2).isNone())
+}
+```
+
 A slice is a reference: it is lent to a call, and may be kept in a local
 as a view is, while what it views does not change
 ([page 7](07-references.md#a-reference-kept-as-a-view)).
@@ -494,6 +529,20 @@ assert(squares == [0, 1, 4, 9])
 var lists: [Vec<String>; 3] = madeBy((_) => Vec())
 lists[1].push("one")
 assert(lists[0].isEmpty() && lists[1].len() == 1)
+```
+
+A value is at most 4 GiB, since its size is 32 bits: an array larger than
+that, or a struct whose fields add up past it, is refused where a value
+of it is (E0372), and an instance of a generic function that makes one
+says where it was made. What is larger is kept on the heap, as a `Vec`'s
+elements are. A length is an `i64`, as an index is, so one past the
+largest, 9223372036854775807, is refused where it is written (E0310),
+however little its elements take.
+
+```wip,error=E0372
+fn main() = {
+    val big: [u8; 5000000000] = [0; 5000000000]
+}
 ```
 
 A block of values whose size is known only when the program runs is written

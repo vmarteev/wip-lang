@@ -54,6 +54,15 @@ while [ $# -gt 0 ]; do
     shift
 done
 
+# The seeds are built from the working tree, and the last line names HEAD
+# as their compiler: a tree with changes would make seeds of a compiler no
+# commit holds. What it writes, `bootstrap/`, may differ, as a run of one
+# system after another's leaves it. A guest's step is the run that checked.
+if [ -z "$step" ] && [ -n "$(git status --porcelain --untracked-files=no -- . ':!bootstrap')" ]; then
+    echo "error: the working tree has changes the seeds would be built from, and HEAD would be named for; commit them first" >&2
+    exit 1
+fi
+
 # The system a seed is for, as `bootstrap/` names it.
 system() {
     case "$(uname -s)-$(uname -m)" in
