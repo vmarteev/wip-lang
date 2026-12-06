@@ -688,7 +688,7 @@ module.exports = grammar({
     // `own for x in xs { … }` is `own` before a loop that yields: a list
     // of what it yields.
     unary_expression: $ => prec(PREC.unary, seq(
-      field('operator', choice('-', '!', seq('&', optional('var')), 'move', 'own')),
+      field('operator', choice('-', '!', '&', 'move', 'own')),
       field('operand', $._expression),
     )),
 

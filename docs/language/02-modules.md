@@ -421,6 +421,78 @@ package fn size(): i64 = 10
 - **A directory with no `package.wip`** builds as a program of its entry
   file's directory, depending on `std` alone.
 
+### A package from a repository
+
+A dependency may be a package in a git repository rather than a
+directory, named by where it is and the least version it takes:
+
+```
+@wip("0.23")
+@version("0.1.0")
+@depends("tui", git = "https://example.com/someone/tui", version = "0.3.0")
+@depends("net", git = "https://example.com/someone/tools", dir = "net", version = "1.2.0")
+package notes
+```
+
+- **`git`** is the repository's URL, anything `git clone` takes:
+  `https://`, `ssh://`, `git@host:path` or `file://`. **`dir`** is the
+  package's directory in it, where it is not at the root.
+- **`version`** is the least version taken: that one, or a later one of
+  its line, which is its major, and below 1.0 its minor too, since `0.3`
+  to `0.4` is where a library still breaks what it gave. **`rev`** names a
+  commit instead, by its id or its first 7 or more hex digits, for a fix
+  not yet tagged. A dependency says one of them. A branch is refused: it
+  names whatever was pushed to it last, so two builds of one manifest
+  would differ; its commit is written as `rev`.
+- **A version is a tag:** `v1.2.0` for the package at the repository's
+  root, and `net/v1.2.0` for the one in `net/`, so that one repository
+  releases its packages each on its own. The `@version` at the tag says
+  the same version, or the package is refused. A tag that is not a
+  semantic version is passed over.
+- **Versions are chosen once, by `wip package resolve`,** not by a build.
+  Each package says the least version of a dependency it takes, and the
+  program gets the latest of those, which is the least that every one of
+  them takes: where the program asks for `tui` 0.3.0 and a library it uses
+  for 0.3.2, the program builds with 0.3.2, though 0.3.9 is tagged. Only
+  the manifests of the versions named are read, so a new tag changes
+  nothing until someone raises a version. Two lines of one package in one
+  program are an error that names who asked for each: a program is
+  compiled whole, and two versions of a package would be two sets of its
+  types. A commit that a local package asks for is the one every package
+  takes.
+- **`package.lock`,** beside the root's `package.wip`, is what was chosen:
+  a line for each package fetched, its name, the version, the repository,
+  its directory there, the commit and the hash of the repository's files
+  at it, sorted by name, so that a change shows as a line in a diff. It is
+  committed. Only the root's is read: a library's own lock, for its tests,
+  is not its users'.
+- **A build reads the lock and never writes it:** `wip build`, `run`,
+  `test`, `check` and `doc` fetch what it names that the cache does not
+  hold, check the files' hash, and build. A lock that no longer agrees
+  with what the manifests ask for is an error that names `wip package
+  resolve`; `--offline` fetches nothing. The language server never
+  fetches, and says what is missing. A program whose dependencies are all
+  directories needs no lock and no git.
+- **Fetching runs `git`,** the user's own, so a private repository is
+  reached with the user's own credentials, into wip's cache ([page
+  12](12-tools.md#the-cache)): a clone of each repository, and the files
+  of each commit a build reads. Nothing of a package runs when it is
+  fetched or resolved.
+- **A local package wins:** a package reached from the program by `path`
+  is the one built where a fetched package asks for one of its name by its
+  repository, and resolving says so. That is how a dependency is worked on
+  while it is used, written in the manifest everyone reads.
+- **A fetched package's `path`** names a package of the same commit of
+  its repository; a path that leaves the repository is refused there, and
+  `wip package resolve` warns of one in a local package whose repository
+  tags it, which would build for its author and for no one who fetches it.
+- **`@wip("0.23")`** says the oldest version of wip the package's code
+  compiles with, `MAJOR.MINOR` or `MAJOR.MINOR.PATCH`: the language still
+  changes from one version to the next, so an older wip stops at the
+  package's `package.wip`, naming both versions, rather than at a line of
+  its code that its user never wrote. A package that says nothing is not
+  checked.
+
 ## The prelude
 
 Some names are in scope in every file without an import: the types

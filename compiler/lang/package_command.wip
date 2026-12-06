@@ -1,0 +1,404 @@
+// `wip package`: the commands that choose, fetch and show the packages a
+// program fetches. They work on the package in the current directory.
+// `add` and `update` change its `package.wip` where they must and nowhere
+// else, then resolve; where resolving fails, the manifest is put back.
+
+import std::fs
+import std::io
+import std::path
+import fmt
+import syntax::{Interner, Span, lexAt, parsePackageAt}
+
+/// `wip package COMMAND`: `add`, `resolve`, `update` or `list`, with what
+/// follows it in `args`, `--dir` and `--version` for `add`, and
+/// `--offline` for `list`. Its exit status.
+pub fn packageCommand(
+	args: &[str],
+	dir: Option<str>,
+	version: Option<str>,
+	offline: bool,
+	color: bool,
+): i64 = {
+	val root = "."
+	if !isFile(path::join(root, "package.wip")) {
+		io::eprintln(
+			"error: the current directory has no `package.wip`; `wip package` works on the package it is typed in",
+		)
+		return 1
+	}
+	val command = if args.isEmpty() then "" else args[0]
+	if (dir.isSome() || version.isSome()) && command != "add" {
+		io::eprintln("error: `--dir` and `--version` are for `wip package add`")
+		return 2
+	}
+	if offline && command != "list" {
+		io::eprintln("error: `--offline` is for `wip package list`; the other commands fetch")
+		return 2
+	}
+	return match (command, args.len()) {
+		("add", 2) => addCommand(root, args[1], dir, version, color)
+		("resolve", 1) => resolveCommand(root, color)
+		("update", 1) => updateCommand(root, .None, color)
+		("update", 2) => updateCommand(root, args[1], color)
+		("list", 1) => listCommand(root, offline, color)
+		_ => {
+			io::eprintln(
+				"error: the commands are `package add URL`, `package resolve`, `package update [NAME]` and `package list`",
+			)
+			2
+		}
+	}
+}
+
+/// A program of manifests alone, to read and report them into.
+fn manifestsOnly(root: str): Loaded = Loaded(
+	sources: Sources::new(),
+	interner: Interner::new(),
+	modules: Vec(),
+	cFiles: Vec(),
+	includeDirs: Vec(),
+	diagnostics: Vec(),
+	root:,
+	packages: Vec(),
+	threads: 1,
+	target: Target::host(),
+)
+
+/// Writes what was reported into `loaded`: whether any of it is an error.
+fn reported(loaded: &Loaded, color: bool): bool = {
+	io::eprint(renderProgram(loaded.diagnostics, loaded.sources, color))
+	return loaded.diagnostics.any((d) => d.isError())
+}
+
+/// `wip package resolve`: chooses the versions, fetches them and writes
+/// the lock, saying each package it fetches.
+fn resolveCommand(root: str, color: bool): i64 = {
+	var loaded = manifestsOnly(root)
+	val result = resolvePackages(root, loaded)
+	if reported(loaded, color) then
+		return 1
+
+	val .Some(resolved) = result else return 1
+	for note in resolved.notes {
+		val line = if note.toStr().startsWith("warning:") then note.clone() else "note: \(note)"
+		io::eprintln(line)
+	}
+	if writeLock(root, resolved) is .Some(said) {
+		io::eprintln("error: \(said)")
+		return 1
+	}
+	if resolved.locked.isEmpty() then
+		io::println("nothing is fetched: every dependency is a directory")
+
+	for locked in resolved.locked do
+		io::println(describedLock(locked))
+
+	return 0
+}
+
+/// A line of the lock as the commands say it: the name, the version, and
+/// where it is from.
+fn describedLock(locked: &Locked): String = {
+	val inside = if locked.dir == "." then "" else ", `\(locked.dir)`"
+	return "\(locked.name) \(locked.version), from \(locked.url)\(inside), at \(locked.commit[0..12])"
+}
+
+/// Resolves the package at `root` after its `package.wip` became `changed`,
+/// putting `old` back where resolving fails: its exit status.
+fn resolvedAfter(root: str, old: str, changed: str, color: bool): i64 = {
+	val file = path::join(root, "package.wip")
+	if changed != old && fs::writeFile(file, changed) is .Err(error) {
+		io::eprintln("error: cannot write `\(file)`: \(error)")
+		return 1
+	}
+	val status = resolveCommand(root, color)
+	if status != 0 && changed != old {
+		fs::writeFile(file, old)
+		io::eprintln("`\(file)` is put back as it was")
+	}
+	return status
+}
+
+/// `wip package add URL`: the `@depends` of the package at `dir` in the
+/// repository, at `version` or, where none is given, its latest tagged
+/// release, written after the manifest's last annotation; then resolved.
+fn addCommand(root: str, url: str, dir: Option<str>, version: Option<str>, color: bool): i64 = {
+	val inside = match dir {
+		.Some(written) => match repositoryDir(written) {
+			.Some(clean) => clean
+			.None => {
+				io::eprintln("error: `\(written)` is not a directory in a repository: names from its root, with `/` between them and no `..`")
+				return 2
+			}
+		}
+		.None => String()
+	}
+	val clone = match cloned(url, true) {
+		.Ok(clone) => clone
+		.Err(said) => {
+			io::eprintln("error: \(said)")
+			return 1
+		}
+	}
+	val versions = match taggedVersions(clone, inside) {
+		.Ok(versions) => versions
+		.Err(said) => {
+			io::eprintln("error: \(said)")
+			return 1
+		}
+	}
+	val chosen = match version {
+		.Some(text) => {
+			val .Some(asked) = Version::parsed(text) else {
+				io::eprintln("error: `\(text)` is not a semantic version")
+				return 2
+			}
+			if !versions.any((tagged) => tagged == asked && tagged.pre == asked.pre) {
+				io::eprintln("error: `\(url)` has no tag `\(tagOf(inside, text))`")
+				return 1
+			}
+			asked
+		}
+		.None => {
+			var latest: Option<Version> = .None
+			for tagged in versions do
+				if !tagged.isPre() then
+					latest = tagged.clone()
+
+			val .Some(found) = move latest else {
+				val tag = tagOf(inside, "0.1.0")
+				io::eprintln("error: `\(url)` has no release tagged for the package at `\(if inside.isEmpty() then "." else inside.toStr())`: a version is a tag, `\(tag)`, or a commit is named with `rev = \"...\"` in `package.wip`")
+				return 1
+			}
+			found
+		}
+	}
+	val tag = tagOf(inside, chosen.toString())
+	val .Some(commit) = commitOf(clone, "refs/tags/\(tag)") else {
+		io::eprintln("error: `\(url)` has no tag `\(tag)`")
+		return 1
+	}
+	var scratch = manifestsOnly(root)
+	val .Some(text) = fileAt(clone, commit, manifestPath(inside)) else {
+		io::eprintln("error: `\(url)` has no `\(manifestPath(inside))` at `\(tag)`")
+		return 1
+	}
+	val theirs = manifestText("\(url)@\(tag)/\(manifestPath(inside))", text, inside, false, scratch)
+	if reported(scratch, color) then
+		return 1
+
+	val .Some((name, _)) = theirs.name else {
+		io::eprintln("error: the package at `\(tag)` of `\(url)` has no `package NAME`")
+		return 1
+	}
+	val file = path::join(root, "package.wip")
+	val old = match fs::readFile(file) {
+		.Ok(old) => old
+		.Err(error) => {
+			io::eprintln("error: cannot read `\(file)`: \(error)")
+			return 1
+		}
+	}
+	var interner = Interner::new()
+	val lexed = lexAt(old, 0, interner)
+	val parsed = parsePackageAt(old, 0, lexed)
+	if !parsed.diagnostics.isEmpty() || !lexed.diagnostics.isEmpty() {
+		io::eprintln("error: `\(file)` does not parse; `wip check` says why")
+		return 1
+	}
+	for annotation in parsed.annotations {
+		val first = annotation.args.first()
+		if interner.resolve(annotation.name.sym) == "depends" &&
+			first is .Some(arg) &&
+			arg.value is .Str(said) &&
+			interner.resolve(said) == name {
+			io::eprintln("error: `\(file)` depends on `\(name)` already; `wip package update \(name)` raises its version")
+			return 1
+		}
+	}
+	val inDir = if inside.isEmpty() then "" else ", dir = \"\(inside)\""
+	val line = "@depends(\"\(name)\", git = \"\(url)\"\(inDir), version = \"\(chosen)\")"
+	// After the last `@depends`, or the last annotation, or before
+	// `package`.
+	var lastDepends: Option<i64> = .None
+	var last: Option<i64> = .None
+	for annotation in parsed.annotations {
+		last = annotation.span.hi as i64
+		if interner.resolve(annotation.name.sym) == "depends" then
+			lastDepends = last
+	}
+	val at = if lastDepends.isSome() then lastDepends else last
+
+	var changed = String()
+	match at {
+		.Some(end) => {
+			val lineEnd = match old.toStr()[end..].indexOf("\n") {
+				.Some(found) => end + found
+				.None => old.len()
+			}
+			changed.push(old.toStr()[0..lineEnd])
+			changed.push("\n")
+			changed.push(line)
+			changed.push(old.toStr()[lineEnd..])
+		}
+		.None => {
+			val .Some(written) = parsed.name else {
+				io::eprintln("error: `\(file)` has no `package NAME`")
+				return 1
+			}
+			val lineStart = match old.toStr()[0..written.span.lo as i64].lastIndexOf("\n") {
+				.Some(found) => found + 1
+				.None => 0
+			}
+			changed.push(old.toStr()[0..lineStart])
+			changed.push(line)
+			changed.push("\n")
+			changed.push(old.toStr()[lineStart..])
+		}
+	}
+	changed = laidOut(file, old, changed)
+	val status = resolvedAfter(root, old, changed, color)
+	if status == 0 then
+		io::println("added `\(name)` \(chosen)")
+
+	return status
+}
+
+/// `changed`, the text of `file` that was `old`, laid out as `wip fmt`
+/// lays it where `old` was: a manifest written by hand otherwise is left
+/// as it is but for the change.
+fn laidOut(file: str, old: str, changed: String): String = {
+	val .Ok(style) = formatStyle(file) else return changed
+	val .Ok(formatted) = fmt::format(old, style, true) else return changed
+	if formatted != old then
+		return changed
+
+	return match fmt::format(changed, style, true) {
+		.Ok(again) => again
+		.Err(_) => changed
+	}
+}
+
+/// `wip package update [NAME]`: the least version of each dependency the
+/// package's `package.wip` fetches by version, or of `name` alone, raised
+/// to the latest tagged release of its line; then resolved.
+fn updateCommand(root: str, name: Option<str>, color: bool): i64 = {
+	var scratch = manifestsOnly(root)
+	val .Some(ours) = manifest(root, scratch, Overlay()) else return 1
+	if reported(scratch, color) then
+		return 1
+
+	val file = path::join(root, "package.wip")
+	val .Ok(old) = fs::readFile(file) else {
+		io::eprintln("error: cannot read `\(file)`")
+		return 1
+	}
+	var edits: Vec<(Span, String)> = Vec()
+	var named = false
+	for dependency in ours.depends {
+		if name is .Some(only) && dependency.name != only then
+			continue
+
+		val .Git(url, dir, asked) = dependency.source else continue
+		named = true
+		val (.Least(least), .Some(span)) = (asked.clone(), dependency.versionSpan) else continue
+		val clone = match cloned(url, true) {
+			.Ok(clone) => clone
+			.Err(said) => {
+				io::eprintln("error: \(said)")
+				return 1
+			}
+		}
+		val versions = match taggedVersions(clone, dir) {
+			.Ok(versions) => versions
+			.Err(said) => {
+				io::eprintln("error: \(said)")
+				return 1
+			}
+		}
+		var latest = least.clone()
+		for tagged in versions do
+			if !tagged.isPre() && least.sameLine(tagged) && tagged.compare(latest).isMore() then
+				latest = tagged.clone()
+
+		if latest.compare(least).isMore() {
+			io::println("\(dependency.name) \(least) to \(latest)")
+			edits.push((span, "version = \"\(latest)\""))
+		}
+	}
+	if name is .Some(only) && !named {
+		io::eprintln("error: `\(file)` fetches no package `\(only)` from a repository")
+		return 1
+	}
+	if edits.isEmpty() then
+		io::println("each version asked for is the latest of its line")
+
+	// Spans are the manifest's, the first file read, so they begin at 0.
+	edits.sortBy((a, b) => a.0.lo > b.0.lo)
+	var changed = old.clone()
+	for (span, text) in edits {
+		var next = String::of(changed.toStr()[0..span.lo as i64])
+		next.push(text)
+		next.push(changed.toStr()[span.hi as i64..])
+		changed = next
+	}
+	return resolvedAfter(root, old, changed, color)
+}
+
+/// `wip package list`: each package of the program, its version and where
+/// it is, and what each package that depends on it asks for.
+fn listCommand(root: str, offline: bool, color: bool): i64 = {
+	if !offline && fetchLocked(root) is .Err(said) {
+		io::eprintln("error: \(said)")
+		return 1
+	}
+	var loaded = manifestsOnly(root)
+	val packages = packages(root, loaded, Overlay())
+	if reported(loaded, color) then
+		return 1
+
+	for (i, package) in packages.indexed() {
+		val name = match package.name {
+			.Some(name) => name.clone()
+			.None => "the program"
+		}
+		val version = match package.version {
+			.Some(version) => " \(version)"
+			.None => ""
+		}
+		val from = match package.fetched {
+			.Some(locked) if i > 0 => {
+				val inside = if locked.dir == "." then "" else ", `\(locked.dir)`"
+				", from \(locked.url)\(inside), at \(locked.commit[0..12])"
+			}
+			_ if i == 0 => ""
+			_ if package.within.isSome() => ", in the repository of what names it"
+			_ => ", at \(package.dir)"
+		}
+		io::println("\(name)\(version)\(from)")
+		for asker in packages {
+			val askerName = match asker.name {
+				.Some(name) => name.clone()
+				.None => "the program"
+			}
+			for (dependency, index, _) in asker.depends {
+				if index != i then
+					continue
+
+				for written in asker.dependencies do
+					if written.name == dependency then
+						io::println("  `\(askerName)` asks for \(askedText(written.source))")
+			}
+		}
+	}
+	return 0
+}
+
+/// What a dependency asks for, as `list` says it.
+fn askedText(source: &Source): String = match source {
+	.Path(dir) => "`\(dir)`"
+	.Git(url, asked, ..) => match asked {
+		.Least(version) => "\(version) of \(url)"
+		.Commit(rev) => "the commit \(rev) of \(url)"
+	}
+}

@@ -1,0 +1,350 @@
+// Fetching packages with `git`, the user's own, into wip's cache: a clone
+// of each repository, in `git/`, and the files of each commit a program
+// builds with, in `sources/`. Nothing of what is fetched runs. A build
+// reads the files and never writes them; `wip cache trim` removes what no
+// build used for a week, and the lock's commit and hash fetch the same
+// files again.
+
+import std::digest::{Sha256}
+import std::fs
+import std::io
+import std::path
+import std::process::{self, Command}
+
+/// The clone of the repository at `url` in the cache: `git/` and a hash of
+/// the URL.
+fn cloneDir(url: str): String = path::join(path::join(cacheDir(), "git"), hexOf(url.items())[0..24])
+
+/// What the cache holds of `commit`: its files, in `files`, and a file whose
+/// time is when a build last read them, `used`.
+fn sourcesOf(commit: str): String = path::join(path::join(cacheDir(), "sources"), commit)
+
+/// The repository's files at `commit`, in the cache.
+pub fn filesOf(commit: str): String = path::join(sourcesOf(commit), "files")
+
+/// Marks the files of `commit` as read by a build, for a trim to keep them.
+pub fn markSourcesUsed(commit: str) = markUsed(path::join(sourcesOf(commit), "used"))
+
+/// Runs `git` with `args`: what it wrote, or what it said went wrong.
+fn git(args: &[str]): Result<String, String> = {
+	val ran = match Command::of("git").args(args).env("GIT_TERMINAL_PROMPT", "0").output() {
+		.Ok(ran) => ran
+		.Err(error) => return .Err("cannot run `git`, which fetches a package: \(error)")
+	}
+	if !ran.exit.success() {
+		val said = ran.stderr.trim()
+		return .Err(if said.isEmpty() then "`git \(args[0])` failed" else said)
+	}
+	return ran.stdout
+}
+
+/// The clone of `url` in the cache, made where there is none, and brought
+/// up to date with the repository where `fresh` says: where it is.
+pub fn cloned(url: str, fresh: bool): Result<String, String> = {
+	val clone = cloneDir(url)
+	if isDirectory(clone) {
+		if fresh then
+			git(["--git-dir", clone.toStr(), "fetch", "--quiet", "--prune", "--force", "--tags"])?
+
+		return clone
+	}
+	if fs::makeDirs(path::parent(clone)) is .Err(error) then
+		return .Err("cannot make `\(path::parent(clone))`: \(error)")
+
+	// Made beside it and renamed into place, so that a clone a build broke
+	// off is never taken for one.
+	val partial = "\(clone).partial\(process::id())"
+	// After `--`, so that a URL a fetched package names is never taken for
+	// one of git's options.
+	if git(["clone", "--quiet", "--mirror", "--", url, partial.toStr()]) is .Err(said) {
+		fs::removeAll(partial)
+		return .Err("cannot fetch `\(url)`: \(said)")
+	}
+	if fs::rename(partial, clone).isErr() {
+		fs::removeAll(partial)
+		if !isDirectory(clone) then
+			return .Err("cannot keep the clone of `\(url)` in `\(clone)`")
+	}
+	return clone
+}
+
+/// The tags of the clone at `clone`.
+pub fn tagsOf(clone: str): Result<Vec<String>, String> = {
+	val listed = git(["--git-dir", clone, "tag", "--list"])?
+	return [
+		for line in listed.toStr().split("\n") do
+			if !line.trim().isEmpty() then
+				yield line.trim()
+	]
+}
+
+/// The commit `rev` names in the clone at `clone`, a tag or the start of a
+/// commit's id: its whole id, or nothing where there is none.
+pub fn commitOf(clone: str, rev: str): Option<String> = {
+	val asked = "\(rev)^{commit}"
+	val .Ok(said) = git([
+		"--git-dir",
+		clone,
+		"rev-parse",
+		"--verify",
+		"--quiet",
+		asked.toStr(),
+	]) else {
+		return .None
+	}
+	val commit = said.trim()
+	return if commit.isEmpty() then .None else commit
+}
+
+/// The text of the file at `file`, from the repository's root, at `commit`:
+/// nothing where it has none.
+pub fn fileAt(clone: str, commit: str, file: str): Option<String> = git([
+	"--git-dir",
+	clone,
+	"cat-file",
+	"blob",
+	"\(commit):\(file)".toStr(),
+]).toOption()
+
+/// The tag of `version` of the package at `dir` in its repository: `v1.2.0`
+/// at the root, and `dir/v1.2.0` in a directory, as Go tags a module in
+/// one.
+pub fn tagOf(dir: str, version: str): String =
+	if dir.isEmpty() then "v\(version)" else "\(dir)/v\(version)"
+
+/// The versions of the package at `dir` that the clone's tags name, each
+/// with its tag: a tag that is not a semantic version passed over.
+pub fn taggedVersions(clone: str, dir: str): Result<Vec<Version>, String> = {
+	val prefix = if dir.isEmpty() then "v" else "\(dir)/v"
+	val tags = tagsOf(clone)?
+	var versions: Vec<Version> = [
+		for tag in tags {
+			if tag.toStr().startsWith(prefix) &&
+				Version::parsed(tag.toStr()[prefix.len()..]) is .Some(version) {
+				yield version
+			}
+		}
+	]
+	versions.sort()
+	return versions
+}
+
+/// The files of `commit`, from the clone at `clone`, in the cache, put
+/// there where they are not: where they are, and their hash. Where
+/// `expected` says a hash and they hash otherwise, they are not kept.
+pub fn checkedOut(
+	clone: str,
+	commit: str,
+	expected: Option<str>,
+): Result<(String, String), String> = {
+	val files = filesOf(commit)
+	if isDirectory(files) {
+		val hash = treeHash(files)?
+		return (files, hash)
+	}
+
+	val sources = sourcesOf(commit)
+	if fs::makeDirs(path::parent(sources)) is .Err(error) then
+		return .Err("cannot make `\(path::parent(sources))`: \(error)")
+
+	// Written beside it and renamed into place, so that what a build reads
+	// is whole. Each file is the bytes git holds of it, as no checkout
+	// writes them, since one converts ends of lines and runs filters as the
+	// repository's `.gitattributes` and the machine's configuration say:
+	// the files hash alike everywhere. A link is written as a file of its
+	// target, as git does where a system makes none, so that it reaches
+	// nothing outside the cache.
+	val partial = "\(sources).partial\(process::id())"
+	val index = "\(partial).index"
+	val made = path::join(partial, "files")
+	if fs::makeDirs(made) is .Err(error) then
+		return .Err("cannot make `\(made)`: \(error)")
+
+	// Read into an index of its own, which checks each path as git checks
+	// one it checks out, and listed from it.
+	var listed = gitIndexed(index.toStr(), ["--git-dir", clone, "read-tree", commit])
+	if listed.isOk() then
+		listed = gitIndexed(index.toStr(), ["--git-dir", clone, "ls-files", "--stage", "-z"])
+
+	fs::removeFile(index)
+	val written = match move listed {
+		.Ok(entries) => blobsWritten(clone, entries, made)
+		.Err(said) => .Err(said)
+	}
+	if written is .Err(said) {
+		fs::removeAll(partial)
+		return .Err("cannot check out \(commit): \(said)")
+	}
+	val hash = treeHash(made)?
+	if expected is .Some(wanted) && wanted != hash {
+		fs::removeAll(partial)
+		return .Err("the files of \(commit) hash to `\(hash)`, and `package.lock` says `\(wanted)`")
+	}
+	fs::writeFile(path::join(partial, "used"), "")
+	if fs::rename(partial, sources).isErr() {
+		fs::removeAll(partial)
+		if !isDirectory(files) then
+			return .Err("cannot keep the files of \(commit) in `\(sources)`")
+	}
+	return (files, hash)
+}
+
+/// The files `entries` lists, as `ls-files --stage -z` writes them, each
+/// written under `into` as the bytes of its blob in the clone at `clone`;
+/// one git marks executable made so.
+fn blobsWritten(clone: str, entries: str, into: str): Result<void, String> = {
+	var files: Vec<(String, bool)> = Vec()
+	var ids = String()
+	for entry in entries.split("\0") {
+		if entry.isEmpty() then
+			continue
+
+		// `MODE ID STAGE`, a tab, and the path.
+		val .Some((about, name)) = entry.splitOnce("\t") else return .Err("git listed `\(entry)`")
+		val fields: Vec<str> = [
+			for field in about.split(" ") do
+				yield field
+		]
+		if fields.len() != 3 then
+			return .Err("git listed `\(entry)`")
+
+		// A submodule is a commit of another repository, which is not among
+		// this one's files.
+		if fields[0] == "160000" then
+			continue
+
+		if !isRepositoryFile(name) then
+			return .Err("`\(name)` is not a path a package's file may have")
+
+		files.push((name, fields[0] == "100755"))
+		ids.push(fields[1])
+		ids.push("\n")
+	}
+	if files.isEmpty() then
+		return
+
+	val ran = match Command::of("git").args(["--git-dir", clone, "cat-file", "--batch"])
+		.input(ids)
+		.output() {
+		.Ok(ran) => ran
+		.Err(error) => return .Err("cannot run `git`: \(error)")
+	}
+	if !ran.exit.success() then
+		return .Err(ran.stderr.trim())
+
+	// Each is `ID blob SIZE`, a line's end, its bytes, and another.
+	val out = ran.stdout.items()
+	var at = 0
+	for (name, executable) in files {
+		var end = at
+		while end < out.len() && out[end] != b'\n' do
+			end += 1
+
+		val header: Vec<str> = [
+			for part in str::fromBytes(out[at..end]).split(" ") do
+				yield part
+		]
+		val size =
+			if header.len() == 3 && header[1] == "blob" then header[2].toInt().unwrapOr(-1) else -1
+		if size < 0 || end + 1 + size > out.len() then
+			return .Err("git did not give the bytes of `\(name)`")
+
+		val start = end + 1
+		at = start + size + 1
+		val file = path::join(into, name)
+		if fs::makeDirs(path::parent(file)) is .Err(error) then
+			return .Err("cannot make `\(path::parent(file))`: \(error)")
+
+		if fs::writeBytes(file, out[start..start + size]) is .Err(error) then
+			return .Err("cannot write `\(file)`: \(error)")
+
+		if executable && fs::setMode(file, 0o755) is .Err(error) then
+			return .Err("cannot make `\(file)` executable: \(error)")
+	}
+	return
+}
+
+/// Whether `name`, a path git lists in a commit, is one a file may have on
+/// every system, under the directory it is written in: names joined by
+/// `/`, none empty, `.`, `..` or `.git`, and no `\` or `:`, which Windows
+/// reads as a separator and a drive.
+fn isRepositoryFile(name: str): bool = {
+	if name.contains("\\") || name.contains(":") then
+		return false
+
+	for part in name.split("/") do
+		if part.isEmpty() || part == "." || part == ".." || part.toLowercase() == ".git" then
+			return false
+
+	return true
+}
+
+/// Runs `git` with `args`, its index the file at `index` rather than the
+/// clone's, which a build never writes.
+fn gitIndexed(index: str, args: &[str]): Result<String, String> = {
+	val ran = match Command::of("git").args(args).env("GIT_INDEX_FILE", index).output() {
+		.Ok(ran) => ran
+		.Err(error) => return .Err("cannot run `git`: \(error)")
+	}
+	if !ran.exit.success() then
+		return .Err(ran.stderr.trim())
+
+	return ran.stdout
+}
+
+/// `sha256:` and the hash of the files under `dir`: each file's path from
+/// it, with `/` between names, sorted, then its bytes, each fed with its
+/// length.
+pub fn treeHash(dir: str): Result<String, String> = {
+	val entries = match fs::walk(dir) {
+		.Ok(entries) => entries
+		.Err(error) => return .Err("cannot read `\(dir)`: \(error)")
+	}
+	var names: Vec<String> = [
+		for entry in entries do
+			if !entry.isDirectory() then
+				yield entry.name.replace("\\", "/")
+	]
+	names.sort()
+	var hash = Sha256()
+	for name in names {
+		val bytes = match fs::readBytes(path::join(dir, name)) {
+			.Ok(bytes) => bytes
+			.Err(error) => return .Err("cannot read `\(path::join(dir, name))`: \(error)")
+		}
+		field(hash, name.toStr().items())
+		field(hash, bytes)
+	}
+	return "sha256:\(hex(hash.finish()))"
+}
+
+/// Fetches what the `package.lock` of the program at `entry` names and the
+/// cache does not hold, each commit's files hashed as the lock says: how
+/// many it fetched. A lock that cannot be read is left for the build to
+/// report.
+pub fn fetchLocked(entry: str): Result<i64, String> = {
+	val root = match fs::meta(entry) {
+		.Ok(meta) if meta.isDirectory() => entry
+		.Ok(_) => parentOf(entry)
+		.Err(_) => return 0
+	}
+	val .Ok(text) = fs::readFile(path::join(root, LOCK)) else return 0
+	var fetched = 0
+	for line in lockLines(text) {
+		val .Some(locked) = line.locked else continue
+		if isDirectory(filesOf(locked.commit)) then
+			continue
+
+		io::eprintln("fetching \(locked.name) \(locked.version) from \(locked.url)")
+		var clone = cloned(locked.url, false)?
+		if commitOf(clone, locked.commit).isNone() then
+			clone = cloned(locked.url, true)?
+
+		if commitOf(clone, locked.commit).isNone() then
+			return .Err("`\(locked.url)` has no commit \(locked.commit), which `package.lock` names for `\(locked.name)`")
+
+		checkedOut(clone, locked.commit, locked.hash.toStr())?
+		fetched += 1
+	}
+	return fetched
+}

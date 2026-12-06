@@ -27,7 +27,7 @@ extern "C" {
 	): i64
 	fn GetFileInformationByHandle(file: i64, information: &var FileInformation): c_int
 	fn GetFileSizeEx(file: i64, size: &var i64): c_int
-	fn SetFileInformationByHandle(file: i64, class: c_int, information: &i64, size: u32): c_int
+	fn SetFileInformationByHandle(file: i64, class: c_int, information: ptr<u8>, size: u32): c_int
 	fn FlushFileBuffers(file: i64): c_int
 	fn ReadFile(
 		file: i64,
@@ -111,6 +111,7 @@ extern struct FindData {
 val GENERIC_READ: u32 = 0x80000000
 val GENERIC_WRITE: u32 = 0x40000000
 val FILE_WRITE_ATTRIBUTES: u32 = 0x100
+val DELETE: u32 = 0x10000
 val FILE_APPEND_DATA: u32 = 4
 /// Shared to be read, written and removed or renamed.
 val SHARE_ALL: u32 = 7
@@ -141,8 +142,16 @@ val FIND_EX_SEARCH_NAME_MATCH: c_int = 0
 val FIND_FIRST_EX_LARGE_FETCH: u32 = 2
 /// `SetFileInformationByHandle`: where the file ends, an `i64`.
 val FILE_END_OF_FILE_INFO: c_int = 6
+val FILE_RENAME_INFO_EX: c_int = 22
+val FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u8 = 1
+val FILE_RENAME_FLAG_POSIX_SEMANTICS: u8 = 2
+/// Where a `FILE_RENAME_INFO`'s name begins: after its flags, a handle
+/// aligned to 8, and the name's length.
+val RENAME_NAME_AT: i64 = 20
 /// A read past the end, which is the end.
 val ERROR_HANDLE_EOF: u32 = 38
+val ERROR_NOT_SUPPORTED: u32 = 50
+val ERROR_INVALID_PARAMETER: u32 = 87
 val ERROR_FILE_NOT_FOUND: u32 = 2
 /// `FindNextFileA`: the directory has no entry left.
 val ERROR_NO_MORE_FILES: u32 = 18
@@ -210,8 +219,9 @@ extend File {
 
 /// The file `handle` is of, emptied.
 fn emptied(handle: i64): Result<void, io::IoError> = {
-	val end: i64 = 0
-	if SetFileInformationByHandle(handle, FILE_END_OF_FILE_INFO, end, 8) == 0 then
+	// `FILE_END_OF_FILE_INFO`: where its end is, as 64 bits.
+	val end: Vec<u8> = .filled(8, 0)
+	if SetFileInformationByHandle(handle, FILE_END_OF_FILE_INFO, end.items(), 8) == 0 then
 		return .Err(io::lastSystemError())
 
 	return
@@ -441,12 +451,8 @@ pub fn removeDir(path: str): Result<void, io::IoError> = {
 /// move over it, so it is made writable first, and read only again where
 /// the move fails all the same.
 pub fn rename(from: str, to: str): Result<void, io::IoError> = {
-	var source = String::of(from)
+	val .Err(failed) = moved(from, to) else return
 	var target = String::of(to)
-	if MoveFileExA(source.toCstring(), target.toCstring(), MOVEFILE_REPLACE_EXISTING) != 0 then
-		return
-
-	val failed = io::lastSystemError()
 	val attributes = GetFileAttributesA(target.toCstring())
 	if failed != .Denied ||
 		attributes == INVALID_ATTRIBUTES ||
@@ -456,12 +462,83 @@ pub fn rename(from: str, to: str): Result<void, io::IoError> = {
 	}
 
 	SetFileAttributesA(target.toCstring(), attributes & !FILE_ATTRIBUTE_READONLY)
+	val .Err(again) = moved(from, to) else return
+	SetFileAttributesA(target.toCstring(), attributes)
+	return .Err(again)
+}
+
+/// `from` moved to `to` once, over what is there, as a Unix moves it: by a
+/// handle to it, with POSIX's rules, so that a file another program has
+/// open, as a watcher or a virus scanner may for a moment, is replaced all
+/// the same, which `MoveFileExA` refuses. A link is moved, not what it
+/// names. Where the volume has no such rules, as one formatted FAT has
+/// not, it is moved by `MoveFileExA`.
+fn moved(from: str, to: str): Result<void, io::IoError> = {
+	var source = String::of(from)
+	val handle = CreateFileA(
+		source.toCstring(),
+		DELETE,
+		SHARE_ALL,
+		null,
+		OPEN_EXISTING,
+		FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if handle == INVALID_HANDLE then
+		return .Err(io::lastSystemError())
+
+	val info = renameInfo(to)
+	val done =
+		SetFileInformationByHandle(handle, FILE_RENAME_INFO_EX, info.items(), info.len() as u32) !=
+		0
+	val code = libc::GetLastError()
+	libc::CloseHandle(handle)
+	if done then
+		return
+
+	if code != ERROR_INVALID_PARAMETER && code != ERROR_NOT_SUPPORTED then
+		return .Err(io::systemError(code))
+
+	var target = String::of(to)
 	if MoveFileExA(source.toCstring(), target.toCstring(), MOVEFILE_REPLACE_EXISTING) != 0 then
 		return
 
-	val again = io::lastSystemError()
-	SetFileAttributesA(target.toCstring(), attributes)
-	return .Err(again)
+	return .Err(io::lastSystemError())
+}
+
+/// `FILE_RENAME_INFO`, to move a file to `path` over what is there: its
+/// flags, no directory the name is relative to, the name's length in
+/// bytes, and the name in UTF-16 with a NUL after it, which Windows reads
+/// to as it makes the path whole.
+fn renameInfo(path: str): Vec<u8> = {
+	var info: Vec<u8> = .filled(RENAME_NAME_AT, 0)
+	info[0] = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS
+	for c in path.chars() {
+		val code = c as u32
+		if code < 0x10000 then
+			pushUnit(info, code)
+		else {
+			val above = code - 0x10000
+			pushUnit(info, 0xD800 + (above >> 10))
+			pushUnit(info, 0xDC00 + (above & 0x3FF))
+		}
+	}
+	val length = info.len() - RENAME_NAME_AT
+	for i in 0..4 do
+		info[16 + i] = (length >> (8 * i)) as u8
+
+	pushUnit(info, 0)
+	// Its whole size, as the struct's is, a multiple of its alignment.
+	while info.len() % 8 != 0 do
+		info.push(0)
+
+	return info
+}
+
+/// A UTF-16 code unit, low byte first.
+fn pushUnit(into: &var Vec<u8>, unit: u32) = {
+	into.push(unit as u8)
+	into.push((unit >> 8) as u8)
 }
 
 /// Makes a symbolic link at `at` that names `target`, which is read as the

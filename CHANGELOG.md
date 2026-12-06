@@ -2,6 +2,61 @@
 
 Each version published, newest first.
 
+## 0.23.0 - 2026-12-06
+
+**Packages from git repositories:** `@depends` names a repository beside
+a directory, and a lock file says which commit of each a program builds
+with.
+
+- **`@depends("tui", git = "https://...", version = "0.3.0")`** takes
+  0.3.0 or a later version of the same line, read from the repository's
+  tags, `v0.3.0`, or `wip-tui/v0.3.0` with `dir = "wip-tui"` for a
+  package in a directory of it. `rev = "4f2a9c1"` names a commit instead;
+  a branch is refused.
+- **`wip package resolve`** chooses the latest of the least versions the
+  manifests ask for, reading only the manifests of the versions named, and
+  writes what it chose to `package.lock`, beside the program's
+  `package.wip`: a line a package, with its commit and the hash of its
+  files. Two lines of one package, or a commit and something else, are an
+  error that names each package that asked. A commit one of the program's
+  own packages asks for is the one every package takes.
+- **A build fetches what the lock names** and wip's cache does not hold,
+  with the user's own `git`, and checks each commit's hash; it never
+  chooses a version or writes the lock, and one that no longer agrees
+  with the manifests is an error that says to run `wip package resolve`.
+  `--offline` fetches nothing, and the language server never fetches.
+- **`wip package add`, `update` and `list`:** `add` writes a `@depends`
+  of the latest version tagged, or of `--version`, and resolves;
+  `update` raises a version to the latest of its line; `list` says each
+  package, its version, where it is from and who asked for what.
+- **A package of the program's own,** reached by `path`, is taken for a
+  remote one of its name, and a fetched package's paths stay in its
+  repository. Nothing a package holds runs when it is fetched or
+  resolved, and its files are the bytes of its commit, so that they hash
+  alike on every system.
+- **`@wip("0.23")`** says the oldest wip a package compiles with, and an
+  older one stops at the manifest rather than at a line of its code.
+- **The cache** keeps a clone of each repository and the files of each
+  commit; `wip cache trim` takes away what no build used for a week.
+
+**The language**
+
+- **`&var` is out of the grammar.** 0.22.0 refused it where the checker
+  saw it; the parser now reads `&` and refuses the `var` after it
+  (E0494), with the fix that takes it away.
+- **A temporary a branch of an `if` or an arm of a `match` makes** lives
+  to the end of its statement, as every temporary does, so a view of one
+  that the branch answers is read whole after the paths join:
+  `shown(if loud then "say \(name)".toStr() else name.toStr())`. It was
+  freed as the branch ended, and the program read freed memory.
+
+**The library**
+
+- **On Windows, `fs::rename` replaces a file another program has open,**
+  as on a Unix: a directory watcher or a virus scanner may hold one for a
+  moment, and writing a file beside its place and moving it there failed
+  now and then.
+
 ## 0.22.0 - 2026-12-06
 
 **An argument is written as itself:** a parameter's type says what a call

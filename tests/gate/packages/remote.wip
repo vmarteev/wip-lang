@@ -1,0 +1,517 @@
+// Packages fetched from git repositories: repositories made on disk,
+// tagged, and fetched by `file://`, so that nothing here needs the
+// network. Each item has a cache of its own, and git reads none of the
+// configuration of the machine it runs on.
+
+import std::fs
+import std::path
+import std::process::{Command}
+import check::{Gate, Ran, read, run, write, wrong}
+
+/// A cache, a repository and a program, under `root`, for one item.
+struct Remote {
+	root: String
+	/// The empty file git is given as its configuration.
+	config: String
+}
+
+extend Remote {
+	static fn of(root: str): Remote = {
+		write(root, "gitconfig", "")
+		return Remote(root:, config: path::join(root, "gitconfig"))
+	}
+
+	/// `command` with the item's cache, and git's configuration its own.
+	fn hermetic(command: Command, cache: str): Command = command.env(
+		"WIP_CACHE_DIR",
+		path::join(self.root, cache),
+	)
+		.env("GIT_CONFIG_GLOBAL", self.config)
+		.env("GIT_CONFIG_NOSYSTEM", "1")
+
+	/// `wip` with `args` in the directory `dir` under the root, its cache
+	/// `cache`.
+	fn wip(gate: &Gate, dir: str, cache: str, args: &[str]): Ran = run(
+		self.hermetic(gate.command(path::join(self.root, dir), args), cache),
+	)
+
+	/// `git` with `args` in `dir` under the root: whether it succeeded.
+	fn git(dir: str, args: &[str]): bool = {
+		val command = Command::of("git").args([
+			"-c",
+			"user.name=gate",
+			"-c",
+			"user.email=gate@example.com",
+			"-c",
+			"commit.gpgsign=false",
+			"-c",
+			"tag.gpgsign=false",
+		])
+			.args(args)
+			.directory(path::join(self.root, dir))
+		return run(self.hermetic(command, "cache")).exit.success()
+	}
+
+	/// Commits what is in `dir` and tags it `tag`, where one is given.
+	fn commit(dir: str, tag: str): bool =
+		self.git(dir, ["add", "-A"]) &&
+		self.git(dir, ["commit", "-q", "-m", "step"]) &&
+		(tag.isEmpty() || self.git(dir, ["tag", tag]))
+
+	/// The URL of the repository in `dir` under the root, a whole path
+	/// with `/` between its names: `file:///C:/...` on Windows.
+	fn url(dir: str): String = {
+		val full = path::join(self.root, dir).replace("\\", "/")
+		return if full.toStr().startsWith("/") then "file://\(full)" else "file:///\(full)"
+	}
+
+	/// `repo`, a repository of two packages: `tui`, in `wip-tui`, tagged
+	/// 0.3.0, 0.3.2 and 0.3.5, its `screen` saying its version; and `lib`, at
+	/// the root, tagged 1.0.0, which asks for `tui` 0.3.2 by its repository.
+	fn repository(): bool = {
+		val root = self.root.toStr()
+		if !self.git("", ["init", "-q", "repo"]) then
+			return false
+
+		write(root, "repo/wip-tui/package.wip", "@version(\"0.3.0\")\npackage tui\n")
+		write(root, "repo/wip-tui/screen/screen.wip", "pub fn version(): str = package::VERSION\n")
+		write(root, "repo/package.wip", "@version(\"0.9.0\")\npackage lib\n")
+		write(
+			root,
+			"repo/helper/helper.wip",
+			"import tui::screen\n\npub fn said(): String = \"lib sees tui \\(screen::version())\"\n",
+		)
+		if !self.commit("repo", "wip-tui/v0.3.0") then
+			return false
+
+		write(root, "repo/wip-tui/package.wip", "@version(\"0.3.2\")\npackage tui\n")
+		if !self.commit("repo", "wip-tui/v0.3.2") then
+			return false
+
+		write(root, "repo/package.wip", "@version(\"1.0.0\")\n@depends(\"tui\", git = \"\(self.url("repo"))\", dir = \"wip-tui\", version = \"0.3.2\")\npackage lib\n")
+		if !self.commit("repo", "v1.0.0") then
+			return false
+
+		write(root, "repo/wip-tui/package.wip", "@version(\"0.3.5\")\npackage tui\n")
+		return self.commit("repo", "wip-tui/v0.3.5")
+	}
+
+	/// `app`, a program that asks for `tui` at `least` and for `lib` 1.0.0,
+	/// and prints what each sees.
+	fn program(least: str) = {
+		val root = self.root.toStr()
+		write(root, "app/package.wip", "@version(\"0.1.0\")\n@depends(\"tui\", git = \"\(self.url("repo"))\", dir = \"wip-tui\", version = \"\(least)\")\n@depends(\"lib\", git = \"\(self.url("repo"))\", version = \"1.0.0\")\npackage app\n")
+		write(
+			root,
+			"app/main.wip",
+			"import std::io\nimport tui::screen\nimport lib::helper\n\nfn main() = {\n    io::println(\"app sees tui \\(screen::version())\")\n    io::println(helper::said())\n}\n",
+		)
+	}
+}
+
+/// Whether git runs here: the items need it, and say they are passed over
+/// where it does not.
+fn hasGit(): bool = run(Command::of("git").arg("--version")).exit.success()
+
+/// The latest of the least versions asked for is chosen, though a later
+/// one is tagged: `app` asks for `tui` 0.3.0 and `lib` for 0.3.2, and both
+/// see 0.3.2. The lock says so in a line a package, and `list` says who
+/// asked for what.
+pub fn remoteChosen(gate: &Gate, root: str): Option<String> = {
+	if !hasGit() then
+		return .None
+
+	val remote = Remote::of(root)
+	if !remote.repository() then
+		return .Some("the repository could not be made")
+
+	remote.program("0.3.0")
+	val resolved = remote.wip(gate, "app", "cache", ["package", "resolve"])
+	if !resolved.exit.success() then
+		return wrong("`wip package resolve`", resolved)
+
+	val lock = read(root, "app/package.lock")
+	val lines: Vec<str> = [
+		for line in lock.toStr().split("\n") do
+			if !line.isEmpty() && !line.startsWith("#") then
+				yield line
+	]
+	if lines.len() != 2 ||
+		!lines[0].startsWith("lib 1.0.0 ") ||
+		!lines[1].startsWith("tui 0.3.2 ") ||
+		!lines[1].contains(" wip-tui ") ||
+		!lines[1].contains(" sha256:") {
+		return .Some("`package.lock` is not what was chosen:\n\(lock)")
+	}
+	val ran = remote.wip(gate, "app", "cache", ["run", "."])
+	if ran.stdout != "app sees tui 0.3.2\nlib sees tui 0.3.2\n" then
+		return wrong("`wip run`", ran)
+
+	val listed = remote.wip(gate, "app", "cache", ["package", "list"])
+	for said in [
+		"tui 0.3.2, from ",
+		"`app` asks for 0.3.0 of",
+		"`lib` asks for 0.3.2 of",
+		"lib 1.0.0, from ",
+	] do
+		if !listed.stdout.contains(said) then
+			return wrong("`wip package list` does not say \"\(said)\"", listed)
+
+	return .None
+}
+
+/// A build fetches what the lock names and the cache does not hold, the
+/// files hashed as the lock says; `--offline` fetches nothing; a trim
+/// removes what no build used for a week, and a build fetches it again;
+/// and files that hash otherwise are refused.
+pub fn remoteFetchedByABuild(gate: &Gate, root: str): Option<String> = {
+	if !hasGit() then
+		return .None
+
+	val remote = Remote::of(root)
+	if !remote.repository() then
+		return .Some("the repository could not be made")
+
+	remote.program("0.3.0")
+	val resolved = remote.wip(gate, "app", "cache", ["package", "resolve"])
+	if !resolved.exit.success() then
+		return wrong("`wip package resolve`", resolved)
+
+	val offline = remote.wip(gate, "app", "empty", ["check", "--offline", "--color", "never", "."])
+	if offline.exit.success() || !offline.stderr.contains("`tui` 0.3.2 is not fetched") then
+		return wrong("`wip check --offline` with nothing fetched", offline)
+
+	val ran = remote.wip(gate, "app", "fresh", ["run", "."])
+	if ran.stdout != "app sees tui 0.3.2\nlib sees tui 0.3.2\n" ||
+		!ran.stderr.contains("fetching tui 0.3.2 from") {
+		return wrong("`wip run` with nothing fetched", ran)
+	}
+	// What no build used for a week goes in a trim, a commit's files whole,
+	// and the next build fetches them again.
+	val sources = path::join(root, "fresh/sources")
+	val .Ok(entries) = fs::walk(sources) else return .Some("nothing was fetched into `\(sources)`")
+	for entry in entries do
+		fs::setModified(path::join(sources, entry.name), std::time::now() - 30 * 24 * 3600, 0)
+
+	val trimmed = remote.wip(gate, "app", "fresh", ["cache", "trim"])
+	val left = fs::walk(sources).unwrapOr(Vec()).len()
+	if !trimmed.exit.success() || left != 0 then
+		return wrong("`wip cache trim` left \(left) files of the sources no build used", trimmed)
+
+	val again = remote.wip(gate, "app", "fresh", ["run", "."])
+	if again.stdout != "app sees tui 0.3.2\nlib sees tui 0.3.2\n" ||
+		!again.stderr.contains("fetching tui 0.3.2 from") {
+		return wrong("`wip run` after a trim", again)
+	}
+	val lock = read(root, "app/package.lock")
+	val start = lock.toStr().indexOf("sha256:").unwrapOr(0) + 7
+	var changed = String::of(lock.toStr()[0..start])
+	changed.push(if lock.toStr()[start..start + 1] == "0" then "1" else "0")
+	changed.push(lock.toStr()[start + 1..])
+	write(root, "app/package.lock", changed)
+	val tampered = remote.wip(gate, "app", "third", ["check", "--color", "never", "."])
+	if tampered.exit.success() || !tampered.stderr.contains("and `package.lock` says") then
+		return wrong("`wip check` of files that hash otherwise", tampered)
+
+	return .None
+}
+
+/// A build never chooses and never writes the lock: without one, or where
+/// a manifest asks for more than it says, it is refused, naming the command
+/// that writes it.
+pub fn remoteLockStale(gate: &Gate, root: str): Option<String> = {
+	if !hasGit() then
+		return .None
+
+	val remote = Remote::of(root)
+	if !remote.repository() then
+		return .Some("the repository could not be made")
+
+	remote.program("0.3.0")
+	val none = remote.wip(gate, "app", "cache", ["check", "--color", "never", "."])
+	if none.exit.success() ||
+		!none.stderr.contains("this program has no `package.lock`") ||
+		!none.stderr.contains("wip package resolve") {
+		return wrong("`wip check` without a lock", none)
+	}
+	val resolved = remote.wip(gate, "app", "cache", ["package", "resolve"])
+	if !resolved.exit.success() then
+		return wrong("`wip package resolve`", resolved)
+
+	val lock = read(root, "app/package.lock")
+	remote.program("0.3.5")
+	val stale = remote.wip(gate, "app", "cache", ["check", "--color", "never", "."])
+	if stale.exit.success() ||
+		!stale.stderr.contains(
+			"`package.lock` chose `tui` 0.3.2, and this asks for 0.3.5 or later of 0.3",
+		) {
+		return wrong("`wip check` with a stale lock", stale)
+	}
+	if read(root, "app/package.lock") != lock then
+		return .Some("a build wrote the lock")
+
+	return .None
+}
+
+/// What resolving refuses: two lines of one package, a tag whose
+/// `package.wip` says another version, and a path that leaves a fetched
+/// repository.
+pub fn remoteRefused(gate: &Gate, root: str): Option<String> = {
+	if !hasGit() then
+		return .None
+
+	val remote = Remote::of(root)
+	if !remote.repository() then
+		return .Some("the repository could not be made")
+
+	val repo = remote.url("repo")
+	write(root, "repo/wip-tui/package.wip", "@version(\"0.4.0\")\npackage tui\n")
+	write(root, "repo/package.wip", "@version(\"2.0.0\")\n@depends(\"tui\", git = \"\(repo)\", dir = \"wip-tui\", version = \"0.4.0\")\npackage lib\n")
+	if !remote.commit("repo", "wip-tui/v0.4.0") || !remote.git("repo", ["tag", "v2.0.0"]) then
+		return .Some("the repository could not be tagged")
+
+	write(
+		root,
+		"repo/package.wip",
+		"@version(\"2.0.1\")\n@depends(\"out\", path = \"../../out\")\npackage lib\n",
+	)
+	if !remote.commit("repo", "v2.1.0") then
+		return .Some("the repository could not be tagged")
+
+	for (lib, says) in [
+		("2.0.0", "`tui` is asked for in two lines, 0.3 and 0.4, and a program holds one"),
+		("2.1.0", "the tag `v2.1.0` of `\(repo)` is version 2.0.1 by its `package.wip`"),
+	] {
+		write(root, "app/package.wip", "@depends(\"tui\", git = \"\(repo)\", dir = \"wip-tui\", version = \"0.3.0\")\n@depends(\"lib\", git = \"\(repo)\", version = \"\(lib)\")\npackage app\n")
+		val resolved = remote.wip(gate, "app", "cache", ["package", "resolve", "--color", "never"])
+		if resolved.exit.success() || !resolved.stderr.contains(says) then
+			return wrong("`wip package resolve` of `lib` \(lib)", resolved)
+	}
+	write(
+		root,
+		"repo/package.wip",
+		"@version(\"2.2.0\")\n@depends(\"out\", path = \"../../out\")\npackage lib\n",
+	)
+	if !remote.commit("repo", "v2.2.0") then
+		return .Some("the repository could not be tagged")
+
+	write(root, "app/package.wip", "@depends(\"lib\", git = \"\(repo)\", version = \"2.2.0\")\npackage app\n")
+	val leaves = remote.wip(gate, "app", "cache", ["package", "resolve", "--color", "never"])
+	if leaves.exit.success() ||
+		!leaves.stderr.contains("`../../out` leaves the repository `lib` is fetched from") {
+		return wrong("`wip package resolve` of a path that leaves its repository", leaves)
+	}
+
+	if fs::exists(path::join(root, "app/package.lock")) then
+		return .Some("a resolve that failed wrote the lock")
+
+	return .None
+}
+
+/// The program's path wins over a remote package of the same name: `lib`,
+/// fetched, asks for `tui` by its repository, and the program's own `tui`
+/// is the one both see, with no line in the lock; resolving says so.
+pub fn remoteLocalWins(gate: &Gate, root: str): Option<String> = {
+	if !hasGit() then
+		return .None
+
+	val remote = Remote::of(root)
+	if !remote.repository() then
+		return .Some("the repository could not be made")
+
+	write(root, "tui/package.wip", "@version(\"0.3.9\")\npackage tui\n")
+	write(
+		root,
+		"tui/screen/screen.wip",
+		"pub fn version(): String = \"local \\(package::VERSION)\"\n",
+	)
+	write(root, "app/package.wip", "@depends(\"tui\", path = \"../tui\")\n@depends(\"lib\", git = \"\(remote.url("repo"))\", version = \"1.0.0\")\npackage app\n")
+	write(
+		root,
+		"app/main.wip",
+		"import std::io\nimport tui::screen\nimport lib::helper\n\nfn main() = {\n    io::println(screen::version())\n    io::println(helper::said())\n}\n",
+	)
+	val resolved = remote.wip(gate, "app", "cache", ["package", "resolve"])
+	if !resolved.exit.success() ||
+		!resolved.stderr.contains("`tui` is `../tui`, a local package, for what `lib` asks") {
+		return wrong("`wip package resolve`", resolved)
+	}
+
+	val lock = read(root, "app/package.lock")
+	if lock.toStr().contains("\ntui ") then
+		return .Some("the lock has a line of the local package:\n\(lock)")
+
+	val ran = remote.wip(gate, "app", "cache", ["run", "."])
+	if ran.stdout != "local 0.3.9\nlib sees tui local 0.3.9\n" then
+		return wrong("`wip run`", ran)
+
+	return .None
+}
+
+/// `add` writes the `@depends` after the manifest's last annotation, where
+/// it has none, and resolves, and `update` raises a version
+/// to the latest of its line, and resolves; a commit is named by `rev`.
+pub fn remoteAddedAndUpdated(gate: &Gate, root: str): Option<String> = {
+	if !hasGit() then
+		return .None
+
+	val remote = Remote::of(root)
+	if !remote.repository() then
+		return .Some("the repository could not be made")
+
+	val repo = remote.url("repo")
+	write(root, "app/package.wip", "@version(\"0.1.0\")\n@format(width = 100)\npackage app\n")
+	write(
+		root,
+		"app/main.wip",
+		"import std::io\nimport tui::screen\n\nfn main() = io::println(screen::version())\n",
+	)
+	val added = remote.wip(gate, "app", "cache", [
+		"package",
+		"add",
+		repo.toStr(),
+		"--dir",
+		"wip-tui",
+		"--version",
+		"0.3.0",
+	])
+	val manifest = read(root, "app/package.wip")
+	if !added.exit.success() ||
+		!manifest.startsWith("@version(\"0.1.0\")\n@format(width = 100)\n@depends(\"tui\", ") ||
+		!manifest.contains("dir = \"wip-tui\"") ||
+		!manifest.contains("version = \"0.3.0\"") ||
+		!manifest.endsWith("\npackage app\n") {
+		return wrong("`wip package add`", added)
+	}
+
+	val updated = remote.wip(gate, "app", "cache", ["package", "update"])
+	if !updated.exit.success() ||
+		!updated.stdout.contains("tui 0.3.0 to 0.3.5") ||
+		!read(root, "app/package.wip").contains("version = \"0.3.5\"") {
+		return wrong("`wip package update`", updated)
+	}
+	val ran = remote.wip(gate, "app", "cache", ["run", "."])
+	if ran.stdout != "0.3.5\n" then
+		return wrong("`wip run` after the update", ran)
+
+	// A commit, by the start of its id; and a branch, refused.
+	val .Ok(id) = Command::of("git").args(["rev-parse", "wip-tui/v0.3.2"])
+		.directory(path::join(root, "repo"))
+		.output() else {
+		return .Some("the commit could not be read")
+	}
+	val commit = id.stdout.trim()
+	write(root, "app/package.wip", "@depends(\"tui\", git = \"\(repo)\", dir = \"wip-tui\", rev = \"\(commit[0..10])\")\npackage app\n")
+	val byCommit = remote.wip(gate, "app", "cache", ["package", "resolve"])
+	if !byCommit.exit.success() ||
+		!read(root, "app/package.lock").contains("tui 0.3.2 \(repo) wip-tui \(commit) ") {
+		return wrong("`wip package resolve` of a commit", byCommit)
+	}
+
+	write(root, "app/package.wip", "@depends(\"tui\", git = \"\(repo)\", dir = \"wip-tui\", rev = \"main\")\npackage app\n")
+	val branch = remote.wip(gate, "app", "cache", ["check", "--color", "never", "."])
+	if branch.exit.success() || !branch.stderr.contains("`main` is not a commit") then
+		return wrong("`wip check` of a branch", branch)
+
+	return .None
+}
+
+/// A fetched package's files are the bytes its commit holds, not what a
+/// checkout would write: a repository whose `.gitattributes` asks for CRLF
+/// in a checkout gives its files with the LF it keeps, so that they hash
+/// alike on every system.
+pub fn remoteBytesAsCommitted(gate: &Gate, root: str): Option<String> = {
+	if !hasGit() then
+		return .None
+
+	val remote = Remote::of(root)
+	if !remote.repository() then
+		return .Some("the repository could not be made")
+
+	write(root, "repo/.gitattributes", "* text eol=crlf\n")
+	write(root, "repo/wip-tui/package.wip", "@version(\"0.3.6\")\npackage tui\n")
+	if !remote.commit("repo", "wip-tui/v0.3.6") then
+		return .Some("the repository could not be tagged")
+
+	remote.program("0.3.6")
+	val resolved = remote.wip(gate, "app", "cache", ["package", "resolve"])
+	if !resolved.exit.success() then
+		return wrong("`wip package resolve`", resolved)
+
+	val sources = path::join(root, "cache/sources")
+	val .Ok(entries) = fs::walk(sources) else return .Some("nothing was fetched into `\(sources)`")
+	var seen = 0
+	for entry in entries {
+		if !entry.name.endsWith("screen.wip") then
+			continue
+
+		seen += 1
+		val text = read(sources, entry.name)
+		if text.contains("\r") then
+			return .Some("`\(entry.name)` was written with CRLF, as a checkout writes it")
+	}
+	if seen == 0 then
+		return .Some("no `screen.wip` was fetched into `\(sources)`")
+
+	val ran = remote.wip(gate, "app", "cache", ["run", "."])
+	if ran.stdout != "app sees tui 0.3.6\nlib sees tui 0.3.6\n" then
+		return wrong("`wip run`", ran)
+
+	return .None
+}
+
+/// A commit the program asks for is the one every package takes: `app`
+/// names `tui` 0.3.0's commit, and `lib`, which asks for 0.3.2, builds
+/// with it too. Two of the program's own packages that name two commits
+/// of one package are refused.
+pub fn remoteCommitPinned(gate: &Gate, root: str): Option<String> = {
+	if !hasGit() then
+		return .None
+
+	val remote = Remote::of(root)
+	if !remote.repository() then
+		return .Some("the repository could not be made")
+
+	val repo = remote.url("repo")
+	val commits: Vec<String> = [for tag in ["wip-tui/v0.3.0", "wip-tui/v0.3.2"] {
+		val said = Command::of("git").args(["rev-parse", tag])
+			.directory(path::join(root, "repo"))
+			.output()
+		if said is .Ok(ran) then
+			yield ran.stdout.trim()
+	}]
+	if commits.len() != 2 then
+		return .Some("the commits could not be read")
+
+	remote.program("0.3.0")
+	write(root, "app/package.wip", "@depends(\"tui\", git = \"\(repo)\", dir = \"wip-tui\", rev = \"\(commits[0])\")\n@depends(\"lib\", git = \"\(repo)\", version = \"1.0.0\")\npackage app\n")
+	val resolved = remote.wip(gate, "app", "cache", ["package", "resolve"])
+	if !resolved.exit.success() ||
+		!read(root, "app/package.lock").contains("tui 0.3.0 \(repo) wip-tui \(commits[0]) ") {
+		return wrong("`wip package resolve` of a commit the program names", resolved)
+	}
+
+	val ran = remote.wip(gate, "app", "cache", ["run", "."])
+	if ran.stdout != "app sees tui 0.3.0\nlib sees tui 0.3.0\n" then
+		return wrong("`wip run` of what was resolved", ran)
+
+	write(root, "tool/package.wip", "@depends(\"tui\", git = \"\(repo)\", dir = \"wip-tui\", rev = \"\(commits[1])\")\npackage tool\n")
+	write(
+		root,
+		"tool/version/version.wip",
+		"import tui::screen\n\npub fn said(): str = screen::version()\n",
+	)
+	write(root, "app/package.wip", "@depends(\"tui\", git = \"\(repo)\", dir = \"wip-tui\", rev = \"\(commits[0])\")\n@depends(\"tool\", path = \"../tool\")\npackage app\n")
+	write(
+		root,
+		"app/main.wip",
+		"import std::io\nimport tool::version\n\nfn main() = io::println(version::said())\n",
+	)
+	val two = remote.wip(gate, "app", "cache", ["package", "resolve", "--color", "never"])
+	if two.exit.success() ||
+		!two.stderr.contains("`tui` is asked for at two commits by this program's own packages") {
+		return wrong("`wip package resolve` of two commits the program's packages name", two)
+	}
+
+	return .None
+}

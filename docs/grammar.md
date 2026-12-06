@@ -545,8 +545,11 @@ cast        = unary ( ( "as" | "as%" ) type )* ;
                                          (* numeric conversions; `as%` keeps
                                            the low bits, and is one token;
                                            the type takes no typeArgs, see R7 *)
-unary       = ( "-" | "!" | "&" "var"? | "move" | "own" ) unary
+unary       = ( "-" | "!" | "&" | "move" | "own" ) unary
             | postfix ;
+            (* `var` after `&` is not written: a parameter's type says it
+               writes what it is given, and a C pointer's whether C writes;
+               the parser refuses it, with the fix that takes it away *)
             (* `own` before a lambda makes an owned closure, which holds what
                it captured on the heap *)
 postfix     = primary ( "." fieldName typeArgs? | "." INT | "(" args? ")" | "[" index "]" | "?" )* ;

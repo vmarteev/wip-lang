@@ -13,8 +13,7 @@ import syntax::{
 	NEEDLESS_WRAPPER,
 	OWNED_DYN_VIEW,
 	Span,
-	UNSATISFIED_CONSTRAINT,
-	WRITE_NOT_DECLARED
+	UNSATISFIED_CONSTRAINT
 }
 
 extend Lowerer {
@@ -96,31 +95,27 @@ extend Lowerer {
 		return self.coerceTo(id, expected, context, true)
 	}
 
-	/// An argument given to a reference parameter, without the `&` or `&var`
-	/// it was written with: the parameter's type says what is lent, and the
-	/// mark is refused, with a fix that takes it away. An `&` before a call's
-	/// answer is refused by a code of its own, and kept here, for that.
+	/// An argument given to a reference parameter, without the `&` it was
+	/// written with: the parameter's type says what is lent, and the mark is
+	/// refused, with a fix that takes it away. An `&` before a call's answer
+	/// is refused by a code of its own, and kept here, for that.
 	var fn unmarked(e: ast::ExprId): ast::ExprId = {
-		val .Unary(op, operand, ..) = self.ast.exprs[e].kind else return e
-		if op !is .Ref | .RefVar then
-			return e
-
+		val .Unary(op: .Ref, operand, ..) = self.ast.exprs[e].kind else return e
 		var written = operand
 		while self.ast.exprs[written].kind is .Paren(inner) do
 			written = inner
 
-		if op == .Ref && self.ast.exprs[written].kind is .Call(..) then
+		if self.ast.exprs[written].kind is .Call(..) then
 			return e
 
 		val mark = Span::new(self.ast.exprs[e].span.lo, self.ast.exprs[operand].span.lo)
-		val text = op.text()
 		self.report(
 			Diagnostic::error(
 				ARGUMENT_MARKED,
-				"`\(text)` before an argument a reference parameter takes",
+				"`&` before an argument a reference parameter takes",
 				mark,
 				"the parameter's type says what is lent",
-			).withFix("remove the `\(text)`", [Edit::replace(mark, String())]).withNote(
+			).withFix("remove the `&`", [Edit::replace(mark, String())]).withNote(
 				"a parameter declared `&T` reads what it is given and one declared `&var T` writes it, so the argument is written as itself",
 			),
 		)
@@ -148,8 +143,8 @@ extend Lowerer {
 	}
 
 	/// An argument written as itself where a reference parameter takes it:
-	/// the place lent as `&place` or `&var place` would lend it, the
-	/// parameter's type saying which. What is lent to write must be
+	/// the place lent to read or to write, the parameter's type saying
+	/// which. What is lent to write must be
 	/// writable, and a call's answer given to a `&var` lends its place
 	/// through the half that writes. Nothing where the argument is not a
 	/// place's shape, or a call's where a `&` is taken, which is passed as it
@@ -295,7 +290,7 @@ extend Lowerer {
 		return if negative then magnitude <= to.minMagnitude() else magnitude <= to.max()
 	}
 
-	/// `&x` or `&var x` where a C function takes a `ptr<T>`, or a C struct's
+	/// `&x` where a C function takes a `ptr<T>`, or a C struct's
 	/// field is one: the address of the place, lent for the call as a
 	/// reference argument is, or borrowed by the struct, where `x` is a `T`,
 	/// or an array or a slice of them, whose first element's address it is;
@@ -312,29 +307,17 @@ extend Lowerer {
 		val .Ptr(inner: pointee, writes) = self.kind(declared) else return .None
 		val file = self.ast
 		val expr = &file.exprs[e]
-		val .Unary(op: written, operand, opSpan) = expr.kind else {
+		val .Unary(op: .Ref, operand, ..) = expr.kind else {
 			return if bare then self.placeToC(e, declared, context, .None) else .None
 		}
-		if written !is .Ref | .RefVar then
-			return if bare then self.placeToC(e, declared, context, .None) else .None
-
-		// A `&var` where the pointer has no `var`: the program says that C
-		// writes, and the declaration that it reads.
-		if written == .RefVar && !writes then
-			self.writeNotDeclared(opSpan, declared, context)
-
 		// A call's typed pointer takes the place written as itself, and the
-		// mark goes; where `&` stays, the pointer's type says what `var` said.
-		val typed = bare && pointee != UNIT && self.kind(pointee) !is .Opaque(..)
-		if typed {
-			val mark: Option<(Span, str)> =
-				if written == .Ref || writes then
-					(Span::new(expr.span.lo, file.exprs[operand].span.lo), written.text())
-				else .None
+		// mark goes; where `&` stays, the pointer's type says whether C
+		// writes.
+		if bare && pointee != UNIT && self.kind(pointee) !is .Opaque(..) {
+			val mark = Span::new(expr.span.lo, file.exprs[operand].span.lo)
 			if self.placeToC(operand, declared, context, mark) is .Some(lent) then
 				return lent
-		} else if written == .RefVar && writes then
-			self.pointerMarked(Span::new(opSpan.lo + 1, file.exprs[operand].span.lo), "var")
+		}
 
 		// A number literal's variable lent here is the number C takes.
 		if self.waitingLiteral(operand) is .Some(local) then
@@ -346,10 +329,10 @@ extend Lowerer {
 				at: file.exprs[operand].span,
 			)
 
-		var lent = self.reference(written, operand, .None, expr.span, true)
+		var lent = self.reference(operand, .None, expr.span, true)
 		// `&place` where C writes through the pointer lends it to be written;
 		// a value a call makes has no place, which `&` was refused for.
-		if writes && written == .Ref then
+		if writes then
 			lent = match self.state.body.exprs[lent].kind {
 				.Ref(place) => {
 					if self.placeRoot(place) !is .NotAPlace then
@@ -372,42 +355,19 @@ extend Lowerer {
 		return .Some(if fits then lent else self.coerceTo(lent, declared, context, true))
 	}
 
-	/// `&`, `&var` or `var`, `mark`, before a place given to a C pointer whose
-	/// type says it: refused, with the fix that takes it away.
-	var fn pointerMarked(mark: Span, text: str) = {
-		val message: String =
-			if text == "var" then "`var` after `&` where the pointer's type says C writes"
-			else "`\(text)` before an argument a reference parameter takes"
-		val label =
-			if text == "var" then "the pointer's type says that C writes"
-			else "the parameter's type says what is lent"
+	/// `&`, at `mark`, before a place given to a C pointer whose type says
+	/// what is lent: refused, with the fix that takes it away.
+	var fn pointerMarked(mark: Span) = {
 		self.report(
-			Diagnostic::error(ARGUMENT_MARKED, message, mark, label).withFix(
-				"remove the `\(text)`",
-				[Edit::replace(mark, String())],
-			).withNote(
+			Diagnostic::error(
+				ARGUMENT_MARKED,
+				"`&` before an argument a reference parameter takes",
+				mark,
+				"the parameter's type says what is lent",
+			).withFix("remove the `&`", [Edit::replace(mark, String())]).withNote(
 				"a C function's `ptr<T>` reads the place it is given and its `ptr<var T>` writes it, so a place of what it points at is written as itself; where `&` stays, at a `ptr<void>` or a C struct's field, the pointer's type says whether C writes",
 			),
 		)
-	}
-
-	/// `&var`, at `mark`, given to `declared`, a pointer without `var`: the
-	/// mark says that C writes and the pointer that it reads, and only the
-	/// C declaration says which is right, so nothing is fixed here.
-	var fn writeNotDeclared(mark: Span, declared: Ty, context: Option<(Span, str)>) = {
-		val .Ptr(inner: pointee, ..) = self.kind(declared) else return
-		val pointer = self.program.tyName(declared, self.interner)
-		val writing = "ptr<var \(self.program.tyName(pointee, self.interner))>"
-		var diagnostic = Diagnostic::error(
-			WRITE_NOT_DECLARED,
-			"`&var` given to a pointer declared `\(pointer)`",
-			mark,
-			"says that C writes through it",
-		).withNote("this `&var` says that C writes through the pointer, and the pointer is declared `\(pointer)`, C's `const`, which it reads through").withHelp("declare it `\(writing)` if C writes, or take the `var` away if C only reads")
-		if context is .Some((span, _)) then
-			diagnostic = diagnostic.withSecondary(span, "declared `\(pointer)` here")
-
-		self.report(diagnostic)
 	}
 
 	/// A call's argument written as itself where a C function takes a
@@ -418,7 +378,7 @@ extend Lowerer {
 	/// call makes is lent for the call, and refused where C would write it.
 	/// Nothing for a `ptr<void>`, where a pointer could mean itself or its
 	/// address, nor for a pointer to a C type Wip holds no place of, nor for
-	/// what is no place's shape. `mark` is the `&` or `&var` written before
+	/// what is no place's shape. `mark` is the `&` written before
 	/// it, reported where the place is taken, so that taking it away is
 	/// what the program needs, and not where the place is refused for
 	/// another reason.
@@ -426,7 +386,7 @@ extend Lowerer {
 		e: ast::ExprId,
 		declared: Ty,
 		context: Option<(Span, str)>,
-		mark: Option<(Span, str)>,
+		mark: Option<Span>,
 	): Option<ExprId> = {
 		val .Ptr(inner: pointee, writes) = self.kind(declared) else return .None
 		if pointee == UNIT || self.kind(pointee) is .Opaque(..) then
@@ -464,13 +424,13 @@ extend Lowerer {
 		if !fits {
 			val before = self.diagnostics.len()
 			val passed = self.coerceTo(id, declared, context, true)
-			if self.diagnostics.len() == before && mark is .Some((at, text)) then
-				self.pointerMarked(at, text)
+			if self.diagnostics.len() == before && mark is .Some(at) then
+				self.pointerMarked(at)
 
 			return passed
 		}
-		if mark is .Some((at, text)) then
-			self.pointerMarked(at, text)
+		if mark is .Some(at) then
+			self.pointerMarked(at)
 
 		val kind: RefKind = if writes then .Var else .Shared
 		// A variable C owns, at its symbol's address.
@@ -501,8 +461,8 @@ extend Lowerer {
 		val expr = &file.exprs[e]
 		// What `&place` lends, where an `Option` or a `Result` of the
 		// reference is expected, is what its success refers to.
-		if expr.kind is .Unary(op, operand, ..) && op is .Ref | .RefVar then
-			return self.reference(op, operand, self.literalHint(e, hint), expr.span, true)
+		if expr.kind is .Unary(op: .Ref, operand, ..) then
+			return self.reference(operand, self.literalHint(e, hint), expr.span, true)
 
 		if expr.kind is .Block(block) {
 			val (checked, ty) = self.argumentBlock(block, hint)
@@ -1090,8 +1050,8 @@ extend Lowerer {
 	}
 
 	/// A container given where a call expects a slice is lent as the elements
-	/// it lends: `f(&v)` is `f(&v.items())`, and `f(&var v)` lends them to be
-	/// written, through the writing half of the pair. An argument's coercion
+	/// it lends: `f(v)` is `f(v.items())`, and where the parameter writes, `v` lends
+	/// them to be written, through the writing half of the pair. An argument's coercion
 	/// alone, as a `String`'s is, since what is lent lives as long as the
 	/// call.
 	var fn containerArgument(id: ExprId, expected: Ty, argument: bool): Option<ExprId> = {

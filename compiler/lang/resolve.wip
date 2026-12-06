@@ -1,0 +1,671 @@
+// Resolving: choosing the version of each package a program fetches, as Go
+// chooses them. Each package says the least version of a dependency it
+// takes, and the program gets the latest of those, which is the least that
+// every one of them takes; only the manifests of the versions named are
+// read, so choosing is a walk, never a search, and a new tag changes
+// nothing. Two lines of one package in one program are an error, since a
+// program is compiled whole and holds one version of each.
+
+import std::collections::{Deque, Map, Set}
+import std::fs
+import std::path
+import std::process::{Command}
+import syntax::{Diagnostic, PACKAGE, Span}
+
+/// Where a manifest resolving reads is.
+@derive(Clone)
+enum Origin {
+	/// A directory on disk: a local package.
+	Disk(dir: String)
+	/// A directory of a repository's commit, read from the clone at `clone`:
+	/// empty at the repository's root.
+	Commit(url: String, clone: String, commit: String, dir: String)
+}
+
+/// A package as resolving reads it: one version of it.
+struct Node {
+	/// Its name, as messages say it.
+	name: String
+	/// What its `package.wip` says it depends on.
+	depends: Vec<Dependency>
+	/// What its `@version` says.
+	version: Option<String>
+	place: Origin
+	/// The nodes of what it names by path.
+	paths: Vec<i64>
+}
+
+/// A package's asking for a dependency from a repository.
+@derive(Clone)
+struct Ask {
+	name: String
+	url: String
+	dir: String
+	asked: Wanted
+	/// The node that asks.
+	by: i64
+	span: Span
+	/// The node of what it names, where that was found.
+	node: Option<i64> = .None
+}
+
+/// What resolving chose: a line of the lock for each package fetched, and
+/// what it says beside them.
+pub struct Resolved {
+	pub locked: Vec<Locked>
+	/// Each local package taken for a remote one, and each path that leaves
+	/// a repository others fetch from.
+	pub notes: Vec<String>
+}
+
+/// What resolving reads and keeps as it walks.
+struct Walk {
+	nodes: Vec<Node> = Vec()
+	asks: Vec<Ask> = Vec()
+	/// Each node by where it is, so that a package reached twice is read once.
+	seen: Map<String, i64> = Map()
+	/// Each repository's clone, by its URL; and those that could not be
+	/// fetched, reported once.
+	clones: Map<String, String> = Map()
+	failed: Set<String> = Set()
+	/// Each local package, by its name.
+	locals: Map<String, String> = Map()
+	notes: Vec<String> = Vec()
+	/// The repository each local directory is in, where it is in one.
+	tops: Map<String, Option<String>> = Map()
+}
+
+/// Chooses the version of each package the program at `root` fetches,
+/// fetching each repository it names, and the files of each commit chosen:
+/// nothing where something is wrong, which is reported into `loaded`.
+pub fn resolvePackages(root: str, loaded: &var Loaded): Option<Resolved> = {
+	val overlay = Overlay()
+	val .Some(ours) = manifest(root, loaded, overlay) else return .None
+	var walk = Walk()
+	walk.nodes.push(Node(
+		name: match ours.name {
+			.Some((name, _)) => name.clone()
+			.None => "the program"
+		},
+		depends: ours.depends.clone(),
+		version: ours.version.clone(),
+		place: .Disk(dir: root),
+		paths: Vec(),
+	))
+	walk.seen.put("disk \(identity(root))", 0)
+	if ours.name is .Some((name, _)) then
+		walk.locals.put(name.clone(), root)
+
+	// Every manifest on disk is read before a repository is, so that every
+	// local package's name is known when one is.
+	var queue: Deque<i64> = Deque::of([0])
+	var asked: Deque<i64> = Deque()
+	while true {
+		if queue.popFront() is .Some(n) {
+			for dependency in walk.nodes[n].depends.clone() {
+				match dependency.source {
+					.Path(written) => {
+						val before = walk.nodes.len()
+						if pathNode(walk, n, dependency, written, loaded) is .Some(m) {
+							walk.nodes[n].paths.push(m)
+							if m >= before then
+								queue.pushBack(m)
+						}
+					}
+					.Git(url, dir, asked: wanted) => {
+						walk.asks.push(Ask(
+							name: dependency.name.clone(),
+							url: url.clone(),
+							dir: dir.clone(),
+							asked: wanted.clone(),
+							by: n,
+							span: dependency.span,
+						))
+						asked.pushBack(walk.asks.len() - 1)
+					}
+				}
+			}
+			continue
+		}
+		val .Some(a) = asked.popFront() else break
+		if walk.locals.get(walk.asks[a].name) is .Some(dir) {
+			val note = "`\(walk.asks[a].name)` is `\(dir)`, a local package, for what `\(walk.nodes[walk.asks[a].by].name)` asks of `\(walk.asks[a].url)`"
+			if !walk.notes.contains(note) then
+				walk.notes.push(note)
+
+			continue
+		}
+		val before = walk.nodes.len()
+		walk.asks[a].node = askedNode(walk, a, loaded)
+		if walk.asks[a].node is .Some(m) && m >= before then
+			queue.pushBack(m)
+	}
+	if loaded.diagnostics.any((d) => d.isError()) then
+		return .None
+
+	return chosen(walk, loaded)
+}
+
+/// The node of the package `n` names by `path`, `written`, read where it
+/// was not: on disk for a local package, and in the same commit for one of
+/// a repository, whose path may not leave it.
+fn pathNode(
+	walk: &var Walk,
+	n: i64,
+	dependency: &Dependency,
+	written: str,
+	loaded: &var Loaded,
+): Option<i64> = {
+	val name = dependency.name.clone()
+	match walk.nodes[n].place.clone() {
+		.Disk(base) => {
+			val dir = path::clean(path::join(base, written))
+			if !isFile(path::join(dir, "package.wip")) {
+				loaded.diagnostics.push(
+					Diagnostic::error(
+						PACKAGE,
+						"`\(dir)` has no `package.wip`",
+						dependency.span,
+						"not a package",
+					).withNote(
+						"a dependency is a directory whose `package.wip` names it; `path` is relative to this package's root",
+					),
+				)
+				return .None
+			}
+			leavesTagged(walk, n, base, dir, written)
+			val key = "disk \(identity(dir))"
+			if walk.seen.get(key) is .Some(found) then
+				return found
+
+			val .Some(theirs) = manifest(dir, loaded, Overlay()) else return .None
+			if !named(theirs, name, dependency.span, loaded) then
+				return .None
+
+			walk.locals.put(name.clone(), dir.clone())
+			return readNode(walk, key, name, theirs, .Disk(dir:))
+		}
+		.Commit(url, clone, commit, dir: base) => {
+			val dir = repositoryPath("\(base)/\(written)")
+			if dir == ".." ||
+				dir.toStr().startsWith("../") ||
+				written.startsWith("/") ||
+				!path::root(written).isEmpty() {
+				loaded.diagnostics.push(
+					Diagnostic::error(
+						PACKAGE,
+						"`\(written)` leaves the repository `\(walk.nodes[n].name)` is fetched from",
+						dependency.span,
+						"outside it",
+					).withNote(
+						"a fetched package is the files of one commit of its repository, so a path in it names a package of the same commit; built from its own checkout, it builds as written",
+					),
+				)
+				return .None
+			}
+			val inside = if dir == "." then String() else dir
+			val key = "git \(url) \(commit) \(inside)"
+			if walk.seen.get(key) is .Some(found) then
+				return found
+
+			val file = manifestPath(inside)
+			val .Some(text) = fileAt(clone, commit, file) else {
+				loaded.diagnostics.push(
+					Diagnostic::error(
+						PACKAGE,
+						"`\(url)` has no `\(file)` at \(commit[0..12])",
+						dependency.span,
+						"not a package",
+					),
+				)
+				return .None
+			}
+			val theirs = manifestText(
+				"\(url)@\(commit[0..12])/\(file)",
+				text,
+				inside,
+				false,
+				loaded,
+			)
+			if !named(theirs, name, dependency.span, loaded) then
+				return .None
+
+			return readNode(walk, key, name, theirs, .Commit(url:, clone:, commit:, dir: inside))
+		}
+	}
+}
+
+/// The node of what the ask `a` names in its repository: the commit of the
+/// version's tag, or the commit `rev` names, its manifest read.
+fn askedNode(walk: &var Walk, a: i64, loaded: &var Loaded): Option<i64> = {
+	val ask = walk.asks[a].clone()
+	if walk.failed.contains(ask.url) then
+		return .None
+
+	val clone = match walk.clones.get(ask.url) {
+		.Some(clone) => clone.clone()
+		.None => match cloned(ask.url, true) {
+			.Ok(clone) => {
+				walk.clones.put(ask.url.clone(), clone.clone())
+				clone
+			}
+			.Err(said) => {
+				walk.failed.add(ask.url.clone())
+				loaded.diagnostics.push(Diagnostic::error(PACKAGE, said, ask.span, "not fetched"))
+				return .None
+			}
+		}
+	}
+	val (commit, label) = match ask.asked {
+		.Least(version) => {
+			val tag = tagOf(ask.dir, version.toString())
+			val .Some(commit) = commitOf(clone, "refs/tags/\(tag)") else {
+				loaded.diagnostics.push(
+					Diagnostic::error(
+						PACKAGE,
+						"`\(ask.url)` has no tag `\(tag)`",
+						ask.span,
+						"no such version",
+					).withNote(
+						"a version is a tag of its repository: `v1.2.0` for the package at its root, and `dir/v1.2.0` for one in `dir`; `wip package update` raises a version to the latest tagged",
+					),
+				)
+				return .None
+			}
+			(commit, tag)
+		}
+		.Commit(rev) => {
+			val found = commitOf(clone, rev)
+			val .Some(commit) = found else {
+				loaded.diagnostics.push(
+					Diagnostic::error(
+						PACKAGE,
+						"`\(ask.url)` has no commit `\(rev)`",
+						ask.span,
+						"no such commit",
+					),
+				)
+				return .None
+			}
+			if !commit.toStr().startsWith(rev.toStr()) {
+				loaded.diagnostics.push(
+					Diagnostic::error(
+						PACKAGE,
+						"`\(rev)` is not the start of a commit's id in `\(ask.url)`",
+						ask.span,
+						"not a commit",
+					),
+				)
+				return .None
+			}
+			(commit.clone(), commit[0..12])
+		}
+	}
+	val key = "git \(ask.url) \(commit) \(ask.dir)"
+	if walk.seen.get(key) is .Some(found) then
+		return found
+
+	val file = manifestPath(ask.dir)
+	val .Some(text) = fileAt(clone, commit, file) else {
+		loaded.diagnostics.push(
+			Diagnostic::error(
+				PACKAGE,
+				"`\(ask.url)` has no `\(file)` at `\(label)`",
+				ask.span,
+				"not a package",
+			),
+		)
+		return .None
+	}
+	val theirs = manifestText("\(ask.url)@\(label)/\(file)", text, ask.dir, false, loaded)
+	if !named(theirs, ask.name, ask.span, loaded) then
+		return .None
+
+	if ask.asked is .Least(version) {
+		val says = match theirs.version {
+			.Some(said) => said.clone()
+			.None => "none"
+		}
+		val same = match Version::parsed(says) {
+			.Some(said) => said == version && said.pre == version.pre
+			.None => false
+		}
+		if !same {
+			loaded.diagnostics.push(
+				Diagnostic::error(
+					PACKAGE,
+					"the tag `\(label)` of `\(ask.url)` is version \(says) by its `package.wip`",
+					ask.span,
+					"asked for as \(version)",
+				).withNote(
+					"a tag and the `@version` it holds say one version, so that `package::VERSION` says what was asked for",
+				),
+			)
+			return .None
+		}
+	}
+	return readNode(walk, key, ask.name, theirs, .Commit(
+		url: ask.url,
+		clone:,
+		commit:,
+		dir: ask.dir,
+	))
+}
+
+/// A node read for `key`, `name`'s manifest `theirs` at `place`.
+fn readNode(walk: &var Walk, key: String, name: String, theirs: Manifest, place: Origin): i64 = {
+	val n = walk.nodes.len()
+	walk.nodes.push(Node(
+		name:,
+		depends: theirs.depends,
+		version: theirs.version,
+		place:,
+		paths: Vec(),
+	))
+	walk.seen.put(key, n)
+	return n
+}
+
+/// Whether the manifest `theirs` is the package `name` it was asked for
+/// as, which is reported where it is not.
+fn named(theirs: &Manifest, name: str, at: Span, loaded: &var Loaded): bool = match theirs.name {
+	.Some((declared, _)) if declared == name => true
+	.Some((declared, declaredSpan)) => {
+		loaded.diagnostics.push(
+			Diagnostic::error(
+				PACKAGE,
+				"this is package `\(declared)`, not `\(name)`",
+				at,
+				"depended on by this name",
+			).withSecondary(declaredSpan, "it says this").withNote(
+				"a package is imported by the name it gives itself, so that a name is never a local alias of something else; `import engine as e` renames it where it is used",
+			),
+		)
+		false
+	}
+	.None => {
+		loaded.diagnostics.push(
+			Diagnostic::error(
+				PACKAGE,
+				"what this names has no `package NAME` in its `package.wip`",
+				at,
+				"no name",
+			),
+		)
+		false
+	}
+}
+
+/// A package's `package.wip`, from its repository's root.
+fn manifestPath(dir: str): String = if dir.isEmpty() then "package.wip" else "\(dir)/package.wip"
+
+/// Notes where the local package at `base`, the node `n`, names by path a
+/// directory, `dir`, outside its repository, where the repository has a tag
+/// of it: the one case where a path makes a package that builds for its
+/// author and for no one who fetches it.
+fn leavesTagged(walk: &var Walk, n: i64, base: str, dir: str, written: str) = {
+	val home = identity(base)
+	val top = match walk.tops.get(home) {
+		.Some(top) => top.clone()
+		.None => {
+			val ran = Command::of("git").args([
+				"-C",
+				home.toStr(),
+				"rev-parse",
+				"--show-toplevel",
+			]).output()
+			val found: Option<String> =
+				if ran is .Ok(out) && out.exit.success() && !out.stdout.trim().isEmpty() then
+					identity(out.stdout.trim())
+				else .None
+			walk.tops.put(home.clone(), found.clone())
+			found
+		}
+	}
+	val .Some(top) = top else return
+	if path::isWithin(identity(dir), top) then
+		return
+
+	val inside = match path::relative(home, top) {
+		.Some(relative) if relative != "." => "\(relative.replace("\\", "/"))/v*"
+		_ => "v*"
+	}
+	val .Ok(ran) = Command::of("git").args([
+		"-C",
+		top.toStr(),
+		"tag",
+		"--list",
+		inside.toStr(),
+	]).output() else {
+		return
+	}
+	if !ran.exit.success() || ran.stdout.trim().isEmpty() then
+		return
+
+	walk.notes.push("warning: `\(written)`, in the `package.wip` of `\(walk.nodes[n].name)`, leaves its repository, which tags it for others to fetch; fetched, a path that leaves the repository is refused")
+}
+
+/// The version of each package chosen, from what was read: the latest each
+/// line is asked for at, or the commit a local package asks for; each
+/// package reached from the program through what was chosen given a line of
+/// the lock, its files fetched and hashed.
+fn chosen(walk: &var Walk, loaded: &var Loaded): Option<Resolved> = {
+	// A commit a local package asks for is the one every package takes.
+	var commits: Map<String, i64> = Map()
+	for ask in walk.asks {
+		if ask.asked is .Commit(..) &&
+			ask.node is .Some(m) &&
+			walk.nodes[ask.by].place is .Disk(..) &&
+			!commits.contains(ask.name) {
+			commits.put(ask.name.clone(), m)
+		}
+	}
+
+	// The latest version each line is asked for at, and its node.
+	var latest: Map<String, (Version, i64)> = Map()
+	for ask in walk.asks {
+		val (.Least(version), .Some(m)) = (ask.asked.clone(), ask.node) else continue
+		val key = "\(ask.name) \(version.line())"
+		val later = match latest.get(key) {
+			.Some((known, _)) => version.compare(known).isMore()
+			.None => true
+		}
+		if later then
+			latest.put(key, (version.clone(), m))
+	}
+	// What each ask leads to.
+	val leads: Vec<Option<i64>> = [
+		for ask in walk.asks do
+			yield leadOf(ask, walk.nodes[ask.by].place is .Disk(..), commits, latest)
+	]
+	// The nodes reached from the program through what was chosen.
+	var reached: Set<i64> = Set()
+	var queue: Deque<i64> = Deque::of([0])
+	reached.add(0)
+	while queue.popFront() is .Some(n) {
+		var next: Vec<i64> = walk.nodes[n].paths.clone()
+		for (a, ask) in walk.asks.indexed() do
+			if ask.by == n && leads[a] is .Some(m) then
+				next.push(m)
+
+		for m in next {
+			if !reached.contains(m) {
+				reached.add(m)
+				queue.pushBack(m)
+			}
+		}
+	}
+	// Each package's asks, from the nodes reached, must lead to one node.
+	var names: Vec<String> = Vec()
+	for (a, ask) in walk.asks.indexed() do
+		if reached.contains(ask.by) && leads[a].isSome() && !names.contains(ask.name) then
+			names.push(ask.name.clone())
+
+	names.sort()
+	var locked: Vec<Locked> = Vec()
+	for name in names {
+		val mine: Vec<i64> = [
+			for (a, ask) in walk.asks.indexed() do
+				if ask.name == name && reached.contains(ask.by) && leads[a].isSome() then
+					yield a
+		]
+		val first = walk.asks[mine[0]].clone()
+		var agreed = true
+		for a in mine {
+			val ask = walk.asks[a].clone()
+			if ask.url != first.url || ask.dir != first.dir {
+				loaded.diagnostics.push(
+					Diagnostic::error(
+						PACKAGE,
+						"two packages of this program are named `\(name)`",
+						ask.span,
+						"from `\(ask.url)`",
+					).withSecondary(first.span, "from `\(first.url)`").withNote(
+						"a package's name is the first segment of the paths that reach it, so one program has one package of each name",
+					),
+				)
+				agreed = false
+				break
+			}
+			if leads[a] != leads[mine[0]] {
+				loaded.diagnostics.push(disagreed(walk, name, mine, leads))
+				agreed = false
+				break
+			}
+		}
+		if !agreed then
+			continue
+
+		val .Some(m) = leads[mine[0]] else continue
+		val .Commit(url, clone, commit, dir) = walk.nodes[m].place.clone() else continue
+		val version = match first.asked {
+			.Least(_) if !commits.contains(name) => match walk.nodes[m].version {
+				.Some(version) => version.clone()
+				.None => "-"
+			}
+			_ => match walk.nodes[m].version {
+				.Some(version) if Version::parsed(version).isSome() => version.clone()
+				_ => "-"
+			}
+		}
+		val hash = match checkedOut(clone, commit, .None) {
+			.Ok((_, hash)) => hash
+			.Err(said) => {
+				loaded.diagnostics.push(Diagnostic::error(PACKAGE, said, first.span, "not fetched"))
+				continue
+			}
+		}
+		locked.push(Locked(
+			name: name.clone(),
+			version:,
+			url:,
+			dir: if dir.isEmpty() then "." else dir.clone(),
+			commit:,
+			hash:,
+		))
+	}
+	if loaded.diagnostics.any((d) => d.isError()) then
+		return .None
+
+	return Resolved(locked:, notes: walk.notes.clone())
+}
+
+/// The node an ask leads to as chosen: the commit a local package asks for,
+/// the commit the ask names, or the latest of its line. A local package's
+/// own ask of a commit leads to that commit, so that two local packages
+/// that ask for two commits of one package disagree.
+fn leadOf(
+	ask: &Ask,
+	local: bool,
+	commits: &Map<String, i64>,
+	latest: &Map<String, (Version, i64)>,
+): Option<i64> = {
+	val .Some(found) = ask.node else return .None
+	if local && ask.asked is .Commit(..) then
+		return found
+
+	if commits.get(ask.name) is .Some(m) then
+		return m
+
+	return match ask.asked {
+		.Commit(..) => found
+		.Least(version) => match latest.get("\(ask.name) \(version.line())") {
+			.Some((_, m)) => m
+			.None => found
+		}
+	}
+}
+
+/// The asks `mine` of `name`, which lead to more than one version: two
+/// lines, or a commit and something else.
+fn disagreed(walk: &Walk, name: str, mine: &[i64], leads: &[Option<i64>]): Diagnostic = {
+	var lines: Vec<String> = Vec()
+	for a in mine do
+		if walk.asks[a].asked is .Least(version) && !lines.contains(version.line()) then
+			lines.push(version.line())
+
+	val first = walk.asks[mine[0]].clone()
+	val pinned = mine.any((a) =>
+		walk.asks[a].asked is .Commit(..) && walk.nodes[walk.asks[a].by].place is .Disk(..))
+	var diagnostic =
+		if pinned then
+			Diagnostic::error(
+				PACKAGE,
+				"`\(name)` is asked for at two commits by this program's own packages, and a program holds one",
+				first.span,
+				askedAs(walk, first),
+			).withNote(
+				"a commit a package of this program asks for is the one every package takes, so its packages that name a commit of it name the same one",
+			)
+		else if lines.len() > 1 && mine.all((a) => walk.asks[a].asked is .Least(..)) then
+			Diagnostic::error(
+				PACKAGE,
+				"`\(name)` is asked for in two lines, \(lines[0]) and \(lines[1]), and a program holds one",
+				first.span,
+				askedAs(walk, first),
+			).withNote(
+				"two versions of one package would be two sets of its types, which do not unify; what asks for the older line needs a version that takes the newer",
+			)
+		else Diagnostic::error(
+			PACKAGE,
+			"`\(name)` is asked for at a commit and as something else, and a program holds one",
+			first.span,
+			askedAs(walk, first),
+		).withHelp(
+			"the program's own `package.wip` may name the commit it builds with, which every package then takes",
+		)
+	for i in 1..mine.len() {
+		val ask = walk.asks[mine[i]].clone()
+		if leads[mine[i]] != leads[mine[0]] || i < 3 then
+			diagnostic = diagnostic.withSecondary(ask.span, askedAs(walk, ask))
+	}
+	return diagnostic
+}
+
+/// What an ask asks for, as a label says it.
+fn askedAs(walk: &Walk, ask: &Ask): String = match ask.asked {
+	.Least(version) => "`\(walk.nodes[ask.by].name)` asks for \(version)"
+	.Commit(rev) => "`\(walk.nodes[ask.by].name)` asks for the commit \(rev)"
+}
+
+/// Writes `resolved` as the lock beside the root's `package.wip`, where it
+/// changes it; where nothing is fetched, a lock there is removed, since a
+/// program whose dependencies are all directories needs none. What went
+/// wrong, where something did.
+pub fn writeLock(root: str, resolved: &Resolved): Option<String> = {
+	val file = path::join(root, LOCK)
+	if resolved.locked.isEmpty() {
+		if isFile(file) && fs::removeFile(file) is .Err(error) then
+			return "cannot remove `\(file)`: \(error)"
+
+		return .None
+	}
+	val text = lockText(resolved.locked)
+	if fs::readFile(file) is .Ok(old) && old == text then
+		return .None
+
+	if fs::writeFile(file, text) is .Err(error) then
+		return "cannot write `\(file)`: \(error)"
+
+	return .None
+}

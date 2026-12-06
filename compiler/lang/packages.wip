@@ -1,7 +1,7 @@
 // Packages: what a `package.wip` says, where a dependency is, and what a
 // module of one may import from another.
 
-import std::collections::{Deque}
+import std::collections::{Deque, Map}
 import std::fs
 import std::path
 import fmt::{Style}
@@ -31,6 +31,45 @@ pub struct Package {
 	/// The app it is, where it says so with `@app`: what an iOS build makes
 	/// a bundle of.
 	pub app: Option<App> = .None
+	/// What its `package.wip` says it depends on, as written there.
+	pub dependencies: Vec<Dependency> = Vec()
+	/// For a package read from wip's cache, the line of `package.lock` that
+	/// chose it.
+	pub fetched: Option<Locked> = .None
+	/// For a package of a fetched repository, the repository's files at its
+	/// commit: what its paths may not leave.
+	within: Option<String> = .None
+}
+
+/// A dependency as a `package.wip` says it: the name it is imported by,
+/// where it is, and where the `@depends` was written.
+@derive(Clone)
+pub struct Dependency {
+	pub name: String
+	pub source: Source
+	pub span: Span
+	/// Where `version = "..."` was written, for `wip package update` to
+	/// raise it.
+	pub versionSpan: Option<Span> = .None
+}
+
+/// Where a dependency is.
+@derive(Clone)
+pub enum Source {
+	/// A directory, relative to the root of the package that depends on it.
+	Path(dir: String)
+	/// A package in a git repository: its URL, its directory in it, empty at
+	/// the repository's root, and what of it is asked for.
+	Git(url: String, dir: String, asked: Wanted)
+}
+
+/// What of a repository a dependency asks for.
+@derive(Clone)
+pub enum Wanted {
+	/// This version, or a later one of its line.
+	Least(version: Version)
+	/// This commit, by its id or the start of it, as written.
+	Commit(rev: String)
 }
 
 /// What `@app` says of the app a package is.
@@ -58,9 +97,8 @@ pub val MINIMUM_IOS = "17.0"
 struct Manifest {
 	name: Option<(String, Span)>
 	version: Option<String>
-	/// The name each dependency is imported by, where its root is relative
-	/// to this package's, and where the `@depends` was written.
-	depends: Vec<(String, String, Span)>
+	/// What it depends on, each where its `@depends` was written.
+	depends: Vec<Dependency>
 	/// What `@files` names, each found below the root, and where each was
 	/// written.
 	files: Vec<String>
@@ -83,6 +121,14 @@ struct Said {
 fn manifest(dir: str, loaded: &var Loaded, overlay: &Overlay): Option<Manifest> = {
 	val file = path::join(dir, "package.wip")
 	val .Ok(text) = overlay.read(file) else return .None
+	return manifestText(file, text, dir, true, loaded)
+}
+
+/// What `text`, a `package.wip` shown as `file`, says, its root `dir`, with
+/// what is wrong with it reported into `loaded`; where it is not `onDisk`,
+/// as one read from a repository's history, what it says of its files and
+/// its app is not read.
+fn manifestText(file: str, text: String, dir: str, onDisk: bool, loaded: &var Loaded): Manifest = {
 	val base = loaded.sources.add(file, text.clone())
 	val lexed = lexAt(text, base, loaded.interner)
 	val parsed = parsePackageAt(text, base, lexed)
@@ -103,6 +149,7 @@ fn manifest(dir: str, loaded: &var Loaded, overlay: &Overlay): Option<Manifest> 
 	var manifest = Manifest(name:, version: .None, depends: Vec(), files: Vec())
 	var filesSaid = false
 	var appSaid = false
+	var wipSaid = false
 	for annotation in parsed.annotations {
 		val what = String::of(loaded.interner.resolve(annotation.name.sym))
 		var strings: Vec<Said> = [
@@ -138,7 +185,7 @@ fn manifest(dir: str, loaded: &var Loaded, overlay: &Overlay): Option<Manifest> 
 					)
 					continue
 				}
-				if !isSemver(version) then
+				if Version::parsed(version).isNone() then
 					loaded.diagnostics.push(
 						Diagnostic::error(
 							PACKAGE,
@@ -161,64 +208,30 @@ fn manifest(dir: str, loaded: &var Loaded, overlay: &Overlay): Option<Manifest> 
 				else
 					manifest.version = version
 			}
-			"depends" => {
-				val name = if !strings.isEmpty() &&
-					strings[0].key.isNone() &&
-					strings[0].value is .Some(n) {
-					n.clone()
-				} else {
+			"depends" => match dependencyOf(strings, annotation.span) {
+				.Ok(dependency) => manifest.depends.push(dependency)
+				.Err(wrong) => loaded.diagnostics.push(wrong)
+			}
+			"wip" => {
+				if wipSaid {
 					loaded.diagnostics.push(
 						Diagnostic::error(
 							PACKAGE,
-							"`@depends` begins with the name the dependency is imported by",
+							"a package says the oldest wip it builds with once",
 							annotation.span,
-							"no name",
-						).withHelp("write `@depends(\"engine\", path = \"../engine\")`"),
-					)
-					continue
-				}
-				var remote = false
-				for said in strings do
-					if said.key is .Some(key) && key.toStr() is "git" | "rev" then
-						remote = true
-
-				if remote {
-					loaded.diagnostics.push(
-						Diagnostic::error(
-							PACKAGE,
-							"`\(name)` is named by where it is fetched from, which is not built yet",
-							annotation.span,
-							"a remote package",
-						).withNote(
-							"a remote source is reserved for when a program needs one, with a lock file; today a dependency is a directory, `path = \"…\"`",
+							"a second `@wip`",
 						),
 					)
 					continue
 				}
-				var unknown: Option<Span> = .None
-				for i in 1..strings.len() {
-					val isPath = strings[i].key is .Some(key) && key == "path"
-					if !isPath && unknown.isNone() then
-						unknown = strings[i].span
-				}
-				var found: Option<String> = .None
-				for said in strings do
-					if found.isNone() && said.key is .Some(key) && key == "path" then
-						found = said.value.clone()
-
-				val .Some(dependency) = if unknown.isNone() then found else Option::None else {
-					loaded.diagnostics.push(
-						Diagnostic::error(
-							PACKAGE,
-							"`@depends` says where `\(name)` is with `path = \"…\"`, and nothing else",
-							unknown.unwrapOr(annotation.span),
-							"not what a dependency takes",
-						).withHelp("write `@depends(\"\(name)\", path = \"../\(name)\")`"),
-					)
-					continue
-				}
-				manifest.depends.push((name, dependency, annotation.span))
+				wipSaid = true
+				if oldestCompiler(strings, annotation.span) is .Some(wrong) then
+					loaded.diagnostics.push(wrong)
 			}
+			// What a package's files are is asked of the disk, which a manifest
+			// read from a repository's history is not on.
+			"files" if !onDisk => {}
+			"app" if !onDisk => {}
 			"files" => {
 				if filesSaid {
 					loaded.diagnostics.push(
@@ -327,13 +340,273 @@ fn manifest(dir: str, loaded: &var Loaded, overlay: &Overlay): Option<Manifest> 
 						annotation.span,
 						"not a package's annotation",
 					).withHelp(
-						"a `package.wip` takes `@version(\"1.4.0\")`, `@depends(\"engine\", path = \"../engine\")`, `@files(\"levels\")`, `@app(id = \"com.example.game\")` and `@format(width = 120)`",
+						"a `package.wip` takes `@version(\"1.4.0\")`, `@wip(\"0.23\")`, `@depends(\"engine\", path = \"../engine\")`, `@files(\"levels\")`, `@app(id = \"com.example.game\")` and `@format(width = 120)`",
 					),
 				)
 			}
 		}
 	}
 	return manifest
+}
+
+/// What `@depends`'s arguments, `said`, make of a dependency: its name,
+/// then `path`; or `git`, with `version` or `rev`, and `dir` where the
+/// package is not at the repository's root. Or what is wrong, where it was
+/// written.
+fn dependencyOf(said: &[Said], at: Span): Result<Dependency, Diagnostic> = {
+	val name =
+		if !said.isEmpty() && said[0].key.isNone() && said[0].value is .Some(n) then n.clone()
+		else return .Err(
+			Diagnostic::error(
+				PACKAGE,
+				"`@depends` begins with the name the dependency is imported by",
+				at,
+				"no name",
+			).withHelp("write `@depends(\"engine\", path = \"../engine\")`"),
+		)
+	var path: Option<String> = .None
+	var url: Option<String> = .None
+	var version: Option<(String, Span)> = .None
+	var rev: Option<String> = .None
+	var dir: Option<String> = .None
+	for it in said[1..] {
+		val key = match it.key {
+			.Some(key) if key is "path" | "git" | "version" | "rev" | "dir" => key.clone()
+			_ => return .Err(
+				Diagnostic::error(
+					PACKAGE,
+					"`@depends` says where `\(name)` is with `path`, or with `git` and `version` or `rev`",
+					it.span,
+					"not what a dependency takes",
+				).withHelp("write `@depends(\"\(name)\", path = \"../\(name)\")`, or `@depends(\"\(name)\", git = \"URL\", version = \"1.0.0\")`"),
+			)
+		}
+		val .Some(value) = it.value else {
+			return .Err(Diagnostic::error(PACKAGE, "`\(key)` is a string", it.span, "not a string"))
+		}
+		val again = match key.toStr() {
+			"path" => path.replace(value.clone()).isSome()
+			"git" => url.replace(value.clone()).isSome()
+			"version" => version.replace((value.clone(), it.span)).isSome()
+			"rev" => rev.replace(value.clone()).isSome()
+			_ => dir.replace(value.clone()).isSome()
+		}
+		if again then
+			return .Err(
+				Diagnostic::error(
+					PACKAGE,
+					"`@depends` says `\(key)` once",
+					it.span,
+					"a second `\(key)`",
+				),
+			)
+	}
+	if path is .Some(written) {
+		if url.isNone() && version.isNone() && rev.isNone() && dir.isNone() then
+			return Dependency(name:, source: .Path(dir: written.clone()), span: at)
+
+		return .Err(
+			Diagnostic::error(
+				PACKAGE,
+				"`\(name)` is a directory, `path`, or in a repository, `git`, and not both",
+				at,
+				"both",
+			).withNote(
+				"`version`, `rev` and `dir` say which of a repository's packages is fetched; a directory is used as it is",
+			),
+		)
+	}
+	val .Some(url) = url else {
+		return .Err(
+			Diagnostic::error(
+				PACKAGE,
+				"`@depends` says where `\(name)` is",
+				at,
+				"nowhere",
+			).withHelp("write `@depends(\"\(name)\", path = \"../\(name)\")`, or `@depends(\"\(name)\", git = \"URL\", version = \"1.0.0\")`"),
+		)
+	}
+	if url.isEmpty() ||
+		url.startsWith("-") ||
+		url.toStr().contains(" ") ||
+		url.toStr().contains("\t") {
+		return .Err(
+			Diagnostic::error(
+				PACKAGE,
+				"`\(url)` is not a repository's URL",
+				at,
+				"not a URL",
+			).withNote(
+				"a repository is named by what `git clone` takes, with no space in it and no `-` first, which git would take for an option: `https://`, `ssh://`, `git@host:path` or `file://`",
+			),
+		)
+	}
+
+	val within = match dir {
+		.Some(written) => match repositoryDir(written) {
+			.Some(clean) => clean
+			.None => return .Err(
+				Diagnostic::error(
+					PACKAGE,
+					"`\(written)` is not a directory in the repository",
+					at,
+					"not inside it",
+				).withNote(
+					"`dir` names the package's directory from the repository's root, with `/` between names and no `..`",
+				),
+			)
+		}
+		.None => String()
+	}
+	val asked: Wanted = match (version, rev) {
+		(.Some((text, span)), .None) => match Version::parsed(text) {
+			.Some(least) => .Least(version: least)
+			.None => return .Err(
+				Diagnostic::error(
+					PACKAGE,
+					"`\(text)` is not a semantic version",
+					span,
+					"not `MAJOR.MINOR.PATCH`",
+				).withNote(
+					"`version` is the least version taken, and the latest of its line chosen where another package asks for one: `MAJOR.MINOR.PATCH`, as in `1.4.0`",
+				),
+			)
+		}
+		(.None, .Some(text)) => {
+			if !isCommit(text) then
+				return .Err(
+					Diagnostic::error(
+						PACKAGE,
+						"`\(text)` is not a commit",
+						at,
+						"not a commit's id",
+					).withNote(
+						"`rev` names a commit by its id, or the first 7 or more of its hex digits; a branch names whatever was pushed to it last, so two builds of it would differ, and its commit is written instead",
+					),
+				)
+
+			Wanted::Commit(rev: text.toLowercase())
+		}
+		(.Some(_), .Some(_)) => return .Err(
+			Diagnostic::error(
+				PACKAGE,
+				"`\(name)` is asked for by a version or by a commit, and not both",
+				at,
+				"both",
+			),
+		)
+		(.None, .None) => return .Err(
+			Diagnostic::error(
+				PACKAGE,
+				"`@depends` says which of `\(name)`'s versions it takes",
+				at,
+				"no version",
+			).withHelp(
+				"add `version = \"1.0.0\"`, the least version this package takes, or `rev = \"...\"`, a commit",
+			),
+		)
+	}
+	return Dependency(
+		name:,
+		source: .Git(url: url.clone(), dir: within, asked:),
+		span: at,
+		versionSpan: match version {
+			.Some((_, span)) => span
+			.None => .None
+		},
+	)
+}
+
+/// A package's directory in its repository, as `dir` writes it, cleaned:
+/// empty at the root, and nothing where it is absolute, leaves the
+/// repository or holds a space, which a line of `package.lock` could not
+/// hold.
+fn repositoryDir(written: str): Option<String> = {
+	if written.contains("\\") || written.contains(" ") || written.contains("\t") then
+		return .None
+
+	if !path::root(written).isEmpty() || written.startsWith("/") then
+		return .None
+
+	val clean = repositoryPath(written)
+	if clean == ".." || clean.toStr().startsWith("../") then
+		return .None
+
+	return if clean == "." then String() else clean
+}
+
+/// A relative path in a repository written plainly, as git writes one
+/// whatever the system: names joined by `/`, with no `.` and a `..` taking
+/// away the name before it, or kept at the start; `.` where nothing is
+/// left. `a/./b/../c` is `a/c`, and `a/../../x` is `../x`.
+pub fn repositoryPath(written: str): String = {
+	var kept: Vec<str> = Vec()
+	for name in written.split("/") {
+		if name.isEmpty() || name == "." then
+			continue
+
+		if name != ".." then
+			kept.push(name)
+		else if kept.last() is .Some(last) && last != ".." then
+			kept.pop()
+		else
+			kept.push(name)
+	}
+	return if kept.isEmpty() then "." else kept.join("/")
+}
+
+/// Whether `text` names a commit: 7 to 40 hex digits.
+fn isCommit(text: str): bool = {
+	if text.len() < 7 || text.len() > 40 then
+		return false
+
+	for b in text do
+		if b !is b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F' then
+			return false
+
+	return true
+}
+
+/// What is wrong with `@wip`'s arguments, `said`: one version of wip,
+/// `MAJOR.MINOR` or `MAJOR.MINOR.PATCH`, which this compiler is or is
+/// later than.
+fn oldestCompiler(said: &[Said], at: Span): Option<Diagnostic> = {
+	val text =
+		if said.len() == 1 && said[0].key.isNone() && said[0].value is .Some(v) then v.clone()
+		else return Diagnostic::error(
+			PACKAGE,
+			"`@wip` takes the oldest version of wip the package builds with, as in `@wip(\"0.23\")`",
+			at,
+			"not a version",
+		)
+	val .Some(oldest) = compilerVersion(text) else {
+		return Diagnostic::error(
+			PACKAGE,
+			"`\(text)` is not a version of wip",
+			at,
+			"not `MAJOR.MINOR`",
+		).withNote("a version of wip is `MAJOR.MINOR`, or `MAJOR.MINOR.PATCH`, as in `0.23`")
+	}
+	val .Some(this) = Version::parsed(VERSION) else return .None
+	if !this.release().compare(oldest).isLess() then
+		return .None
+
+	return Diagnostic::error(
+		PACKAGE,
+		"this package builds with wip \(text) or later, and this is wip \(VERSION)",
+		at,
+		"a later wip",
+	).withNote(
+		"the language still changes from one version to the next, so a package says the oldest wip its code compiles with, and an older one stops here rather than at a line of its code",
+	)
+}
+
+/// A version of wip as `@wip` writes it, `0.23` or `0.23.1`: its numbers
+/// alone.
+fn compilerVersion(text: str): Option<Version> = {
+	val written = if text.split(".").count() == 2 then "\(text).0" else text
+	val .Some(version) = Version::parsed(written) else return .None
+	return if version.isPre() || written.contains("+") then .None else version
 }
 
 /// What `@app`'s arguments, `said`, make of the app, the package's root
@@ -628,64 +901,6 @@ pub fn formatStyle(file: str): Result<Style, String> = {
 	return Style()
 }
 
-/// `MAJOR.MINOR.PATCH`, with a `-pre` and a `+build` if written: what
-/// Semantic Versioning 2.0.0 says, which is what makes two versions
-/// comparable.
-fn isSemver(text: str): bool = {
-	val built: (str, Option<str>) = match text.splitOnce("+") {
-		.Some((rest, build)) => (rest, build)
-		.None => (text, .None)
-	}
-	val (rest, build) = built
-	val released: (str, Option<str>) = match rest.splitOnce("-") {
-		.Some((core, pre)) => (core, pre)
-		.None => (rest, .None)
-	}
-	val (core, pre) = released
-	var parts = 0
-	for part in core.split(".") {
-		parts += 1
-		if !isNumber(part) then
-			return false
-	}
-	if parts != 3 then
-		return false
-
-	if pre is .Some(pre) && !identifiers(pre) then
-		return false
-
-	if build is .Some(build) && !identifiers(build) then
-		return false
-
-	return true
-}
-
-/// A part of a version's core: digits, with no leading zero but in `0`.
-fn isNumber(part: str): bool = {
-	if part.isEmpty() then
-		return false
-
-	for b in part do
-		if b !is b'0'..=b'9' then
-			return false
-
-	return part == "0" || !part.startsWith("0")
-}
-
-/// A version's `-pre` or `+build`: identifiers of letters, digits and `-`,
-/// separated by `.`, none empty.
-fn identifiers(text: str): bool = {
-	for part in text.split(".") {
-		if part.isEmpty() then
-			return false
-
-		for b in part do
-			if b !is b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' then
-				return false
-	}
-	return true
-}
-
 /// Whether there is a file at `path`, a link to one followed.
 fn isFile(path: str): bool = fs::meta(path) is .Ok(meta) && meta.isFile()
 
@@ -715,7 +930,10 @@ fn takenName(name: str, at: Span): Diagnostic = Diagnostic::error(
 /// The program's package, whose root is `root`, and every package it
 /// depends on, however far down. A package is identified by its directory,
 /// so two paths to it are one package; its name must be the one it is
-/// depended on by; and a cycle is reported.
+/// depended on by; and a cycle is reported. A package from a repository is
+/// read from wip's cache, at the commit the root's `package.lock` names; a
+/// local one, reached from the program's by `path`, is taken for a remote
+/// one of its name.
 fn packages(root: str, loaded: &var Loaded, overlay: &Overlay): Vec<Package> = {
 	val ownManifest = manifest(root, loaded, overlay)
 	var packages = Vec::of([
@@ -743,6 +961,10 @@ fn packages(root: str, loaded: &var Loaded, overlay: &Overlay): Vec<Package> = {
 				.Some(m) => m.app.clone()
 				.None => .None
 			},
+			dependencies: match ownManifest {
+				.Some(m) => m.depends.clone()
+				.None => Vec()
+			},
 		),
 	])
 	// The program's own files beside it may not meet a dependency's, which
@@ -750,7 +972,7 @@ fn packages(root: str, loaded: &var Loaded, overlay: &Overlay): Vec<Package> = {
 	if ownManifest is .Some(m) {
 		for (i, written) in m.files.indexed() {
 			val first = written.toStr().split("/").next().unwrapOr("")
-			if !m.depends.any((dependency) => dependency.0 == first) then
+			if !m.depends.any((dependency) => dependency.name == first) then
 				continue
 
 			loaded.diagnostics.push(
@@ -765,111 +987,123 @@ fn packages(root: str, loaded: &var Loaded, overlay: &Overlay): Vec<Package> = {
 			)
 		}
 	}
+	val lock = lockOf(root, loaded, overlay)
+	// Each manifest is read before any remote dependency is taken, so that
+	// every local package's name is known when one is.
 	var queue: Deque<(i64, Manifest)> = Deque()
+	var remote: Deque<(i64, Dependency)> = Deque()
+	// The commit each local package asks for by `rev`, the first of each
+	// name, which every fetched package takes for that name, as resolving
+	// chose it.
+	var pins: Map<String, String> = Map()
 	if ownManifest is .Some(..) {
 		val .Some(m) = move ownManifest else panic("a manifest")
 		queue.pushBack((0, m))
 	}
-	while queue.popFront() is .Some(entry) {
-		val (owner, said) = move entry
-		for (name, dependency, span) in move said.depends {
-			if name == "std" || name == "package" {
-				loaded.diagnostics.push(takenName(name, span))
-				continue
-			}
-			// `a/..` taken out, so that a dependency's files are named
-			// `engine/render.wip` rather than `game/../engine/render.wip` in what
-			// is reported; nothing is resolved, which is `identity`'s.
-			val dir = path::clean(path::join(packages[owner].dir, dependency))
-			if !isFile(path::join(dir, "package.wip")) {
-				loaded.diagnostics.push(
-					Diagnostic::error(
-						PACKAGE,
-						"`\(dir)` has no `package.wip`",
-						span,
-						"not a package",
-					).withNote(
-						"a dependency is a directory whose `package.wip` names it; `path` is relative to this package's root",
-					),
-				)
-				continue
-			}
-			val id = identity(dir)
-			var known: Option<i64> = .None
-			for (i, package) in packages.indexed() do
-				if known.isNone() && package.identity == id then
-					known = i
-
-			if known is .Some(found) {
-				// Reached again: a diamond, which is one package, or a
-				// cycle, which is reported below.
-				val same = packages[found].name is .Some(n) && n == name
-				if !same {
-					val called = match packages[found].name {
-						.Some(n) => n.clone()
-						.None => "without a name"
+	while true {
+		if queue.popFront() is .Some(entry) {
+			val (owner, said) = move entry
+			for dependency in move said.depends {
+				if dependency.name == "std" || dependency.name == "package" {
+					loaded.diagnostics.push(takenName(dependency.name, dependency.span))
+					continue
+				}
+				val .Path(written) = dependency.source else {
+					if dependency.source is .Git(asked: .Commit(rev), ..) &&
+						packages[owner].within.isNone() &&
+						!pins.contains(dependency.name) {
+						pins.put(dependency.name.clone(), rev.clone())
 					}
+					remote.pushBack((owner, dependency))
+					continue
+				}
+				// `a/..` taken out, so that a dependency's files are named
+				// `engine/render.wip` rather than `game/../engine/render.wip` in
+				// what is reported; nothing is resolved, which is `identity`'s.
+				val dir = path::clean(path::join(packages[owner].dir, written))
+				val within = packages[owner].within.clone()
+				if within is .Some(files) && !path::isWithin(dir, files) {
 					loaded.diagnostics.push(
 						Diagnostic::error(
 							PACKAGE,
-							"`\(dir)` is package `\(called)`, not `\(name)`",
-							span,
-							"named differently here",
+							"`\(written)` leaves the repository `\(packageName(packages, owner))` was fetched from",
+							dependency.span,
+							"outside it",
+						).withNote(
+							"a fetched package is the files of one commit of its repository, so a path in it names a package of the same commit; built from its own checkout, it builds as written",
 						),
 					)
 					continue
 				}
-				packages[owner].depends.push((name, found, span))
-				continue
+				if !isFile(path::join(dir, "package.wip")) {
+					loaded.diagnostics.push(
+						Diagnostic::error(
+							PACKAGE,
+							"`\(dir)` has no `package.wip`",
+							dependency.span,
+							"not a package",
+						).withNote(
+							"a dependency is a directory whose `package.wip` names it; `path` is relative to this package's root",
+						),
+					)
+					continue
+				}
+				if added(owner, dependency, dir, within, .None, packages, loaded, overlay) is .Some(
+					next,
+				) {
+					queue.pushBack(next)
+				}
 			}
-			var taken = false
-			for package in packages do
-				if package.name is .Some(n) && n == name then
-					taken = true
+			continue
+		}
+		val .Some((owner, dependency)) = remote.popFront() else break
+		val .Git(url, dir, asked) = dependency.source else continue
+		// A local package of the name is the one the program builds with.
+		var local: Option<i64> = .None
+		for (i, package) in packages.indexed() {
+			if local.isNone() &&
+				package.within.isNone() &&
+				package.name is .Some(n) &&
+				n == dependency.name {
+				local = i
+			}
+		}
 
-			if taken {
-				loaded.diagnostics.push(
-					Diagnostic::error(
-						PACKAGE,
-						"two packages of this program are named `\(name)`",
-						span,
-						"a second one",
-					).withNote(
-						"a package's name is the first segment of the paths that reach it, so one program has one package of each name",
-					),
-				)
-				continue
-			}
-			val .Some(theirs) = manifest(dir, loaded, overlay) else continue
-			match theirs.name {
-				.Some((declared, _)) if declared == name => {}
-				.Some((declared, declaredSpan)) => {
-					loaded.diagnostics.push(
-						Diagnostic::error(
-							PACKAGE,
-							"`\(dir)` is package `\(declared)`, not `\(name)`",
-							span,
-							"depended on by this name",
-						).withSecondary(declaredSpan, "it says this").withNote(
-							"a package is imported by the name it gives itself, so that a name is never a local alias of something else; `import engine as e` renames it where it is used",
-						),
-					)
-					continue
-				}
-				.None => continue
-			}
-			val index = packages.len()
-			packages.push(Package(
-				name: name.clone(),
-				version: theirs.version.clone(),
-				dir:,
-				identity: id,
-				prefix: name.clone(),
-				depends: Vec(),
-				files: theirs.files.clone(),
-			))
-			packages[owner].depends.push((name, index, span))
-			queue.pushBack((index, theirs))
+		if local is .Some(found) {
+			packages[owner].depends.push((dependency.name, found, dependency.span))
+			continue
+		}
+		val pin = if packages[owner].within.isSome() then pins.get(dependency.name) else .None
+		val .Some(locked) = lockedFor(lock, dependency, url, dir, asked, pin, loaded) else continue
+		val files = filesOf(locked.commit)
+		if !isDirectory(files) {
+			loaded.diagnostics.push(
+				Diagnostic::error(
+					PACKAGE,
+					"`\(dependency.name)` \(locked.version) is not fetched",
+					dependency.span,
+					"not in wip's cache",
+				).withNote(
+					"a build fetches what `package.lock` names that the cache does not hold, but where it is given `--offline`; `wip package resolve` fetches it too",
+				),
+			)
+			continue
+		}
+		markSourcesUsed(locked.commit)
+		val at = path::clean(path::join(files, locked.repositoryDir()))
+		if !isFile(path::join(at, "package.wip")) {
+			loaded.diagnostics.push(
+				Diagnostic::error(
+					PACKAGE,
+					"`\(url)` has no package at `\(locked.dir)` at the commit `package.lock` names",
+					dependency.span,
+					"not a package",
+				).withHelp("run `wip package resolve`, which chooses its version again"),
+			)
+			continue
+		}
+		if added(owner, dependency, at, files, locked, packages, loaded, overlay) is .Some(next) {
+			queue.pushBack(next)
 		}
 	}
 	if packageCycle(packages) is .Some(diagnostic) then
@@ -877,6 +1111,209 @@ fn packages(root: str, loaded: &var Loaded, overlay: &Overlay): Vec<Package> = {
 
 	return packages
 }
+
+/// The package at `dir` that `owner` depends on, as `dependency` says, added
+/// to `packages` where it is not one of them already: its index and its
+/// manifest, for what it depends on to be read. A package of the same
+/// directory is the same one, a diamond, or a cycle reported later.
+fn added(
+	owner: i64,
+	dependency: &Dependency,
+	dir: str,
+	within: Option<String>,
+	fetched: Option<Locked>,
+	packages: &var Vec<Package>,
+	loaded: &var Loaded,
+	overlay: &Overlay,
+): Option<(i64, Manifest)> = {
+	val name = dependency.name.clone()
+	val span = dependency.span
+	val id = identity(dir)
+	var known: Option<i64> = .None
+	for (i, package) in packages.indexed() do
+		if known.isNone() && package.identity == id then
+			known = i
+
+	if known is .Some(found) {
+		val same = packages[found].name is .Some(n) && n == name
+		if !same {
+			val called = match packages[found].name {
+				.Some(n) => n.clone()
+				.None => "without a name"
+			}
+			loaded.diagnostics.push(
+				Diagnostic::error(
+					PACKAGE,
+					"`\(dir)` is package `\(called)`, not `\(name)`",
+					span,
+					"named differently here",
+				),
+			)
+			return .None
+		}
+		packages[owner].depends.push((name, found, span))
+		return .None
+	}
+	var taken: Option<i64> = .None
+	for (i, package) in packages.indexed() do
+		if taken.isNone() && package.name is .Some(n) && n == name then
+			taken = i
+
+	if taken is .Some(other) {
+		loaded.diagnostics.push(
+			Diagnostic::error(
+				PACKAGE,
+				"two packages of this program are named `\(name)`",
+				span,
+				"a second one",
+			).withNote("a package's name is the first segment of the paths that reach it, so one program has one package of each name; the other is `\(packages[other].dir)`"),
+		)
+		return .None
+	}
+	val .Some(theirs) = manifest(dir, loaded, overlay) else return .None
+	match theirs.name {
+		.Some((declared, _)) if declared == name => {}
+		.Some((declared, declaredSpan)) => {
+			loaded.diagnostics.push(
+				Diagnostic::error(
+					PACKAGE,
+					"`\(dir)` is package `\(declared)`, not `\(name)`",
+					span,
+					"depended on by this name",
+				).withSecondary(declaredSpan, "it says this").withNote(
+					"a package is imported by the name it gives itself, so that a name is never a local alias of something else; `import engine as e` renames it where it is used",
+				),
+			)
+			return .None
+		}
+		.None => return .None
+	}
+	val index = packages.len()
+	packages.push(Package(
+		name: name.clone(),
+		version: theirs.version.clone(),
+		dir:,
+		identity: id,
+		prefix: name.clone(),
+		depends: Vec(),
+		files: theirs.files.clone(),
+		dependencies: theirs.depends.clone(),
+		fetched:,
+		within:,
+	))
+	packages[owner].depends.push((name, index, span))
+	return (index, theirs)
+}
+
+/// The root's `package.lock`, read: each line that says what a line must,
+/// and nothing where there is no lock. Its text joins the sources, so that
+/// a line that is wrong is shown.
+struct Lock {
+	lines: Vec<Locked>
+}
+
+/// The lock beside the root's `package.wip`, each line that is not what a
+/// line must be reported.
+fn lockOf(root: str, loaded: &var Loaded, overlay: &Overlay): Option<Lock> = {
+	val file = path::join(root, LOCK)
+	val .Ok(text) = overlay.read(file) else return .None
+	val base = loaded.sources.add(file, text.clone())
+	var lines: Vec<Locked> = Vec()
+	for line in lockLines(text) {
+		match line.locked {
+			.Some(locked) => lines.push(locked.clone())
+			.None => loaded.diagnostics.push(
+				Diagnostic::error(
+					PACKAGE,
+					"this line of `package.lock` is not one it writes",
+					Span::new(base + line.start as u32, base + line.end as u32),
+					"not a package's line",
+				).withNote(
+					"a line of `package.lock` is a package's name, its version, its repository, its directory there, the commit and the hash of its files",
+				).withHelp("run `wip package resolve`, which writes it"),
+			)
+		}
+	}
+	return Lock(lines:)
+}
+
+/// The line of `lock` that `dependency`, from the repository at `url`,
+/// takes, as `asked` says, or as `pin` says, the commit a local package
+/// asks for, which a fetched one takes whatever it asks; or nothing, with
+/// what is wrong reported: no lock, no line of its name, or one the
+/// manifest no longer agrees with.
+fn lockedFor(
+	lock: &Option<Lock>,
+	dependency: &Dependency,
+	url: str,
+	dir: str,
+	asked: &Wanted,
+	pin: Option<&String>,
+	loaded: &var Loaded,
+): Option<Locked> = {
+	val name = dependency.name.clone()
+	val .Some(read) = lock else {
+		loaded.diagnostics.push(
+			staleLock(
+				"`\(name)` is fetched from its repository, and this program has no `package.lock`",
+				dependency.span,
+			),
+		)
+		return .None
+	}
+	var found: Option<Locked> = .None
+	for line in read.lines do
+		if found.isNone() && line.name == name then
+			found = line.clone()
+
+	val .Some(locked) = found else {
+		loaded.diagnostics.push(
+			staleLock("`package.lock` does not name `\(name)`", dependency.span),
+		)
+		return .None
+	}
+	if locked.url != url || locked.repositoryDir() != dir {
+		loaded.diagnostics.push(
+			staleLock(
+				"`package.lock` fetches `\(name)` from `\(locked.url)`, at `\(locked.dir)`",
+				dependency.span,
+			),
+		)
+		return .None
+	}
+	val agrees = match (pin, asked) {
+		(.Some(rev), _) => locked.commit.toStr().startsWith(rev.toStr())
+		(.None, .Least(least)) => match Version::parsed(locked.version) {
+			.Some(chosen) => least.takes(chosen)
+			.None => false
+		}
+		(.None, .Commit(rev)) => locked.commit.toStr().startsWith(rev.toStr())
+	}
+	if !agrees {
+		val wanted = match asked {
+			.Least(least) => "\(least) or later of \(least.line())"
+			.Commit(rev) => "the commit \(rev)"
+		}
+		loaded.diagnostics.push(
+			staleLock(
+				"`package.lock` chose `\(name)` \(locked.version), and this asks for \(wanted)",
+				dependency.span,
+			),
+		)
+		return .None
+	}
+	return locked.clone()
+}
+
+/// A lock that does not agree with what the manifests ask for.
+fn staleLock(message: String, at: Span): Diagnostic = Diagnostic::error(
+	PACKAGE,
+	message,
+	at,
+	"not what `package.lock` says",
+).withNote(
+	"a build takes the versions `package.lock` names and never chooses them, so that what is built changes only where someone asks it to",
+).withHelp("run `wip package resolve`, which chooses them and writes the lock")
 
 /// A package that depends on itself, however far round: the first one
 /// found, reported where the `@depends` that closes it was written.

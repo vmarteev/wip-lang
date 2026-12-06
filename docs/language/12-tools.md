@@ -90,10 +90,20 @@ a `package.wip` only names a package and says which others it uses.
 | `wip cache` | says where the cache is, how large it is, and the size it is kept to ([below](#the-cache)) |
 | `wip cache trim` | trims the cache now to its size, and says how much it removed |
 | `wip cache clean` | removes everything `wip` keeps in its cache, and nothing else there |
+| `wip package add URL` | adds a dependency on the package at a git repository's URL, its latest release or the one `--version` names, in the directory `--dir` names, as `@depends` in the current package's `package.wip`; then resolves |
+| `wip package resolve` | chooses the version of each package the current package fetches, fetches it, and writes `package.lock` ([page 2](02-modules.md#a-package-from-a-repository)) |
+| `wip package update [name]` | raises each version the current package's `package.wip` asks for, or one dependency's, to the latest release of its line; then resolves |
+| `wip package list` | prints each package of the program, its version and where it is from, and what each package asks for |
 | `wip bindgen header.h -o out.wip` | writes the `extern "C"` block for a C header, with clang ([page 11](11-c.md)) |
 | `wip mir file.wip` | prints the mid-level IR [as a build compiles the program](#the-program-as-it-is-compiled); `--release` as a release build does; `--library` the standard library's own functions too |
 | `wip parse file.wip` | prints the syntax tree of one file |
 | `wip lex file.wip` | prints the tokens of one file |
+
+`build`, `run`, `test`, `check`, `mir`, `doc` and `fix` fetch what the
+program's `package.lock` names that the cache does not hold before they
+read it, and `--offline` fetches nothing, a package missing from the cache
+then an error. `add` and `update` change `package.wip` where they must
+and nowhere else, and put it back where resolving fails.
 
 `build`, `run`, `test`, `check` and `mir` take `--define NAME=VALUE`, as
 many as are given, which sets a constant that says `@define` ([page
@@ -666,6 +676,12 @@ made its own, another name of the file in a directory of the build's, or
 a copy; so a trim at the same time, or `wip cache trim`, costs a running
 build time and never its result.
 
+The packages a program fetches from repositories are kept there too: a
+clone of each repository, and the files of each commit a build reads,
+which a build never writes. A trim removes what no build used for a week,
+as it removes objects, and the next build fetches it again, the lock's
+commit and hash giving the same files.
+
 `wip cache` says where the cache is, how large it is and its limit. `wip
 cache trim` trims it now, down to its limit, and says how much it removed.
 `wip cache clean` empties it of what `wip` keeps there, and says how much
@@ -790,10 +806,12 @@ loop goes into the list.
 Two errors' fixes are made too, each of which makes the program what its
 code meant before the language changed how it is written, which moving
 code written then takes: an `&` before a call's answer (E0493), which is
-passed as it is, and an `&` or a `&var` before an argument a reference
-parameter takes (E0494), whose type says what is lent; the fix takes each
-away. A
-program with other errors is left as it is; the fixes of errors, and of the
+passed as it is, and an `&` before an argument a reference parameter
+takes (E0494), whose type says what is lent, or a `var` after an `&`,
+which is not written; the fix takes each away, a `var` first, so that an
+`&` that makes a C pointer stays. A program with other errors is left as
+it is, and so is one whose other errors a `var` after an `&` hid, which
+stops the rest of its function being checked until it goes; the fixes of errors, and of the
 warnings whose fix changes what a program does, are offered in an editor
 and made by hand. `--check` writes nothing, and fails where something would
 change. `--target`, as `wip check` takes it, fixes what each target it

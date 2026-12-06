@@ -59,9 +59,10 @@ fn main() = {
 }
 ```
 
-`&` or `&var` before an argument a reference parameter takes is refused,
-since the parameter's type says it already, and `wip fix` takes it away
-(E0494); so is `&` before a call's answer (E0493). `&` is the operator that
+`&` before an argument a reference parameter takes is refused, since the
+parameter's type says it already, and `wip fix` takes it away (E0494); so
+is `&` before a call's answer (E0493), and `var` after an `&`, which is
+not written anywhere (E0494). `&` is the operator that
 makes a reference value, where one is kept or given as a value: a `val`
 that holds one, a view's field, a variant's payload, and an argument of a
 parameter declared `T`, as `kept.push(&node)` gives a `Vec<&Node>` its
@@ -75,7 +76,7 @@ fn bump(value: &var i64) = {
 
 fn main() = {
     var count = 1
-    bump(&var count)
+    bump(&count)
 }
 ```
 
@@ -1039,7 +1040,23 @@ fn main() = {
 ```
 
 What a call answers lives until the end of the statement that made it,
-so a reference into it lives no longer: a `val` that keeps one is refused
+wherever in the statement that is, a branch of an `if` or an arm of a
+`match` too, so a view a branch answers is read whole by what the
+statement does with it:
+
+```wip,run
+fn shown(text: str): i64 = text.len()
+
+fn main() = {
+    val name = String::of("Ada")
+    for loud in [false, true] {
+        val length = shown(if loud then "say \(name)".toStr() else name.toStr())
+        assert(length == if loud then 7 else 3)
+    }
+}
+```
+
+A reference into it lives no longer than the statement: a `val` that keeps one is refused
 (E0437), whether it names it or takes it apart, with an `else` or as a
 tuple. An `is` and a `match` keep what they look at while they last, and
 a value bound first lives as long as its block:

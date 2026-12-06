@@ -12,7 +12,9 @@ What it shows:
 
 - **`package.wip`:** a name, a version, and `@depends("geometry", path =
   "libs/geometry")`, which says where the dependency's root is. There is no
-  build file and nothing is fetched: the directories are the build.
+  build file: the directories are the build. A package in a git repository
+  is named the same way with `git` and the least `version` it takes, and
+  `wip package resolve` fetches it and writes `package.lock`.
 - **A dependency's name begins a path,** as `std` does: `import
   geometry::{Shape, largest}`.
 - **`package`:** `libs/geometry/measure`'s `PI` and `rounded` are

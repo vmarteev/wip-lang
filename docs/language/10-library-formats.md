@@ -156,7 +156,7 @@ which refuses a server whose certificate it does not trust;
 `Client::overUnix(path)` sends every request over one Unix-domain socket.
 `client.open(request)` answers once the status and the headers have come,
 with the body an `io::Read` that comes as it is read, so that a body larger
-than memory is never held whole; `client.upload(request, &var source)`
+than memory is never held whole; `client.upload(request, source)`
 sends a body read from any `io::Read` as it is sent:
 
 ```wip,run

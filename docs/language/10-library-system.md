@@ -591,7 +591,7 @@ the link itself; `exists` asks whether there is anything there;
 directory and fails where one already is, and `File::createNew` makes a
 file the same way, where `File::create` would empty one that is there. An
 open `File` reads by lines, whole, or exactly so many bytes,
-`readExact(count, &var into)`, which a message whose header gave its
+`readExact(count, into)`, which a message whose header gave its
 length is read by, and `readAt(offset, into)` reads from where it is asked
 without moving where the next read starts, as C's `pread` does; `size()`
 says how long the file is. A `File` is closed where it ends, and
@@ -671,8 +671,8 @@ standard output and standard error as `io::stdout()` and `io::stderr()`
 give them, which write through the buffer `print` writes through, in order
 with it — and its `writeAll(bytes)` writes all of them, carrying on where a
 write was cut short. A function that reads or writes without knowing which
-takes a `&var dyn io::Read` or a `&var dyn io::Write`, and `io::copy(&var
-from, &var to)` writes everything one reads to the other, as it comes, and
+takes a `&var dyn io::Read` or a `&var dyn io::Write`, and `io::copy(from,
+to)` writes everything one reads to the other, as it comes, and
 answers how many bytes:
 
 ```wip,run
