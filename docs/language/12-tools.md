@@ -787,9 +787,12 @@ A fix that says a loop as a list or a search is not offered where it would
 take a comment out of the loop's words; one between the vector and its
 loop goes into the list.
 
-One error's fix is made too: a reference passed to a call by its name
-without the `&` that lends it (E0476), which `&` makes the program its code
-meant before a call asked for it — what moving code written then takes. A
+Two errors' fixes are made too, each of which makes the program what its
+code meant before the language changed how it is written, which moving
+code written then takes: an `&` before a call's answer (E0493), which is
+passed as it is, and an `&` or a `&var` before an argument a reference
+parameter takes (E0494), whose type says what is lent; the fix takes each
+away. A
 program with other errors is left as it is; the fixes of errors, and of the
 warnings whose fix changes what a program does, are offered in an editor
 and made by hand. `--check` writes nothing, and fails where something would

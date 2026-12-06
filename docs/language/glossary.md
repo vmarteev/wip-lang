@@ -98,8 +98,9 @@ asks for, and what `&dyn` calls through. Rust's trait, Swift's protocol. [Page 8
 parameter's value in one of its `&var` arguments, which then borrows it. A
 call keeps nothing it does not say. [Page 7](07-references.md#keeps-what-a-call-stores)
 
-**lend** — to let a call use a place for as long as it runs: `&place` for
-reading, `&var place` for reading and writing. While a place is lent for
+**lend** — to let a call use a place for as long as it runs: to a
+parameter declared `&T` for reading, and to one declared `&var T` for
+reading and writing, the place written as itself. While a place is lent for
 writing nothing else reaches it; while it is lent for reading nothing
 writes it. [Page 7](07-references.md#references)
 

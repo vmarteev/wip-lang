@@ -68,10 +68,10 @@ fn discount(items: &var [Item], percent: f64) = {
 fn main() = {
     val receipt = "tea 2 3.50\nbread 2.25\ncheese 6.80"
     var .Ok(items) = read(receipt) else panic("a good receipt")
-    discount(&var items, percent: 50)
+    discount(items, percent: 50)
     assert(items[0].price == 1.75)
 
-    val .Some(top) = dearest(&items) else panic("a receipt with items")
+    val .Some(top) = dearest(items) else panic("a receipt with items")
     assert("\(top.name) at \(top.cost())" == "tea at 3.5")
 
     val said: String = match read("tea two 3.50") {

@@ -433,8 +433,12 @@ type        = "own" "<" "var"? type ">"    (* `own<(...) => R>` is an owned
                                               one that changes what it
                                               captured, `var` only before a
                                               function type *)
-            | "ptr" "<" type ">"           (* a C pointer; `ptr<void>` is
-                                              `void *` *)
+            | "ptr" "<" "var"? type ">"    (* a C pointer: `ptr<T>` is
+                                              `const T *` and `ptr<var T>`
+                                              `T *`, `ptr<void>` `const
+                                              void *` and `ptr<var void>`
+                                              `void *`; `var` is not written
+                                              before an opaque C type *)
             | "&" "var"? type             (* `&var` a parameter's, or a
                                               projection's result, or a
                                               function type's that lends a
@@ -805,8 +809,7 @@ bool>`. In an expression, `<` after a name starts type arguments when:
 - the token after that `>` is `(`, `::`, a `{` outside a condition, which is
   refused as a struct written with braces (E0133), or one that cannot start
   an operand: `)`, `,`, `]`, `}`, `;`, or the end of the line. The last kind
-  is for a generic function named as a value, as in `sort(&var xs,
-  less<i64>)`;
+  is for a generic function named as a value, as in `sort(xs, less<i64>)`;
 - and the `<` is not half of `<<`.
 
 After a method's name, `x.name<`, the same holds, but the token after the

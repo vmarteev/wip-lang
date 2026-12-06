@@ -25,15 +25,15 @@ fn main() = {
         () => {
             var (stream, from) = listener.accept().unwrap()
             var request: [u8; 64] = [0; 64]
-            val count = stream.read(&var request).unwrap()
+            val count = stream.read(request).unwrap()
             stream.writeText("got \(count) bytes from \(from.host())").unwrap()
         },
         () => {
             var stream = Stream::tcp("127.0.0.1", port).unwrap()
             stream.writeText("hello").unwrap()
             var reply: [u8; 64] = [0; 64]
-            val count = stream.read(&var reply).unwrap()
-            return String::of(str::fromBytes(&reply[0..count]))
+            val count = stream.read(reply).unwrap()
+            return String::of(str::fromBytes(reply[0..count]))
         },
     )
     assert(answer == "got 5 bytes from 127.0.0.1")
@@ -84,15 +84,15 @@ fn main() = {
     var events: Vec<io::Event> = Vec()
 
     var client = Stream::tcp("127.0.0.1", port).unwrap()
-    assert(queue.wait(Duration::seconds(5), &var events).isOk())
+    assert(queue.wait(Duration::seconds(5), events).isOk())
     assert(events[0].token == 0 && events[0].readable) // a connection came
     val (served, _) = listener.accept().unwrap()
     assert(queue.add(served.descriptor(), .Read, 1).isOk())
 
     client.writeText("hi").unwrap()
-    assert(queue.wait(Duration::seconds(5), &var events).isOk())
+    assert(queue.wait(Duration::seconds(5), events).isOk())
     assert(events.len() == 1 && events[0].token == 1 && events[0].readable)
-    assert(queue.wait(Duration::millis(0), &var events).isOk())
+    assert(queue.wait(Duration::millis(0), events).isOk())
     assert(events.len() == 1) // told again, while it is unread
 }
 ```
@@ -122,7 +122,7 @@ fn main() = {
         waker.wake()
     })
     var events: Vec<io::Event> = Vec()
-    assert(queue.wait(.None, &var events).isOk()) // until the wake
+    assert(queue.wait(.None, events).isOk()) // until the wake
     assert(events[0].token == 1)
     assert(inbox.tryReceive() is .Value(found) && found == 42)
     worker.get()
@@ -147,7 +147,7 @@ not a number.
 
 A `Client` sends any `Request` — `Request::get(url)`, `post`, `put`,
 `patch`, `delete`, `head`, each given `.header(name, value)` and a body of
-`.body(bytes)`, `.text(text)`, `.json(&value)` or `.file(path)` — and keeps
+`.body(bytes)`, `.text(text)`, `.json(value)` or `.file(path)` — and keeps
 a connection to each host between requests, follows redirects up to its
 `redirects`, ten unless set, and stops waiting after its `timeout`, where
 one is set. It asks for gzip, and undoes a body sent so; on Windows, which
@@ -172,7 +172,7 @@ fn main() = {
         () => {
             var (stream, _) = listener.accept().unwrap()
             var room = [0 as u8; 4096]
-            stream.read(&var room).unwrap()
+            stream.read(room).unwrap()
             val reply =
                 "HTTP/1.1 201 Created\r\nContent-Length: 7\r\n\r\n[1,2,3]"
             stream.writeText(reply).unwrap()
@@ -181,7 +181,7 @@ fn main() = {
             var client = Client()
             val item = [1, 2, 3]
             val url: Url = "http://127.0.0.1:\(port)/items"
-            return client.send(Request::post(&url).json(&item)).unwrap()
+            return client.send(Request::post(url).json(item)).unwrap()
         },
     )
     assert(response.status == 201 && response.isSuccess())
@@ -205,12 +205,12 @@ fn firstLine(host: str): String = {
     val .Ok(stream) = TlsStream::connect(host, 443) else return String()
     var secure = stream
     val request = "HEAD / HTTP/1.1\r\nHost: \(host)\r\nConnection: close\r\n\r\n"
-    if secure.writeAll(&request).isErr() then
+    if secure.writeAll(request).isErr() then
         return String()
 
     var room = [0 as u8; 64]
-    val got = secure.read(&var room).unwrapOr(0)
-    return str::fromBytes(&room[0..got])
+    val got = secure.read(room).unwrapOr(0)
+    return str::fromBytes(room[0..got])
 }
 
 fn main() = io::println(firstLine("example.com"))
@@ -233,10 +233,10 @@ import std::compress
 
 fn main() = {
     val text = "the same words, the same words, the same words"
-    val packed = compress::gzip(&text)
+    val packed = compress::gzip(text)
     assert(packed[0] == 31 && packed[1] == 139)
-    assert(str::fromBytes(compress::gunzip(&packed).unwrap()) == text)
-    assert(compress::gunzip(&packed[0..10]).isErr())
+    assert(str::fromBytes(compress::gunzip(packed).unwrap()) == text)
+    assert(compress::gunzip(packed[0..10]).isErr())
 }
 ```
 
@@ -271,7 +271,7 @@ fn main() = {
 }
 ```
 
-`json::encode(&value)` writes any value that implements `Encode` as JSON's
+`json::encode(value)` writes any value that implements `Encode` as JSON's
 text, and `json::decode<T>(text)` reads one that implements `Decode`,
 answering a `json::DecodeError` that says what was wrong and at which
 field ([page 8](08-interfaces.md)); `toJson` and `fromJson` do the same
@@ -297,15 +297,15 @@ one written last.
 
 A model's file, a texture's header, a save and a packet are numbers laid
 out in bytes in a known order, little-endian (`le`) or big-endian (`be`).
-`bytes::u32le(&header, 4)` reads the number at a place — `u16le`, `i16be`,
-`u32be`, `f32le` and the rest — and `bytes::putU32le(&var header, 4, size)`
+`bytes::u32le(header, 4)` reads the number at a place — `u16le`, `i16be`,
+`u32be`, `f32le` and the rest — and `bytes::putU32le(header, 4, size)`
 writes one there; each panics where its bytes are not all there, as an
 index past the end does, and checks once, where an index for each byte
 would check each. A `bytes::Reader` reads them from a slice in turn, `u8`
 and the same numbers, each answering nothing past the end, and `seek`s; a
 `bytes::Writer` appends them to a `Vec<u8>`, which `take()` hands over.
 
-`bytes::encode(&value)` writes any value that implements `Encode` in a
+`bytes::encode(value)` writes any value that implements `Encode` in a
 binary format of its own, and `bytes::decode<T>(&bytes)` reads it back,
 answering a `BinaryError` that says what was wrong and at which byte. It
 holds what JSON does — a record keeps its fields' names, read in any
@@ -340,21 +340,21 @@ fn main() = {
     out.f32le(0.5)
     out.u16be(300)
     val written = out.take()
-    var read = Reader::of(&written.items())
+    var read = Reader::of(written.items())
     assert(read.u32le() == 0x46424C47 && read.f32le() == 0.5)
     assert(read.u16be() == 300 && read.u8().isNone())
 
     var header = [0 as u8; 8]
-    bytes::putU16be(&var header, 2, 300)
-    bytes::putF32le(&var header, 4, 0.5)
+    bytes::putU16be(header, 2, 300)
+    bytes::putF32le(header, 4, 0.5)
     assert(header[2] == 1 && header[3] == 44)
-    assert(bytes::u16be(&header, 2) == 300 && bytes::f32le(&header, 4) == 0.5)
-    assert(bytes::u32le(&written, 0) == 0x46424C47)
+    assert(bytes::u16be(header, 2) == 300 && bytes::f32le(header, 4) == 0.5)
+    assert(bytes::u32le(written, 0) == 0x46424C47)
 
     val old = bytes::encode(SaveBefore(name: "ann", lives: 3))
-    val loaded = bytes::decode<Save>(&old.items()).unwrap()
+    val loaded = bytes::decode<Save>(old.items()).unwrap()
     assert(loaded.name == "ann" && loaded.level == 1)
-    assert(bytes::decode<Save>(&old.items()[0..4]).isErr())
+    assert(bytes::decode<Save>(old.items()[0..4]).isErr())
 }
 ```
 
@@ -383,9 +383,9 @@ fn main() = {
     val token = base64::encode("wip:secret")
     assert(token == "d2lwOnNlY3JldA==")
     val back = base64::decode(&token).unwrap()
-    assert(str::fromBytes(&back) == "wip:secret")
+    assert(str::fromBytes(back) == "wip:secret")
     val ends = [251 as u8, 255]
-    assert(base64::encode(&ends, alphabet: .Url, padded: false) == "-_8")
+    assert(base64::encode(ends, alphabet: .Url, padded: false) == "-_8")
     assert(base64::decode("d2lw OnNl") == .Err(Base64Error::NotInAlphabet(4)))
 
     assert(hex::encode([0 as u8, 15, 255]) == "000fff")
@@ -589,7 +589,7 @@ program is compiled; a piece left inside a tag, a comment or a `<script>`
 is refused as the page is written, with a panic where it is joined, since
 where a piece ends depends on how it was built. So a function's piece
 cannot leave its caller's page in a place it does not know of. `push` adds
-`Html` at the end, `Html::joined(&pieces, ", ")` puts a separator between
+`Html` at the end, `Html::joined(pieces, ", ")` puts a separator between
 pieces, and `Html::trusted(text)` is HTML another writer made, a renderer's
 or a sanitizer's, which the caller vouches for. Written out, through
 `Text`, `Html` is its text as it is, and a `String` put back into a hole is
@@ -668,7 +668,7 @@ pattern built another way.
 
 What an attacker must not guess — a key, a session's token, a salt — is
 made by `std::secret`, from the system's generator for secrets:
-`secret::bytes(count)` is that many bytes, and `secret::fill(&var key)`
+`secret::bytes(count)` is that many bytes, and `secret::fill(key)`
 fills an array. `Random` is never the answer, however it is seeded.
 
 A signature is checked with `secret::equal(a, b)`, never `==`: `==` stops
@@ -694,15 +694,15 @@ import std::secret
 fn signed(body: &[u8], header: str, key: &[u8]): bool = {
     val .Some(("sha256", given)) = header.splitOnce("=") else return false
     val .Ok(sent) = hex::decode(given) else return false
-    return secret::equal(&sent, digest::hmacSha256(&key, &body))
+    return secret::equal(sent, digest::hmacSha256(key, body))
 }
 
 fn main() = {
     val key = secret::bytes(32)
     val body = "{\"action\": \"opened\"}"
-    val header = "sha256=\(hex::encode(digest::hmacSha256(&key, &body)))"
-    assert(signed(&body, header.toStr(), &key))
-    assert(!signed(&body, "sha256=00", &key))
+    val header = "sha256=\(hex::encode(digest::hmacSha256(key, body)))"
+    assert(signed(body, header.toStr(), key))
+    assert(!signed(body, "sha256=00", key))
     val token = hex::encode(secret::bytes(16))
     assert(token.len() == 32)
 }

@@ -2,6 +2,7 @@
 
 import syntax as ast
 import syntax::{
+	ARGUMENT_MARKED,
 	Diagnostic,
 	Edit,
 	INTEGER_OUT_OF_RANGE,
@@ -11,9 +12,9 @@ import syntax::{
 	NEEDLESS_VEC_OF,
 	NEEDLESS_WRAPPER,
 	OWNED_DYN_VIEW,
-	REFERENCE_PASSED_ON,
 	Span,
-	UNSATISFIED_CONSTRAINT
+	UNSATISFIED_CONSTRAINT,
+	WRITE_NOT_DECLARED
 }
 
 extend Lowerer {
@@ -56,16 +57,156 @@ extend Lowerer {
 		false,
 	)
 
-	/// Checks a call's argument against the parameter's type. An argument may
-	/// be written `&place`, and may be lent where a reference is taken or a
-	/// `str` where a `String` is given, as no other expression may.
-	var fn checkArgument(e: ast::ExprId, expected: Ty, context: Option<(Span, str)>): ExprId = {
+	/// Checks a call's argument against the parameter's type, `expected`,
+	/// with the call's type arguments filled in. Where the parameter `lends`,
+	/// declared a reference, the argument is written as itself and lent as
+	/// the type says; elsewhere it may be written `&place`, which makes the
+	/// reference a `T` stands for, or a view's field keeps. An argument may
+	/// be lent where a reference is taken or a `str` where a `String` is
+	/// given, as no other expression may.
+	var fn checkArgument(
+		e: ast::ExprId,
+		expected: Ty,
+		lends: bool,
+		context: Option<(Span, str)>,
+	): ExprId = {
 		// An index handed to `at` is any integer, as `x[i]` takes one.
-		if expected == I64 && self.state.indexOperands.contains(&e) then
+		if expected == I64 && self.state.indexOperands.contains(e) then
 			return self.indexValue(e)
 
-		val id = self.inferArgument(e, expected)
+		val arg = if lends then self.unmarked(e) else e
+		// A marked argument checked ahead, for what it says of the call's
+		// type arguments, is lent as it was checked.
+		if arg != e && self.checkedEarly(e) is .Some(checked) then
+			return self.coerceTo(checked, expected, context, true)
+
+		if lends && self.lentBare(arg, expected, true) is .Some(lent) then
+			return self.coerceTo(lent, expected, context, true)
+
+		val id = self.inferArgument(arg, expected)
+		if lends && self.ownedLent(arg, id, expected) is .Some(lent) then
+			return self.coerceTo(lent, expected, context, true)
+
+		// A call's answer that is a reference is passed as it is where a `&`
+		// is taken: what the call lends, it lends from what is written in it.
+		if self.kind(expected) is .Ref(kind: .Shared, ..) &&
+			self.answeredReference(arg, id) is .Some(answer) {
+			return self.coerceTo(answer, expected, context, true)
+		}
 		return self.coerceTo(id, expected, context, true)
+	}
+
+	/// An argument given to a reference parameter, without the `&` or `&var`
+	/// it was written with: the parameter's type says what is lent, and the
+	/// mark is refused, with a fix that takes it away. An `&` before a call's
+	/// answer is refused by a code of its own, and kept here, for that.
+	var fn unmarked(e: ast::ExprId): ast::ExprId = {
+		val .Unary(op, operand, ..) = self.ast.exprs[e].kind else return e
+		if op !is .Ref | .RefVar then
+			return e
+
+		var written = operand
+		while self.ast.exprs[written].kind is .Paren(inner) do
+			written = inner
+
+		if op == .Ref && self.ast.exprs[written].kind is .Call(..) then
+			return e
+
+		val mark = Span::new(self.ast.exprs[e].span.lo, self.ast.exprs[operand].span.lo)
+		val text = op.text()
+		self.report(
+			Diagnostic::error(
+				ARGUMENT_MARKED,
+				"`\(text)` before an argument a reference parameter takes",
+				mark,
+				"the parameter's type says what is lent",
+			).withFix("remove the `\(text)`", [Edit::replace(mark, String())]).withNote(
+				"a parameter declared `&T` reads what it is given and one declared `&var T` writes it, so the argument is written as itself",
+			),
+		)
+		return operand
+	}
+
+	/// An owned closure given as itself where a closure is lent: lent as the
+	/// reference its pair lends, to write where it changes what it captured,
+	/// as a place is. Nothing for anything else, a function value or a
+	/// closure that is a reference already among them.
+	var fn ownedLent(e: ast::ExprId, id: ExprId, expected: Ty): Option<ExprId> = {
+		val .Ref(inner: target, kind) = self.kind(expected) else return .None
+		val ty = self.tyOf(id)
+		if self.kind(target) !is .Fn(..) ||
+			!self.lendsAnOwnedPair(ty) ||
+			self.placeRoot(id) is .NotAPlace {
+			return .None
+		}
+		val span = self.ast.exprs[e].span
+		if kind == .Var {
+			self.requireWritable(id, .Borrow)
+			self.argumentWritten(span.lo)
+		}
+		return self.lendPlace(id, kind, span)
+	}
+
+	/// An argument written as itself where a reference parameter takes it:
+	/// the place lent as `&place` or `&var place` would lend it, the
+	/// parameter's type saying which. What is lent to write must be
+	/// writable, and a call's answer given to a `&var` lends its place
+	/// through the half that writes. Nothing where the argument is not a
+	/// place's shape, or a call's where a `&` is taken, which is passed as it
+	/// is; nor where the parameter takes a closure, which is passed by its
+	/// name. A shape that turns out to hold a value, a constant's name, is
+	/// checked and given back as it is, to be lent where it is used. Where
+	/// the parameter's type is not known yet, `known` is false, and the
+	/// argument is checked as it would be after an `&`, with nothing hinted.
+	var fn lentBare(e: ast::ExprId, expected: Ty, known: bool): Option<ExprId> = {
+		val .Ref(inner: target, kind) = self.kind(expected) else return .None
+		if self.kind(target) is .Fn(..) then
+			return .None
+
+		var written = e
+		while self.ast.exprs[written].kind is .Paren(inner) do
+			written = inner
+
+		// A call's answer given to a `&` is passed as it is.
+		val shaped = match self.ast.exprs[written].kind {
+			.Name(..) | .SelfRef | .Path(..) | .Field(..) | .Index(..) | .SubSlice(..) => true
+			.Call(..) => kind == .Var
+			_ => false
+		}
+		if !shaped then
+			return .None
+
+		val span = self.ast.exprs[e].span
+		val id = self.inferBorrowed(e, if known then target else .None)
+		val ty = self.tyOf(id)
+		if ty == NEVER || self.isPoisoned(ty) || ty == expected || self.kind(ty) is .Fn(..) then
+			return id
+
+		// A variable C owns, at its symbol's address.
+		if self.state.body.exprs[id].kind is .Call(callee, args, ..) &&
+			args.isEmpty() &&
+			self.program.fns[callee].accesses is .Some(.Global(global)) {
+			return self.cVariableRef(global, kind, span)
+		}
+
+		// A range is lent as `&` lends it, of text a value or not.
+		val ranged = self.ast.exprs[written].kind is .SubSlice(..)
+		if kind == .Shared && !ranged && self.placeRoot(id) is .NotAPlace then
+			return id
+
+		// Text is lent as the other kind of text by a conversion of its own: a
+		// `String` as the `str` of its bytes, and a `str` as a `String`.
+		val text =
+			(target == STR && self.program.isString(ty)) ||
+			(ty == STR && self.program.isString(target))
+		if kind == .Shared && !ranged && text then
+			return id
+
+		if kind == .Var {
+			self.requireWritable(id, .Borrow)
+			self.argumentWritten(span.lo)
+		}
+		return self.lendPlace(id, kind, span)
 	}
 
 	/// Whether `id` is an integer constant: a constant's value or a number
@@ -78,7 +219,7 @@ extend Lowerer {
 			return false
 
 		return match expr.kind {
-			.Int(..) => !self.state.byteLiterals.contains(&id)
+			.Int(..) => !self.state.byteLiterals.contains(id)
 			.Unary(op: .Neg | .Not, operand) => self.constantShaped(operand)
 			.Binary(op, lhs, rhs, ..) =>
 				op is .Add | .Sub | .Mul | .Div | .Rem | .BitAnd | .BitOr | .BitXor | .Shl | .Shr &&
@@ -158,14 +299,42 @@ extend Lowerer {
 	/// field is one: the address of the place, lent for the call as a
 	/// reference argument is, or borrowed by the struct, where `x` is a `T`,
 	/// or an array or a slice of them, whose first element's address it is;
-	/// for a `ptr<void>`, anything. Nothing for anything else.
-	var fn lentToC(e: ast::ExprId, declared: Ty, context: Option<(Span, str)>): Option<ExprId> = {
-		val .Ptr(pointee) = self.kind(declared) else return .None
+	/// for a `ptr<void>`, anything. A `ptr<var T>` lends it to be written, so
+	/// the place must be writable. Where `bare`, a call's argument, a place
+	/// of the type a typed pointer points at is lent written as itself, as a
+	/// reference parameter's is. Nothing for anything else.
+	var fn lentToC(
+		e: ast::ExprId,
+		declared: Ty,
+		context: Option<(Span, str)>,
+		bare: bool,
+	): Option<ExprId> = {
+		val .Ptr(inner: pointee, writes) = self.kind(declared) else return .None
 		val file = self.ast
 		val expr = &file.exprs[e]
-		val .Unary(op, operand, ..) = expr.kind else return .None
-		if op !is .Ref | .RefVar then
-			return .None
+		val .Unary(op: written, operand, opSpan) = expr.kind else {
+			return if bare then self.placeToC(e, declared, context, .None) else .None
+		}
+		if written !is .Ref | .RefVar then
+			return if bare then self.placeToC(e, declared, context, .None) else .None
+
+		// A `&var` where the pointer has no `var`: the program says that C
+		// writes, and the declaration that it reads.
+		if written == .RefVar && !writes then
+			self.writeNotDeclared(opSpan, declared, context)
+
+		// A call's typed pointer takes the place written as itself, and the
+		// mark goes; where `&` stays, the pointer's type says what `var` said.
+		val typed = bare && pointee != UNIT && self.kind(pointee) !is .Opaque(..)
+		if typed {
+			val mark: Option<(Span, str)> =
+				if written == .Ref || writes then
+					(Span::new(expr.span.lo, file.exprs[operand].span.lo), written.text())
+				else .None
+			if self.placeToC(operand, declared, context, mark) is .Some(lent) then
+				return lent
+		} else if written == .RefVar && writes then
+			self.pointerMarked(Span::new(opSpan.lo + 1, file.exprs[operand].span.lo), "var")
 
 		// A number literal's variable lent here is the number C takes.
 		if self.waitingLiteral(operand) is .Some(local) then
@@ -177,7 +346,21 @@ extend Lowerer {
 				at: file.exprs[operand].span,
 			)
 
-		val lent = self.reference(op, operand, .None, expr.span, true)
+		var lent = self.reference(written, operand, .None, expr.span, true)
+		// `&place` where C writes through the pointer lends it to be written;
+		// a value a call makes has no place, which `&` was refused for.
+		if writes && written == .Ref then
+			lent = match self.state.body.exprs[lent].kind {
+				.Ref(place) => {
+					if self.placeRoot(place) !is .NotAPlace then
+						self.requireWritable(place, .ToC)
+
+					self.lendPlace(place, .Var, expr.span)
+				}
+				.CVariable(global) => self.cVariableRef(global, .Var, expr.span)
+				_ => lent
+			}
+
 		val .Ref(inner: target, ..) = self.kind(self.tyOf(lent)) else return lent
 		val fits =
 			pointee == UNIT ||
@@ -187,6 +370,125 @@ extend Lowerer {
 				_ => false
 			}
 		return .Some(if fits then lent else self.coerceTo(lent, declared, context, true))
+	}
+
+	/// `&`, `&var` or `var`, `mark`, before a place given to a C pointer whose
+	/// type says it: refused, with the fix that takes it away.
+	var fn pointerMarked(mark: Span, text: str) = {
+		val message: String =
+			if text == "var" then "`var` after `&` where the pointer's type says C writes"
+			else "`\(text)` before an argument a reference parameter takes"
+		val label =
+			if text == "var" then "the pointer's type says that C writes"
+			else "the parameter's type says what is lent"
+		self.report(
+			Diagnostic::error(ARGUMENT_MARKED, message, mark, label).withFix(
+				"remove the `\(text)`",
+				[Edit::replace(mark, String())],
+			).withNote(
+				"a C function's `ptr<T>` reads the place it is given and its `ptr<var T>` writes it, so a place of what it points at is written as itself; where `&` stays, at a `ptr<void>` or a C struct's field, the pointer's type says whether C writes",
+			),
+		)
+	}
+
+	/// `&var`, at `mark`, given to `declared`, a pointer without `var`: the
+	/// mark says that C writes and the pointer that it reads, and only the
+	/// C declaration says which is right, so nothing is fixed here.
+	var fn writeNotDeclared(mark: Span, declared: Ty, context: Option<(Span, str)>) = {
+		val .Ptr(inner: pointee, ..) = self.kind(declared) else return
+		val pointer = self.program.tyName(declared, self.interner)
+		val writing = "ptr<var \(self.program.tyName(pointee, self.interner))>"
+		var diagnostic = Diagnostic::error(
+			WRITE_NOT_DECLARED,
+			"`&var` given to a pointer declared `\(pointer)`",
+			mark,
+			"says that C writes through it",
+		).withNote("this `&var` says that C writes through the pointer, and the pointer is declared `\(pointer)`, C's `const`, which it reads through").withHelp("declare it `\(writing)` if C writes, or take the `var` away if C only reads")
+		if context is .Some((span, _)) then
+			diagnostic = diagnostic.withSecondary(span, "declared `\(pointer)` here")
+
+		self.report(diagnostic)
+	}
+
+	/// A call's argument written as itself where a C function takes a
+	/// `ptr<T>` or a `ptr<var T>`: a place of a `T`, or of an array or a slice
+	/// of them, lent as `&place` would lend it, its address what C is given,
+	/// and to be written where the pointer is one C writes through. A pointer
+	/// is passed as it is, unless the parameter points at pointers; a value a
+	/// call makes is lent for the call, and refused where C would write it.
+	/// Nothing for a `ptr<void>`, where a pointer could mean itself or its
+	/// address, nor for a pointer to a C type Wip holds no place of, nor for
+	/// what is no place's shape. `mark` is the `&` or `&var` written before
+	/// it, reported where the place is taken, so that taking it away is
+	/// what the program needs, and not where the place is refused for
+	/// another reason.
+	var fn placeToC(
+		e: ast::ExprId,
+		declared: Ty,
+		context: Option<(Span, str)>,
+		mark: Option<(Span, str)>,
+	): Option<ExprId> = {
+		val .Ptr(inner: pointee, writes) = self.kind(declared) else return .None
+		if pointee == UNIT || self.kind(pointee) is .Opaque(..) then
+			return .None
+
+		var written = e
+		while self.ast.exprs[written].kind is .Paren(inner) do
+			written = inner
+
+		if self.ast.exprs[written].kind !is .Name(..) | .SelfRef | .Path(..) | .Field(..)
+		| .Index(..) | .SubSlice(..) | .Call(..) {
+			return .None
+		}
+
+		val span = self.ast.exprs[e].span
+		// A number literal's variable lent here is the number C takes.
+		if self.waitingLiteral(written) is .Some(local) then
+			self.decideLiteral(local, pointee, into: true, from: false, at: span)
+
+		// A call or a path is most often a pointer, passed as it is, whose type
+		// arguments the parameter may say.
+		val hint: Option<Ty> =
+			if self.ast.exprs[written].kind is .Call(..) | .Path(..) then declared else .None
+		val id = self.inferBorrowed(e, hint)
+		val ty = self.tyOf(id)
+		if ty == NEVER || self.isPoisoned(ty) then
+			return id
+
+		val fits =
+			ty == pointee ||
+			match self.kind(ty) {
+				.Array(elem, ..) | .ArrayOf(elem, ..) | .Slice(elem) => elem == pointee
+				_ => false
+			}
+		if !fits {
+			val before = self.diagnostics.len()
+			val passed = self.coerceTo(id, declared, context, true)
+			if self.diagnostics.len() == before && mark is .Some((at, text)) then
+				self.pointerMarked(at, text)
+
+			return passed
+		}
+		if mark is .Some((at, text)) then
+			self.pointerMarked(at, text)
+
+		val kind: RefKind = if writes then .Var else .Shared
+		// A variable C owns, at its symbol's address.
+		if self.state.body.exprs[id].kind is .Call(callee, args, ..) &&
+			args.isEmpty() &&
+			self.program.fns[callee].accesses is .Some(.Global(global)) {
+			return self.cVariableRef(global, kind, span)
+		}
+
+		if writes {
+			self.requireWritable(id, .ToC)
+			self.argumentWritten(span.lo)
+		}
+		val lent = self.lendPlace(id, kind, span)
+		if !writes && self.placeRoot(id) is .NotAPlace then
+			self.state.lentForCall.add(lent)
+
+		return lent
 	}
 
 	/// A call's argument, where what it is taken as is not known yet: an
@@ -203,7 +505,7 @@ extend Lowerer {
 			return self.reference(op, operand, self.literalHint(e, hint), expr.span, true)
 
 		if expr.kind is .Block(block) {
-			val (checked, ty) = self.argumentBlock(&block, hint)
+			val (checked, ty) = self.argumentBlock(block, hint)
 			return self.alloc(.Block(checked), ty, expr.span)
 		}
 		val value = self.infer(e, hint)
@@ -241,10 +543,10 @@ extend Lowerer {
 	): ExprId = {
 		val actual = self.state.body.exprs[id].ty
 		if actual == expected {
-			if self.state.writtenSuccesses.contains(&id) then
+			if self.state.writtenSuccesses.contains(id) then
 				self.needlessWrapper(id)
 
-			if self.state.writtenConversions.get(&id) is .Some(kept) then
+			if self.state.writtenConversions.get(id) is .Some(kept) then
 				self.needlessConversion(id, kept, expected)
 
 			return id
@@ -259,7 +561,7 @@ extend Lowerer {
 		// A value where an `Option` or a `Result` of it is expected is its
 		// `.Some` or its `.Ok`.
 		if self.wrapped(id, expected) is .Some(wrapped) {
-			if self.state.writtenConversions.get(&id) is .Some(kept) then
+			if self.state.writtenConversions.get(id) is .Some(kept) then
 				self.needlessConversion(id, kept, expected)
 
 			return wrapped
@@ -270,6 +572,9 @@ extend Lowerer {
 
 		if self.widened(id, expected) is .Some(widened) then
 			return widened
+
+		if self.pointerAs(id, expected) is .Some(seen) then
+			return seen
 
 		if self.derefCoercion(id, expected) is .Some(coerced) then
 			return coerced
@@ -495,7 +800,7 @@ extend Lowerer {
 	/// E0469: `.Some(value)` or `.Ok(value)` taken where its type was
 	/// expected, which would be the same written as the value alone.
 	var fn needlessWrapper(id: ExprId) = {
-		self.state.writtenSuccesses.remove(&id)
+		self.state.writtenSuccesses.remove(id)
 		val .Variant(args, ..) = self.state.body.exprs[id].kind else return
 		val span = self.state.body.exprs[id].span
 		val inner = self.state.body.exprs[args[0]].span
@@ -505,7 +810,7 @@ extend Lowerer {
 		val option = self.program.preludeItems.enumeration(.Option) == enumId
 		val wrapper = if option then "an `Option`" else "a `Result`"
 		// The wrapper as it is written, `.Some` or `Option<i64>::Some`.
-		val named = match self.state.writtenWrappers.get(&id) {
+		val named = match self.state.writtenWrappers.get(id) {
 			.Some(written) => written.clone()
 			.None => ".\(variant)"
 		}
@@ -550,7 +855,7 @@ extend Lowerer {
 
 		val known = &self.program.preludeItems
 		if known.function(.StringOf) == callee {
-			if self.tyOf(given[0]) != STR || self.state.converted.contains(&given[0]) then
+			if self.tyOf(given[0]) != STR || self.state.converted.contains(given[0]) then
 				return
 
 			var value = given[0]
@@ -580,7 +885,7 @@ extend Lowerer {
 	/// be the same written as the text, the list or the literal alone, at
 	/// `kept`, where `expected` was: the call's type, or a wrapper of it.
 	var fn needlessConversion(id: ExprId, kept: Span, expected: Ty) = {
-		self.state.writtenConversions.remove(&id)
+		self.state.writtenConversions.remove(id)
 		self.state.saidConversions.add(id)
 		val .Call(callee, ..) = self.state.body.exprs[id].kind else return
 		val span = self.state.body.exprs[id].span
@@ -666,6 +971,28 @@ extend Lowerer {
 		self.state.constant &&
 		self.state.scopes.len() == 1 &&
 		self.state.body.exprs[id].kind is .Array(..) | .ArrayRepeat(..)
+
+	/// The reference a call answered, where `e`, written as a call, was
+	/// checked as `id`, what the reference refers to: a projection's call, a
+	/// lending function value's, or a lending pair's half that reads, read
+	/// as the place it lends. An element, `v[i]`, is not one, though its
+	/// type's `at` may be called for it: it is a place, lent with `&`.
+	fn answeredReference(e: ast::ExprId, id: ExprId): Option<ExprId> = {
+		var written = e
+		while self.ast.exprs[written].kind is .Paren(inner) do
+			written = inner
+
+		if self.ast.exprs[written].kind !is .Call(..) then
+			return .None
+
+		val .Deref(inner) = self.state.body.exprs[id].kind else return .None
+		if self.state.body.exprs[inner].kind !is .Call(..) | .CallValue(..) | .CallClosure(..)
+		| .DynCall(..) {
+			return .None
+		}
+
+		return if self.kind(self.tyOf(inner)) is .Ref(kind: .Shared, ..) then inner else .None
+	}
 
 	/// A temporary passed where a `&` is expected is lent for the call: it
 	/// has no place of its own to write an `&` in front of, and `move` is
@@ -847,6 +1174,20 @@ extend Lowerer {
 		)
 	}
 
+	/// A `ptr<var T>` where a `ptr<T>` is taken, as a `&var T` lends as a
+	/// `&T`: what may be written may be read. The bits are the same, so
+	/// nothing is converted. The other way is a cast, as C's own takes
+	/// `const` away.
+	var fn pointerAs(id: ExprId, expected: Ty): Option<ExprId> = {
+		val .Ptr(inner: to, writes: false) = self.kind(expected) else return .None
+		val .Ptr(inner: from, writes: true) = self.kind(self.tyOf(id)) else return .None
+		if from != to then
+			return .None
+
+		val span = self.state.body.exprs[id].span
+		return self.alloc(.Cast(inner: id, wraps: false), expected, span)
+	}
+
 	/// `&own<T>`, through any number of `own`s, coerces to `&T`, and `&var
 	/// own<T>` to `&var T`.
 	///
@@ -899,10 +1240,8 @@ extend Lowerer {
 		val actual = self.state.body.exprs[id].ty
 		val span = self.state.body.exprs[id].span
 		val kind = self.state.body.exprs[id].kind.clone()
-		// A reference given by its name where a reference is expected: it
-		// stands for what it refers to, which a call lends with `&`. Where
-		// the `&` is a reading one, that is a code of its own, whose fix
-		// gives what the code meant when a name lent itself.
+		// A reference given by its name where a value is taken, a `T` among
+		// them: it stands for what it refers to, and `&` gives the reference.
 		val named: Option<LocalId> = if kind is .Deref(inner) &&
 			self.state.body.exprs[inner].kind is .Local(local) &&
 			self.kind(expected) is .Ref(..) {
@@ -911,22 +1250,14 @@ extend Lowerer {
 			.None
 		}
 		val label = "expected \(self.tyName(expected)), found \(self.tyName(actual))"
-		var diagnostic = match named {
-			.Some(local) if self.kind(expected) is .Ref(kind: .Shared, ..) => Diagnostic::error(
-				REFERENCE_PASSED_ON,
-				"`\(self.text(self.state.body.locals[local].name))` is passed on without its `&`",
-				span,
-				label,
-			)
-			_ => Diagnostic::error(MISMATCHED_TYPES, "mismatched types", span, label)
-		}
+		var diagnostic = Diagnostic::error(MISMATCHED_TYPES, "mismatched types", span, label)
 		if context is .Some((contextSpan, label)) then
 			diagnostic = diagnostic.withSecondary(contextSpan, label)
 
 		diagnostic = self.withKeptOwn(diagnostic, id, expected)
 		if named is .Some(local) {
 			val name = self.text(self.state.body.locals[local].name)
-			diagnostic = diagnostic.withNote("`\(name)` is a reference, and stands for what it refers to: a call lends it with `&`, as it lends a value of its own")
+			diagnostic = diagnostic.withNote("`\(name)` is a reference, and stands for what it refers to: where a value is taken, `&` gives the reference itself")
 		}
 		val stringOwner = self.stringOwner()
 		when {
@@ -938,6 +1269,15 @@ extend Lowerer {
 				).withFix("make it the error", [
 					Edit::insert(span.lo, ".Err("),
 					Edit::insert(span.hi, ")"),
+				])
+			// A pointer read through where one written through is expected: the
+			// program says it knows C's `const` is not kept.
+			self.kind(expected) is .Ptr(inner: to, writes: true) &&
+				self.kind(actual) == .Ptr(inner: to, writes: false) =>
+				diagnostic = diagnostic.withNote(
+					"a `ptr<T>` is read through, as C's `const T *` is, and is not written through where nothing says so",
+				).withFix("cast it, where C's `const` is not kept", [
+					Edit::insert(span.hi, " as \(self.program.tyName(expected, self.interner))"),
 				])
 			// A number where another kind of number is expected: why it is not
 			// taken as one.
@@ -1008,10 +1348,6 @@ extend Lowerer {
 				)
 			self.kind(expected) == .Ref(inner: actual, kind: .Shared) =>
 				diagnostic = diagnostic.withFix("borrow it with `&`", [Edit::insert(span.lo, "&")])
-			self.kind(expected) == .Ref(inner: actual, kind: .Var) =>
-				diagnostic = diagnostic.withFix("pass a `&var` reference", [
-					Edit::insert(span.lo, "&var "),
-				])
 			self.kind(expected) is .Ref(inner: target, kind: refKind) &&
 				self.kind(target) is .Slice(elem) &&
 				self.kind(actual) is .Array(elem: e, ..) | .ArrayOf(elem: e, ..) &&
@@ -1030,27 +1366,6 @@ extend Lowerer {
 				diagnostic = diagnostic.withFix("borrow it, and its elements are lent", [
 					Edit::insert(span.lo, text),
 				])
-			}
-			self.kind(expected) is .Ref(inner: target, kind: .Var) &&
-				self.kind(target) is .Slice(elem) &&
-				self.kind(actual) is .Ref(inner: have, kind: .Shared) &&
-				self.itemsElement(have) == elem &&
-				kind is .Ref(inner) => {
-				// `&c` where its elements are lent to be written.
-				val between = Span::new(span.lo + 1, self.state.body.exprs[inner].span.lo)
-				diagnostic = diagnostic.withFix("pass a `&var` reference", [
-					Edit::replace(between, "var "),
-				])
-			}
-			self.kind(expected) is .Ref(inner: want, kind: wantKind) &&
-				self.kind(actual) is .Ref(inner: have, ..) &&
-				want == have &&
-				kind is .Ref(inner) => {
-				// `&x` where `&var` is expected, or the other way round.
-				val between = Span::new(span.lo + 1, self.state.body.exprs[inner].span.lo)
-				diagnostic = if wantKind == .Var then
-					diagnostic.withFix("pass a `&var` reference", [Edit::replace(between, "var ")])
-				else diagnostic.withFix("pass a `&` reference", [Edit::replace(between, String())])
 			}
 			kind is .If(elseBlock: .None, ..) =>
 				diagnostic = diagnostic.withNote(

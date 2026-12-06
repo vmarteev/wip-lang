@@ -159,11 +159,11 @@ where it is written:
 fn main() = {
     var window = own [0 as u8; 6]
     val block: [u8; 3] = [7, 8, 9]
-    window[2..5].copyFrom(&block)
+    window[2..5].copyFrom(block)
     assert(window[1] == 0 && window[2] == 7 && window[4] == 9)
     var list = Vec()
-    list.pushAll(&block)
-    list.pushAll(&window[2..4])
+    list.pushAll(block)
+    list.pushAll(window[2..4])
     assert(list.len() == 5 && list[4] == 8)
 }
 ```
@@ -219,7 +219,7 @@ one. `filter`, `partition`, `min` and `max` clone the elements they answer,
 as `toVec` does, so they are there for any element that clones: plain data
 is copied, and a value that owns memory cloned; a vector that would clone
 none keeps what it wants in place with `retain`. `join` writes each element
-as text, and `joinTo(&var out, separator)` writes them onto a `String`
+as text, and `joinTo(out, separator)` writes them onto a `String`
 there is; every sequence has `joinToBy`, which writes each element as a
 closure says — a `Deque`, a map's values, a slice of pairs.
 
@@ -281,7 +281,7 @@ fn main() = {
         room[1] = b'k'
         return 2
     })
-    assert(got == 2 && str::fromBytes(&buffer.items()) == "ok")
+    assert(got == 2 && str::fromBytes(buffer.items()) == "ok")
 }
 ```
 
@@ -853,7 +853,7 @@ fn main() = {
     assert(numbers.binarySearch(5) == 2)
     assert(numbers.binarySearch(4) == .Err(2))
     val sought = 7
-    assert(numbers.binarySearchBy((n: &i64) => n.compare(&sought)) == 3)
+    assert(numbers.binarySearchBy((n: &i64) => n.compare(sought)) == 3)
 }
 ```
 
@@ -1064,7 +1064,7 @@ fn main() = {
     val root = tree.add(Node(value: 1, parent: .None))
     val leaf = tree.add(Node(value: 2, parent: root))
     tree[leaf].value += 10
-    assert(depth(&tree, leaf) == 1)
+    assert(depth(tree, leaf) == 1)
     assert(tree.remove(leaf).isSome())
     assert(tree.get(leaf).isNone() && !tree.contains(leaf))
     val other = tree.add(Node(value: 3, parent: .None))
@@ -1110,7 +1110,7 @@ fn main() = {
     val favourite = books.add("Emma")
     books.remove(first)
     val shelf = Shelf(books:, favourite:)
-    val written = json::encode(&shelf)
+    val written = json::encode(shelf)
     val back = json::decode<Shelf>(&written).unwrap()
     assert(back.books[back.favourite] == "Emma" && back.books.len() == 1)
 }
@@ -1143,7 +1143,7 @@ extend App {
         body: &var (counter: &var Counter, app: &var App) => void,
     ) = {
         var leased = self.counters.lease(handle)
-        body(&var leased.value, &var self)
+        body(leased.value, self)
         self.counters.giveBack(leased)
     }
 }
@@ -1376,10 +1376,10 @@ fn main() = {
     assert(math::TAU > 6.28)
     assert((2.0).sqrt() > 1.41)
     var state = String::of("reading")
-    assert(mem::replace(&var state, "idle") == "reading" && state == "idle")
+    assert(mem::replace(state, "idle") == "reading" && state == "idle")
     val text = "abc"
-    assert(digest::sha256(&text)[0] == 0xBA)
-    assert(digest::crc32(&text) == 0x352441C2)
-    assert(digest::adler32(&text) == 0x024D0127)
+    assert(digest::sha256(text)[0] == 0xBA)
+    assert(digest::crc32(text) == 0x352441C2)
+    assert(digest::adler32(text) == 0x024D0127)
 }
 ```

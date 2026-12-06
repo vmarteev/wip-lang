@@ -7,7 +7,7 @@ log, the clock, random numbers, other programs, files and directories.
 ## A program's arguments: `std::args`
 
 `main(args: &[cstring])` is given the program's arguments, and
-`Arguments::of(&args)` reads them one at a time, from the one after the
+`Arguments::of(args)` reads them one at a time, from the one after the
 program's name: each is a short option, a long one, or a positional
 argument, and the program says what each means in a `match`, asking for an
 option's value where it takes one:
@@ -24,7 +24,7 @@ view struct Options {
 
 fn options(args: &[cstring]): Result<Options, ArgumentError> = {
     var options = Options()
-    var arguments = Arguments::of(&args)
+    var arguments = Arguments::of(args)
     while arguments.next()? is .Some(argument) {
         match argument {
             .Short('n') | .Long("lines") => options.count = arguments.int()?
@@ -39,10 +39,10 @@ fn options(args: &[cstring]): Result<Options, ArgumentError> = {
 fn main() = {
     // What `main` would be given for `lines -vn 5 a.txt --lines=3`.
     val given: [cstring; 5] = ["lines", "-vn", "5", "a.txt", "--lines=3"]
-    val .Ok(read) = options(&given) else return
+    val .Ok(read) = options(given) else return
     assert(read.count == 3 && read.verbose && read.files.len() == 1)
     val wrong: [cstring; 2] = ["lines", "-x"]
-    assert(options(&wrong) is .Err(.UnknownOption(..)))
+    assert(options(wrong) is .Err(.UnknownOption(..)))
 }
 ```
 
@@ -210,8 +210,8 @@ fn main() = {
     assert(next.month() == 2 && next.day() == 28 && next.hour() == 9)
     assert(due.addDays(1).month() == 2 && due.addDays(1).day() == 1)
     val later = due.after(Duration::seconds(90))
-    assert(later.since(&due) == Duration::seconds(90))
-    assert(next.daysSince(&due) == 28)
+    assert(later.since(due) == Duration::seconds(90))
+    assert(next.daysSince(due) == 28)
 }
 ```
 
@@ -287,7 +287,7 @@ fn main() = {
     val chance = rng.float()
     assert(chance >= 0.0 && chance < 1.0)
     var deck = [1, 2, 3, 4, 5]
-    rng.shuffle(&var deck)
+    rng.shuffle(deck)
     var again = Random::seeded(42)
     assert(again.below(6) + 1 == roll, "the same seed, the same numbers")
 }
@@ -304,8 +304,8 @@ What a game draws is there too: `floatIn(low, high)`, `f32()` and
 `f32In(low, high)`, which panic where the range is empty or an end is
 infinite, and take ends far apart, `-1e308` to `1e308`, as any others; `onCircle()` and `inDisk()` as `std::math`'s `Vec2`,
 and `onSphere()` and `inSphere()` as its `Vec3`, each point as likely as
-any other; `pick(&items)`, one of them, `.None` where there are none;
-`weighted(&weights)`, an index chosen as often as its weight is of their
+any other; `pick(items)`, one of them, `.None` where there are none;
+`weighted(weights)`, an index chosen as often as its weight is of their
 sum; and `gaussian(mean, deviation)`, a number from the bell curve:
 
 ```wip,run
@@ -318,7 +318,7 @@ fn main() = {
     val drop = rng.f32In(-0.5, 0.5)
     assert(drop >= -0.5 && drop < 0.5)
     val loot = ["coin", "gem", "map"]
-    val .Some(found) = rng.pick(&loot) else panic("there is loot")
+    val .Some(found) = rng.pick(loot) else panic("there is loot")
     assert(found.len() >= 3)
     val rare = rng.weighted([90.0, 9.0, 1.0]).unwrap()
     assert(rare >= 0 && rare < 3)
@@ -437,14 +437,14 @@ fn main() = {
     var echo = Command::of("cat").connect().unwrap()
     var line = String()
     echo.writeText("one\n").unwrap()
-    echo.output().readLine(&var line).unwrap()
+    echo.output().readLine(line).unwrap()
     echo.writeText("\(line), two\n").unwrap() // the next, from what came back
     line.clear()
-    echo.output().readLine(&var line).unwrap()
+    echo.output().readLine(line).unwrap()
     assert(line == "one, two")
 
     echo.output().setTimeout(Duration::millis(50))
-    assert(echo.output().readLine(&var line) == .Err(io::IoError::WouldBlock))
+    assert(echo.output().readLine(line) == .Err(io::IoError::WouldBlock))
     assert(echo.wait().success())
 }
 ```
@@ -662,7 +662,7 @@ fn main() = {
 
 Bytes as they come are `std::io`'s two interfaces. `io::Read` is what bytes
 are read from: an open `File`, standard input and a program's output
-(`io::Reader`), a connection (`net::Stream`); its `read(&var into)` puts
+(`io::Reader`), a connection (`net::Stream`); its `read(into)` puts
 what comes next at the start of `into` and answers how many bytes, 0 only
 at the end. A `File` and an `io::Reader` read bytes from the same buffer
 they read lines from, so the two may follow each other. `io::Write` is what
@@ -684,7 +684,7 @@ fn counted(from: &var dyn io::Read): i64 = {
     var room = [0 as u8; 4]
     var total = 0
     while true {
-        val got = from.read(&var room).unwrap()
+        val got = from.read(room).unwrap()
         if got == 0 then
             break
 
@@ -699,9 +699,9 @@ fn main() = {
     assert(first.writeAll([1 as u8, 2, 3, 4, 5, 6, 7]).isOk())
     var from = fs::File::open(dir.join("first")).unwrap()
     var to = fs::File::create(dir.join("second")).unwrap()
-    assert(io::copy(&var from, &var to) == 7)
+    assert(io::copy(from, to) == 7)
     var again = fs::File::open(dir.join("second")).unwrap()
-    assert(counted(&var again) == 7)
+    assert(counted(again) == 7)
     var out = io::stdout()
     assert(out.writeAll("done\n").isOk())
 }

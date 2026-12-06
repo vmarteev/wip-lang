@@ -2,6 +2,69 @@
 
 Each version published, newest first.
 
+## 0.22.0 - 2026-12-06
+
+**An argument is written as itself:** a parameter's type says what a call
+lends, and the caller writes the argument bare.
+
+- **A place given to a reference parameter** is lent as the parameter
+  says: `bump(count)` with `bump(value: &var i64)` lends `count` to be
+  written, and `show(node)` with `show(node: &Node)` lends it to be read.
+  A name, `self`, a field, an element and a range of elements are each
+  given as themselves, and so is a call's answer, whether the call makes
+  a value or lends a place. An editor draws `var` before each argument a
+  call writes, and says over one the parameter it is lent to.
+- **`&` or `&var` before such an argument is refused** (E0494), since the
+  parameter's type says it already, and **`&` before a call's answer**
+  (E0493); `wip fix` takes each away. `&` stays the operator that makes a
+  reference value, where one is kept or given as a value: a `val` that
+  holds one, a view's field, a variant's payload, and an argument of a
+  parameter declared `T`, as `kept.push(&node)` gives a `Vec<&Node>` its
+  element.
+- **A place lent twice in one call** is reported with the parameters it
+  is lent to: `x` is lent to `a: &var Node` and to `b: &Node`.
+
+**A C pointer says whether C writes through it:** `ptr<T>` is C's
+`const T *`, and `ptr<var T>` is its `T *`.
+
+- **`ptr<T>` changes meaning.** It was any C pointer; it is now one C
+  reads through, and a program writes through it no more: `p[i] = x` and
+  a field written through it are refused (E0304), with the fix of
+  declaring it `ptr<var T>`. A program outside this repository that
+  writes through a `ptr<T>`, or gives one to C where C writes, says
+  `var` where C's header has no `const`: `malloc` answers a
+  `ptr<var u8>`, and a callback's user data is a `ptr<var void>`.
+  `ptr<var T>` converts to `ptr<T>` where one is expected; the other way
+  is a cast. No `var` is written before an opaque type, which C alone
+  reads and writes.
+- **A typed C pointer parameter takes a place bare,** as a reference
+  parameter does: `stat(path, info)` with `info: ptr<var Stat>` gives C
+  `info` to write. `&` stays where the pointer says nothing of its
+  target's type, a `ptr<void>` or a `ptr<var void>`, at a C struct's
+  field, and at a pointer to another type than the place's, and there
+  the pointer's type says whether C writes; a `&var` that says it again
+  is refused (E0494), and a `&var` given to a pointer declared without
+  `var` (E0495), since C reads through that one.
+- **`pointerToVar`** sits beside `pointerTo`: the elements of a slice the
+  caller may write, as a pointer C writes through.
+- **`wip bindgen`** reads C's `const`: a pointer the header declares
+  `const` is a `ptr<T>`, any other a `ptr<var T>`, and a pointer to a
+  type the binding leaves opaque says no `var`.
+
+**The language**
+
+- **A constant whose type names it as a length,** `val N: [i64; N] =
+  [1]`, is reported as a cycle, where it was taken and the build failed.
+- **A template whose `pushLiteral` takes another type than `str`** is
+  refused for it, where its literal's text was checked as the template
+  again until the compiler ran out of stack.
+
+**The tools**
+
+- **`--emit llvm-ir` and `llvm-bc`** write the table of the names a
+  `Location` numbers, so what they write links alone, as a build's own
+  parts do.
+
 ## 0.21.0 - 2026-12-05
 
 **The language**

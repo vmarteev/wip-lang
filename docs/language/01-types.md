@@ -413,9 +413,9 @@ fn main() = {
     val numbers = [3, 1, 4]
     assert(numbers.len() == 3)
     assert(numbers[0] == 3)
-    assert(total(&numbers) == 8)
+    assert(total(numbers) == 8)
     // Part of an array is a slice too.
-    assert(total(&numbers[1..]) == 5)
+    assert(total(numbers[1..]) == 5)
 }
 ```
 
@@ -474,10 +474,10 @@ fn shorter(
 fn main() = {
     val three = [10, 20, 30]
     val one = [10]
-    assert(third(&three) == .Some(31) && third(&one).isNone())
+    assert(third(three) == .Some(31) && third(one).isNone())
     val names = Vec::of([Option::Some("Ada".toString()), Option::None])
-    assert(shorter(&names, 0) == .Some(3))
-    assert(shorter(&names, 1).isNone() && shorter(&names, 2).isNone())
+    assert(shorter(names, 0) == .Some(3))
+    assert(shorter(names, 1).isNone() && shorter(names, 2).isNone())
 }
 ```
 
@@ -487,8 +487,8 @@ as a view is, while what it views does not change
 
 A container whose elements lie one after another — a `Vec`, a `String` as
 its bytes, anything that implements `Items` — is lent as them where a call
-expects a slice: `total(&values)` is `total(&values.items())`, and `&var`
-lends them to be written. A generic `&[T]` finds its `T`
+expects a slice: `total(values)` is `total(values.items())`, and a `&var`
+parameter is lent them to be written. A generic `&[T]` finds its `T`
 there too:
 
 ```wip,run
@@ -504,7 +504,7 @@ fn count<T>(values: &[T]): i64 = values.len()
 
 fn main() = {
     val numbers: Vec<i64> = [3, 1, 4]
-    assert(total(&numbers) == 8)
+    assert(total(numbers) == 8)
     assert(count(String::of("abc")) == 3)
 }
 ```
@@ -941,7 +941,7 @@ fn grow(length: &var u32) = {
 
 fn main() = {
     var header = ChunkHeader(kind: 1, length: 5)
-    grow(&var header.length)
+    grow(header.length)
 }
 ```
 
@@ -1200,7 +1200,7 @@ fn main() = {
     val boxed = Box("in here")
     assert(boxed.value == "in here")
     val numbers = [3, 9, 4]
-    assert(largest(&numbers) == 9)
+    assert(largest(numbers) == 9)
 }
 ```
 

@@ -395,6 +395,8 @@ module.exports = grammar({
       $._type_identifier,
       $.scoped_type_identifier,
       $.generic_type,
+      alias($._pointer_type, $.generic_type),
+      $.pointer_type,
       $.reference_type,
       $.own_type,
       $.array_type,
@@ -418,6 +420,15 @@ module.exports = grammar({
     type_arguments: $ => seq('<', commaSep1(choice($._type, $.integer)), '>'),
 
     reference_type: $ => prec.right(seq('&', optional('var'), field('type', $._type))),
+
+    // `ptr<var T>`: a C pointer C writes through.
+    pointer_type: $ => seq(
+      field('type', alias('ptr', $.type_identifier)),
+      '<',
+      'var',
+      field('pointee', $._type),
+      '>',
+    ),
 
     // `own<var (...) => R>`: an owned closure that changes what it captured.
     own_type: $ => seq('own', '<', optional('var'), $._type, '>'),
@@ -724,6 +735,7 @@ module.exports = grammar({
       $._type_identifier,
       $.scoped_type_identifier,
       alias($._pointer_type, $.generic_type),
+      $.pointer_type,
       $.reference_type,
       $.own_type,
       $.array_type,

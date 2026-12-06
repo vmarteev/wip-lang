@@ -920,7 +920,7 @@ fn main() = {
     assert(squares.next() == 1)
     assert(squares.take(2).toVec() == [4, 9])
 
-    assert(evens(&xs).count() == 3)
+    assert(evens(xs).count() == 3)
     assert(words("a bb ccc").toVec() == ["a", "bb", "ccc"])
 }
 ```
@@ -954,7 +954,7 @@ fn leaves(tree: &Tree): Iterator<i64> = {
         .Leaf(value) => yield value
         .Node(children) => {
             for child in children {
-                for value in own leaves(&child) do
+                for value in own leaves(child) do
                     yield value
             }
         }
@@ -966,7 +966,7 @@ fn main() = {
         .Leaf(1),
         .Node(children: [.Leaf(2), .Leaf(3)]),
     ])
-    assert(leaves(&tree).toVec() == [1, 2, 3])
+    assert(leaves(tree).toVec() == [1, 2, 3])
 }
 ```
 
@@ -993,7 +993,7 @@ fn main() = {
 
     // Part of an array is a slice, from one position up to another.
     val part = [1, 2, 3, 4]
-    assert(total(&part[1..3]) == 5)
+    assert(total(part[1..3]) == 5)
 }
 ```
 

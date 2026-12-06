@@ -21,7 +21,7 @@ import syntax::{
 /// The code a place that cannot be written is reported with.
 fn writingCode(how: Writing): Code = match how {
 	.Assign => INVALID_ASSIGNMENT
-	.Borrow | .Call => CANNOT_BORROW_VAR
+	.Borrow | .Call | .ToC => CANNOT_BORROW_VAR
 }
 
 extend Lowerer {
@@ -29,8 +29,8 @@ extend Lowerer {
 		.Local(local) => .Local(local)
 		// `p[i]` and `p[lo..hi]`: C's memory, reached through the pointer
 		// the place holds.
-		.Index(base, ..) | .SubSlice(base, ..) if self.kind(self.tyOf(base)) is .Ptr(..) =>
-			.ThroughPointer
+		.Index(base, ..) | .SubSlice(base, ..) if self.kind(self.tyOf(base)) is .Ptr(writes, ..) =>
+			if writes then .ThroughPointer else .ThroughReadPointer(base)
 		.Field(base, ..) | .Index(base, ..) | .SubSlice(base, ..) => self.placeRoot(base)
 		.Deref(inner) => {
 			if self.state.body.exprs[inner].kind is .Table(id) then
@@ -39,7 +39,7 @@ extend Lowerer {
 			match self.kind(self.tyOf(inner)) {
 				.Ref(kind: .Shared, ..) => .ThroughRef
 				.Ref(kind: .Var, ..) => .ThroughVarRef
-				.Ptr(..) => .ThroughPointer
+				.Ptr(writes, ..) => if writes then .ThroughPointer else .ThroughReadPointer(inner)
 				_ => self.placeRoot(inner)
 			}
 		}
@@ -79,7 +79,7 @@ extend Lowerer {
 		return match self.placeRoot(place) {
 			.Local(local) => self.state.body.locals[local].mutable()
 			.ThroughVarRef | .ThroughPointer => true
-			.ThroughRef | .Table(..) | .NotAPlace => false
+			.ThroughRef | .ThroughReadPointer(..) | .Table(..) | .NotAPlace => false
 		}
 	}
 
@@ -98,7 +98,7 @@ extend Lowerer {
 		}
 		.Deref(base) => {
 			if self.state.body.exprs[base].kind is .Local(local) &&
-				self.state.body.aliases.get(&local) is .Some(source) {
+				self.state.body.aliases.get(local) is .Some(source) {
 				val (owner, index, _) = self.readonlyStep(source)?
 				return (owner, index, self.state.body.exprs[id].span)
 			}
@@ -121,6 +121,14 @@ extend Lowerer {
 
 	/// Reports a place that cannot be written, after giving a lending
 	/// accessor the chance to be its writing twin.
+	/// Notes that the argument starting at `at` is lent to be written, for
+	/// an editor to draw `var` before. What `@derive` wrote is placed at its
+	/// annotation, and names no argument there.
+	var fn argumentWritten(at: u32) = {
+		if !self.derived then
+			self.program.writtenArguments.push(at)
+	}
+
 	var fn requireWritable(place: ExprId, how: Writing) = {
 		// A `&var` closure keeps a `&var` to what it writes, and a `&` to the
 		// rest.
@@ -131,6 +139,7 @@ extend Lowerer {
 			val what = match how {
 				.Assign => "assigned here"
 				.Borrow => "borrowed `&var` here"
+				.ToC => "given here to a pointer C writes through"
 				.Call => "called here, which changes what it captured"
 			}
 			self.readonlyField(owner, index, span, what)
@@ -144,11 +153,14 @@ extend Lowerer {
 	}
 
 	/// Whether a place may be written, giving a lending accessor the chance
-	/// to be its writing twin first, and a binding of a place matched
-	/// through one the chance to refer into the twin's.
+	/// to be its writing twin first, a lending pair value called through its
+	/// half that reads the chance to be called through the half that writes,
+	/// and a binding of a place matched through one the chance to refer into
+	/// the twin's.
 	var fn writableForWriting(place: ExprId): bool =
 		self.writable(place) ||
 		(self.retargetToWriter(place) && self.writable(place)) ||
+		(self.pairsWriteLent(place) && self.writable(place)) ||
 		self.bindingForWriting(place)
 
 	/// A binding of a matched place that was reached through an accessor
@@ -159,7 +171,7 @@ extend Lowerer {
 	/// match a `&var` borrow.
 	var fn bindingForWriting(place: ExprId): bool = {
 		val .Some(binding) = self.throughBinding(place) else return false
-		val .Some(source) = self.state.body.aliases.get(&binding) else return false
+		val .Some(source) = self.state.body.aliases.get(binding) else return false
 		val .Ref(inner, kind: .Shared) = self.kind(self.state.body.locals[binding].ty) else {
 			return false
 		}
@@ -266,13 +278,29 @@ extend Lowerer {
 		return true
 	}
 
-	/// A place lent through a lending pair's half that reads, where the body
-	/// lends it for writing: the pair's half that writes takes its place, and
-	/// the argument it lends from is lent `&var`, through pairs and accessors
-	/// in turn. Only where a body lends; elsewhere a pair is called as its
-	/// reference argument is written.
-	var fn pairsWriteLent(place: ExprId): bool = {
-		val .Some(call) = self.valueLendingCall(place) else return false
+	/// A place lent through a lending pair's half that reads, where it is
+	/// written: the pair's half that writes takes its place, and the argument
+	/// it lends from is lent `&var`, through pairs and accessors in turn, as
+	/// an accessor's writing twin takes its place where what it lends is
+	/// written.
+	var fn pairsWriteLent(place: ExprId): bool = match self.valueLendingCall(place) {
+		.Some(call) => self.pairCallWritten(call)
+		.None => false
+	}
+
+	/// An argument that is a call's answer, passed as it is where a body
+	/// lends for writing: the call lends its place for writing too, through
+	/// the writing half of the accessor or the pair it calls, as a place
+	/// lent with `&` is lent `&var`.
+	var fn answerWritten(arg: ExprId): bool = match self.state.body.exprs[arg].kind {
+		.Call(..) => self.kind(self.tyOf(arg)) is .Ref(kind: .Shared, ..) && self.swapInWriter(arg)
+		.CallValue(..) | .CallClosure(..) => self.pairCallWritten(arg)
+		_ => false
+	}
+
+	/// The call of a lending pair's half that reads, made a call of its half
+	/// that writes, and the argument it lends from lent `&var`.
+	var fn pairCallWritten(call: ExprId): bool = {
 		val (callee, args) = match self.state.body.exprs[call].kind.clone() {
 			.CallValue(callee, args) | .CallClosure(callee, args, ..) => (callee, args)
 			_ => return false
@@ -287,15 +315,18 @@ extend Lowerer {
 			return false
 
 		val arg = args[at]
-		val .Ref(inner) = self.state.body.exprs[arg].kind else return false
-		if !self.writableForWriting(inner) && !self.pairsWriteLent(inner) then
-			return false
+		if !self.answerWritten(arg) {
+			val .Ref(inner) = self.state.body.exprs[arg].kind else return false
+			if !self.writableForWriting(inner) && !self.pairsWriteLent(inner) then
+				return false
 
-		if !self.writable(inner) then
-			return false
+			if !self.writable(inner) then
+				return false
 
-		val innerTy = self.tyOf(inner)
-		self.state.body.exprs[arg].ty = self.intern(.Ref(inner: innerTy, kind: .Var))
+			val innerTy = self.tyOf(inner)
+			self.state.body.exprs[arg].ty = self.intern(.Ref(inner: innerTy, kind: .Var))
+		}
+		self.argumentWritten(self.state.body.exprs[arg].span.lo)
 		self.state.body.exprs[half].kind = .Field(base: pair, index: 1)
 		self.state.body.exprs[half].ty = write
 		if half != callee && self.kind(self.tyOf(callee)) is .Ref(kind, ..) then
@@ -361,6 +392,7 @@ extend Lowerer {
 				val message = match how {
 					.Assign => "cannot assign to `\(name)`, a constant"
 					.Borrow => "cannot borrow `\(name)`, a constant, as `&var`"
+					.ToC => "cannot give `\(name)`, a constant, to a pointer C writes through"
 					.Call => "cannot call `\(name)`, a constant, which changes what it captured"
 				}
 				Diagnostic::error(code, message, span, "a constant cannot change").withSecondary(
@@ -376,18 +408,20 @@ extend Lowerer {
 			}
 			.Local(id) => self.unwritableLocal(id, how, span)
 			.ThroughRef => self.unwritableThroughRef(place, how, span)
+			.ThroughReadPointer(pointer) => self.unwritableThroughPointer(pointer, how, span)
 			.NotAPlace => self.unwritableValue(place, how, span)
 		}
 	}
 
 	/// A local that cannot be written.
 	fn unwritableLocal(id: LocalId, how: Writing, span: Span): Diagnostic = {
-		val copied = self.state.body.copiedBindings.contains(&id)
+		val copied = self.state.body.copiedBindings.contains(id)
 		val local = &self.state.body.locals[id]
 		val name = self.text(local.name)
 		val (message, label) = match how {
 			.Assign => ("cannot assign to `\(name)`", "cannot be assigned")
 			.Borrow => ("cannot borrow `\(name)` as `&var`", "cannot be written")
+			.ToC => ("cannot give `\(name)` to a pointer C writes through", "cannot be written")
 			.Call => ("cannot call `\(name)`, which changes what it captured", "cannot be written")
 		}
 		val diagnostic = Diagnostic::error(writingCode(how), message, span, label)
@@ -446,6 +480,8 @@ extend Lowerer {
 			val message = match how {
 				.Assign => "cannot assign to `\(name)`, which this closure captured"
 				.Borrow => "cannot borrow `\(name)`, which this closure captured, as `&var`"
+				.ToC =>
+					"cannot give `\(name)`, which this closure captured, to a pointer C writes through"
 				.Call =>
 					"cannot call `\(name)`, which changes what it holds, from a closure that reads what it captured"
 			}
@@ -469,6 +505,8 @@ extend Lowerer {
 			val message = match how {
 				.Assign => "cannot assign to \(name), which this closure only reads"
 				.Borrow => "cannot borrow \(name), which this closure only reads, as `&var`"
+				.ToC =>
+					"cannot give \(name), which this closure only reads, to a pointer C writes through"
 				.Call =>
 					"cannot call \(name), which this closure only reads, and which changes what it captured"
 			}
@@ -484,6 +522,7 @@ extend Lowerer {
 			val message = match how {
 				.Assign => "cannot assign through a binding"
 				.Borrow => "cannot borrow through a binding as `&var`"
+				.ToC => "cannot give through a binding to a pointer C writes through"
 				.Call => "cannot call through a binding a closure that changes what it captured"
 			}
 			return Diagnostic::error(code, message, span, "`\(name)` refers to part of a place that cannot be written").withSecondary(
@@ -496,6 +535,7 @@ extend Lowerer {
 		val message = match how {
 			.Assign => "cannot assign through a `&` reference"
 			.Borrow => "cannot borrow through a `&` reference as `&var`"
+			.ToC => "cannot give through a `&` reference to a pointer C writes through"
 			.Call => "cannot call through a `&` reference a closure that changes what it captured"
 		}
 		return Diagnostic::error(
@@ -503,7 +543,41 @@ extend Lowerer {
 			message,
 			span,
 			"behind a `&` reference, which only reads",
-		).withHelp("to write through it, declare the parameter `&var` and pass it with `&var`")
+		).withHelp("to write through it, declare the parameter `&var`")
+	}
+
+	/// What a pointer declared `ptr<T>` points at, which is read through it:
+	/// the fix writes `var` where the pointer's type is written, a local's, a
+	/// parameter's or a field's.
+	fn unwritableThroughPointer(pointer: ExprId, how: Writing, span: Span): Diagnostic = {
+		val pointerTy = self.tyOf(pointer)
+		val written = self.tyName(pointerTy)
+		val .Ptr(inner: pointee, ..) = self.kind(pointerTy) else panic("a pointer's place")
+		val writing = "`ptr<var \(self.program.tyName(pointee, self.interner))>`"
+		val message = match how {
+			.Assign => "cannot assign through \(written), which is read through"
+			.Borrow => "cannot borrow through \(written) as `&var`"
+			.ToC => "cannot give through \(written) to a pointer C writes through"
+			.Call => "cannot call through \(written) a closure that changes what it captured"
+		}
+		val diagnostic = Diagnostic::error(
+			writingCode(how),
+			message,
+			span,
+			"behind a pointer that reads",
+		).withNote("a `ptr<T>` is C's `const T *`, read through; a `ptr<var T>` is its `T *`")
+		val declared: Option<Span> = match self.state.body.exprs[pointer].kind {
+			.Local(local) => self.state.body.locals[local].pointee
+			.Field(base, index) => match self.kind(self.tyOf(base)) {
+				.Struct(id, ..) => self.program.structs[id].fields[index as i64].pointee
+				_ => .None
+			}
+			_ => .None
+		}
+		return match declared {
+			.Some(at) => diagnostic.withFix("declare it \(writing)", [Edit::insert(at.lo, "var ")])
+			.None => diagnostic.withHelp("to write through it, declare it \(writing)")
+		}
 	}
 
 	/// What is not a place at all.
@@ -513,7 +587,9 @@ extend Lowerer {
 			if kind is .Len(..) then "the length of an array or string cannot be changed"
 			else match how {
 				.Assign => "cannot assign to this expression"
-				.Borrow | .Call => "`&var` needs a variable, field or element"
+				.Borrow => "a `&var` parameter needs a variable, field or element"
+				.ToC => "a pointer C writes through needs a variable, field or element"
+				.Call => "`&var` needs a variable, field or element"
 			}
 		// A variable C owns is read as a copy, so there is nothing here to
 		// point at: the place, or the one a field or an element is of.
@@ -739,10 +815,15 @@ extend Lowerer {
 		span: Span,
 	): Option<ExprId> = {
 		val pointer = self.operand(base, .None)
-		val .Ptr(pointee) = self.kind(self.tyOf(pointer)) else return .None
+		val .Ptr(inner: pointee, writes) = self.kind(self.tyOf(pointer)) else return .None
 		val .Struct(id, ..) = self.kind(pointee) else return .None
 		if !self.program.structs[id].isOpaque then
 			return .None
+
+		if !writes {
+			self.report(self.unwritableThroughPointer(pointer, .Assign, span))
+			return self.errorExpr(span)
+		}
 
 		var found: Option<i64> = .None
 		for (i, f) in self.program.structs[id].fields.indexed() do
@@ -792,7 +873,7 @@ extend Lowerer {
 			}
 			.None => {}
 		}
-		val id = self.modules[module].globals.get(&item)?
+		val id = self.modules[module].globals.get(item)?
 		val global = &self.program.globals[id]
 		return if self.visible(module, global.isPub, global.isPackage) then id else .None
 	}
@@ -882,7 +963,7 @@ extend Lowerer {
 			return self.alloc(.IsNull(b), BOOL, span)
 
 		// A C pointer says whether it points at nothing.
-		if self.kind(ty) is .Ptr(pointee) {
+		if self.kind(ty) is .Ptr(inner: pointee, ..) {
 			if self.text(name.sym) == "isNull" then
 				return self.alloc(.IsNull(b), BOOL, span)
 
@@ -1005,7 +1086,7 @@ extend Lowerer {
 					name.span,
 					"unknown field",
 				)
-				if suggest(fieldText, &texts) is .Some(similar) then
+				if suggest(fieldText, texts) is .Some(similar) then
 					diagnostic = diagnostic.withFix(
 						"did you mean `\(similar)`?",
 						[Edit::replace(name.span, similar)],
@@ -1112,7 +1193,7 @@ extend Lowerer {
 			.Str => self.alloc(.Index(base: b, index: i), U8, span)
 			// `p[i]`: the element C's pointer points at, counted from it. Nothing
 			// is checked — a C pointer says nothing about how many there are.
-			.Ptr(elem) =>
+			.Ptr(inner: elem, ..) =>
 				if self.pointeeSized(elem, ty, span) then
 					self.alloc(.Index(base: b, index: i), elem, span)
 				else self.errorExpr(span)
@@ -1195,7 +1276,7 @@ extend Lowerer {
 		val names = Symbol::indexOf()
 		val (name, wide) = if int.signed() then (names[1], I128) else (names[0], U128)
 		var callee: Option<FnId> = .None
-		if self.prelude is .Some(prelude) && self.modules[prelude].fns.get(&name) is .Some(found) {
+		if self.prelude is .Some(prelude) && self.modules[prelude].fns.get(name) is .Some(found) {
 			callee = found
 		}
 		val .Some(function) = callee else return self.coerce(id, I64, .None)
@@ -1212,6 +1293,9 @@ extend Lowerer {
 	/// `for` walks, and what a projection lends. A range of elements may be
 	/// one, and nothing else may.
 	var fn inferBorrowed(e: ast::ExprId, hint: Option<Ty>): ExprId = {
+		if self.checkedEarly(e) is .Some(checked) then
+			return checked
+
 		val expr = &self.ast.exprs[e]
 		return match expr.kind {
 			.SubSlice(base, lo, hi, inclusive) => self.subSlice(
@@ -1288,7 +1372,7 @@ extend Lowerer {
 		// A range of what a C pointer points at is as many elements as the
 		// program says, as `p[i]` is the one it says: C says nothing of how
 		// many there are, so the range says where it ends.
-		if self.kind(ty) is .Ptr(pointee) {
+		if self.kind(ty) is .Ptr(inner: pointee, ..) {
 			if !self.pointeeSized(pointee, ty, self.state.body.exprs[b].span) then
 				return self.errorExpr(span)
 
@@ -1333,7 +1417,7 @@ extend Lowerer {
 		}
 		val elem = match self.kind(ty) {
 			.Array(elem: t, ..) | .ArrayOf(elem: t, ..) | .Slice(elem: t) | .Slots(inner: t)
-			| .Ptr(inner: t) => t
+			| .Ptr(inner: t, ..) => t
 			_ => return self.errorExpr(span)
 		}
 		if !borrowed {

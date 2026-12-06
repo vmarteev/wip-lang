@@ -343,7 +343,7 @@ struct Person {
 fn nicknameLength(
     people: &Map<String, Person>,
     key: &String,
-): Option<i64> = people[&key]?.nickname?.len()
+): Option<i64> = people[key]?.nickname?.len()
 
 fn main() = {
     var people: Map<String, Person> = Map()
@@ -353,8 +353,8 @@ fn main() = {
         Person(name: "Ada".toString(), nickname: "Countess".toString()),
     )
     val bob = "bob".toString()
-    assert(nicknameLength(&people, &ada) == .Some(8))
-    assert(nicknameLength(&people, &bob).isNone())
+    assert(nicknameLength(people, ada) == .Some(8))
+    assert(nicknameLength(people, bob).isNone())
 }
 ```
 
@@ -569,7 +569,7 @@ struct Vertex {
 val KEYS: [i64; 4] = [1, 3, 5, 9]
 
 assert(c::sizeOf<Vertex>() == 12, "a vertex is what the shader reads")
-assert(isSorted(&KEYS), "KEYS is searched by binarySearch")
+assert(isSorted(KEYS), "KEYS is searched by binarySearch")
 
 fn isSorted(values: &[i64]): bool = {
     for i in 1..values.len() do

@@ -103,7 +103,7 @@ extend Page {
         body: &var (page: &var Page) => void = (_) => {},
     ) = {
         self.lines.push(title)
-        body(&var self)
+        body(self)
     }
 }
 
@@ -169,7 +169,7 @@ fn main() = {
     implicit var dice = Dice(next: 1)
     val first = round()
     var other = Dice(next: 1)
-    assert(round(dice: &var other) == first, "given by name")
+    assert(round(dice: other) == first, "given by name")
 }
 ```
 
@@ -233,7 +233,7 @@ fn page<G>(writer: &Writer<G>, implicit draws: &var Vec<Draw<G>>) = {
 fn main() = {
     implicit var draws: Vec<Draw<bool>> = Vec()
     val writer: Writer<bool> = Writer(scale: 2)
-    page(&writer)
+    page(writer)
     assert(draws.len() == 2 && draws[0].width + draws[1].width == 13)
 }
 ```
@@ -315,7 +315,7 @@ fn main() = {
     val again: Vec<Made> = [made("second"), made("third")]
     var seen: Map<Location, String> = Map()
     seen.put(first.at, first.name.clone())
-    assert(seen.get(&first.at).isSome() && first.at != again[0].at)
+    assert(seen.get(first.at).isSome() && first.at != again[0].at)
     assert(fileOf(first).endsWith(".wip"))
 }
 ```
@@ -519,7 +519,7 @@ fn main() = {
     val shapes = [Shape(side: 2), Shape(side: 3)]
     assert(shapes.map(Shape::area) == [4, 9])
     val area: (shape: &Shape) => i64 = Shape::area
-    assert(area(&shapes[1]) == 9)
+    assert(area(shapes[1]) == 9)
     val build: (text: str) => String = String::of
     assert(build("bc") == "bc")
 }
@@ -660,12 +660,12 @@ struct Field {
     most: i64 = 2
 
     // The callback reads `self.most` while `self.text` is lent beside it.
-    var fn typed(letter: str) = edit(&var self.text, (text) => {
+    var fn typed(letter: str) = edit(self.text, (text) => {
         if text.len() < self.most then text.push(letter)
     })
 }
 
-fn edit(text: &var String, f: &var (text: &var String) => void) = f(&var text)
+fn edit(text: &var String, f: &var (text: &var String) => void) = f(text)
 
 fn main() = {
     var field = Field()
@@ -741,7 +741,7 @@ fn main() = {
     val names = Vec::of(["ann", "bartholomew", "cy"])
     val limit = 3
     val short = (name: &str) => name.len() <= limit
-    assert(short(&names[0]) && !short(&names[1]))
+    assert(short(names[0]) && !short(names[1]))
     assert(names.items().countWhere(short) == 2)
 
     var seen = 0
@@ -774,7 +774,7 @@ as it was, in its statement, its `val`'s block or its loop
 ([page 10](10-library.md)). A closure that must outlive the block it is
 written in — one a struct owns, or another thread runs — is written `own`
 where it captures something, since what it captured is moved to the heap:
-`Future::run(own () => compute(&input))`. One that captures nothing is an
+`Future::run(own () => compute(input))`. One that captures nothing is an
 owned closure as it is written, `Future::run(() => 6 * 7)`, and has no
 environment to allocate; `own` before it is a warning, whose fix takes it
 away (E0489). A named function goes where either kind of closure is
@@ -860,7 +860,7 @@ fn twice(step: &var () => i64): i64 = {
 fn main() = {
     var next = counter()
     assert(next() == 1 && next() == 2)
-    assert(twice(&var next) == 4)
+    assert(twice(next) == 4)
 
     // Moved in: the closure's to change, though it was a `val`.
     val names: Vec<String> = []
@@ -910,18 +910,19 @@ fn main() = {
 }
 ```
 
-A function value is passed as it is, and `&` or `own` of one is refused: it
-would have a closure's type, `&(…) => R` or `own<(…) => R>`, and a closure is
-an environment and its code where a function value is code alone. Where a
-closure is expected, a function's name goes as it is, and a lambda that
-calls a value held in a variable is one:
+A function value is passed as it is where a function value is taken, and
+is no closure: given where a closure is lent it is refused, and so is `&` or
+`own` of one (E0450), which would have a closure's type, `&(…) => R` or
+`own<(…) => R>`, since a closure is an environment and its code where a
+function value is code alone. Where a closure is expected, a function's name
+goes as it is, and a lambda that calls a value held in a variable is one:
 
-```wip,error=E0450
+```wip,error=E0301
 fn apply(f: &(x: i64) => i64, x: i64): i64 = f(x)
 
 fn main() = {
     val double = (x: i64) => x * 2
-    assert(apply(&double, 4) == 8)
+    assert(apply(double, 4) == 8)
 }
 ```
 
@@ -950,7 +951,7 @@ fn copied<T: Clone>(value: &T): T = value.clone()
 fn main() = {
     val base = 41
     val answer: own<() => i64> = own () => base + 1
-    val code = copied(&answer)
+    val code = copied(answer)
 }
 ```
 
@@ -974,9 +975,9 @@ fn firstEqual<T: Eq>(values: &[T], wanted: &T): Option<i64> = {
 
 fn main() = {
     val numbers = [3, 9, 4]
-    assert(firstEqual(&numbers, 9) == 1)
+    assert(firstEqual(numbers, 9) == 1)
     val words = ["a", "b"]
-    assert(firstEqual(&words, "c").isNone())
+    assert(firstEqual(words, "c").isNone())
 }
 ```
 
@@ -1087,7 +1088,7 @@ fn total(answer: &Answer): Result<i64, DecodeError> = {
 
 fn main() = {
     val answer = Answer(text: "[1, 2, 3]")
-    assert(total(&answer) == 6)
+    assert(total(answer) == 6)
     val numbers: Vec<i64> = answer.read().unwrap()
     assert(numbers.len() == 3)
     val words = answer.read<Vec<String>>()

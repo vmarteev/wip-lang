@@ -49,7 +49,8 @@ fn main() = {
 ```
 
 Where a place alone is read rather than given, nothing moves: a method's
-receiver, an operand, an interpolation, and `&place`, which lends it. A
+receiver, an operand, an interpolation, an argument a reference parameter
+takes, which is lent, and `&place`, which makes a reference to it. A
 `match`, a `for` and a pattern look into the place they are given, binding
 its parts and walking its elements where they are; `match move v`, `for x
 in move v` and `val pattern = move v` take it apart instead
@@ -169,7 +170,7 @@ fn told<T: Describe>(x: &T): String = x.describe()
 
 fn main() = {
     val boxed = own Leaf(name: "a")
-    assert(told(&boxed) == "boxed leaf a")
+    assert(told(boxed) == "boxed leaf a")
     // Called on the box, the method is the leaf's.
     assert(boxed.describe() == "leaf a")
 }
@@ -234,7 +235,7 @@ A `return` may not stand inside a deferred expression, and neither may
 ## Where memory comes from: `mem::using`
 
 Every `own`, `Vec` and `String` takes its memory from the heap, unless a
-call says otherwise. `std::mem::using(&var allocator, body)` runs `body`
+call says otherwise. `std::mem::using(allocator, body)` runs `body`
 with every allocation it makes on this thread — in its own code and in
 every function it calls, the library's included — taken from the
 allocator, and the one before it back when the call ends. Each value
@@ -268,14 +269,14 @@ fn main() = {
     var frame = Arena::of(65536)
     var loaded: Vec<own<Asset>> = Vec()
     for round in 0..3 {
-        val drawn = mem::using(&var frame, () => {
+        val drawn = mem::using(frame, () => {
             var visible = Vec()
             for i in 0..100 do
                 if i % 3 == 0 then
                     visible.push(i)
 
             if round == 1 then
-                load(&var loaded)
+                load(loaded)
 
             return visible.len()
         })

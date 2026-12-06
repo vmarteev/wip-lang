@@ -186,7 +186,7 @@ value made where it is matched takes it.
 ```wip,run
 fn sum(xs: &[i64]): i64 = match xs {
     [] => 0
-    [first, ..rest] => first + sum(&rest)
+    [first, ..rest] => first + sum(rest)
 }
 
 fn command(words: &[str]): str = match words {
@@ -238,7 +238,7 @@ enum Tree {
 fn leaves(tree: &Tree): i64 = match tree {
     .Leaf(..) => 1
     .Node(children: []) => 0
-    .Node(children: [first, ..rest]) => leaves(&first) + rest.len()
+    .Node(children: [first, ..rest]) => leaves(first) + rest.len()
 }
 
 fn firstOf<T: copy, val N>(items: [T; N]): Option<T> = match items {
@@ -249,7 +249,7 @@ fn firstOf<T: copy, val N>(items: [T; N]): Option<T> = match items {
 fn main() = {
     val pair = Vec::of([Tree::Leaf(value: 1), Tree::Leaf(value: 2)])
     val tree = Tree::Node(children: pair.intoBuffer())
-    assert(leaves(&tree) == 2)
+    assert(leaves(tree) == 2)
     assert(firstOf([4, 5]) == .Some(4))
     val none: [i64; 0] = []
     assert(firstOf(none).isNone())
@@ -409,7 +409,7 @@ instead, and that must leave — `return`, `break`, `continue`, or a panic:
 
 ```wip,run
 fn firstBig(values: &[i64]): i64 = {
-    val .Some(at) = firstIndexOver(&values, 10) else return -1
+    val .Some(at) = firstIndexOver(values, 10) else return -1
     return values[at]
 }
 
@@ -426,9 +426,9 @@ fn firstIndexOver(values: &[i64], least: i64): Option<i64> = {
 
 fn main() = {
     val numbers = [3, 99, 4]
-    assert(firstBig(&numbers) == 99)
+    assert(firstBig(numbers) == 99)
     val small = [1, 2]
-    assert(firstBig(&small) == -1)
+    assert(firstBig(small) == -1)
 }
 ```
 
@@ -561,7 +561,7 @@ fn exclaim(items: &var Vec<Item>, at: i64) = match items[at].note {
 
 fn main() = {
     var items: Vec<Item> = [Item(note: Note(text: "hi"))]
-    exclaim(&var items, 0)
+    exclaim(items, 0)
     assert(items[0].note is .Some(n) && n.text == "hi!")
 }
 ```
@@ -708,8 +708,8 @@ fn same(a: &Shape, b: &Shape): bool = match (a, b) {
 
 fn main() = {
     val one = Shape::Named("one")
-    assert(same(&one, &one))
-    assert(!same(&one, Shape::Circle(radius: 1)))
+    assert(same(one, one))
+    assert(!same(one, Shape::Circle(radius: 1)))
 }
 ```
 
@@ -780,7 +780,7 @@ fn leftName(tree: Tree): String = match move tree {
 
 fn main() = {
     val tree = Tree::Node(left: own .Leaf(value: 1), right: own .Leaf(value: 2))
-    assert(leftmost(&tree) == 1)
+    assert(leftmost(tree) == 1)
     assert(tree is .Node(left: .Leaf(1), right: .Leaf(2)))
     val named = Tree::Node(left: own .Named("ann"), right: own .Leaf(value: 0))
     assert(leftName(named) == "ann")
@@ -814,7 +814,7 @@ fn grow(list: &var Vec<i64>) = list.push(list.len())
 fn main() = {
     val size = match opened(3) {
         .Ok(var list) => {
-            grow(&var list)
+            grow(list)
             list.len()
         }
         .Err(..) => 0

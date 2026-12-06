@@ -18,7 +18,11 @@ pub enum Ty {
 	/// A struct the header declared, written as a Wip type that is laid out
 	/// as it is: `--type Vector3=std::math::Vec3`.
 	Mapped(name: String)
-	Pointer(target: own<Ty>)
+	/// `T *`, `ptr<var T>` where C may write what it points at, as the
+	/// header says by leaving `T` without `const`, and `ptr<T>` where it
+	/// reads. A type whose contents are not known is pointed at with no
+	/// `var`, since Wip holds no place of one.
+	Pointer(target: own<Ty>, writes: bool = false)
 	/// `const T *`, a parameter, where the header says what a `T` holds and
 	/// not that it may be null: one struct, which C reads, lent as a
 	/// reference.
@@ -45,7 +49,8 @@ extend Ty {
 		.Named(name) | .Mapped(name) => name.clone()
 		// A struct is declared under the name Wip may write, and named so.
 		.Tag(name) => wipName(name)
-		.Pointer(target) => "ptr<\(target.text())>"
+		.Pointer(target, writes) =>
+			if writes then "ptr<var \(target.text())>" else "ptr<\(target.text())>"
 		.Ref(target) => "&\(target.text())"
 		.Array(element, length) => "[\(element.text()); \(length)]"
 		.Function(params, result) => {
@@ -186,7 +191,7 @@ extend Known {
 pub fn at(written: str, position: Where, known: &Known): Option<Ty> = atDepth(
 	written,
 	position,
-	&known,
+	known,
 	0,
 )
 
@@ -226,15 +231,27 @@ fn unqualifiedPointer(text: str): (str, bool) = {
 	return (written, mayBeNull)
 }
 
+/// Whether what a pointer points at, as C spells it, is `const`: the word
+/// after its last `*` where it is a pointer itself, `const char **`'s
+/// `const char *` being one C writes, and among its words where it is not,
+/// `const int` and `int const` alike.
+fn readOnly(pointee: str): bool = {
+	val qualifiers = match pointee.lastIndexOf("*") {
+		.Some(at) => pointee[at + 1..]
+		.None => pointee
+	}
+	return qualifiers.splitWhitespace().any((word) => word == "const")
+}
+
 fn atDepth(text: str, position: Where, known: &Known, depth: i64): Option<Ty> = {
 	val (written, mayBeNull) = unqualifiedPointer(text)
 	// A function pointer is a Wip function type; anything
 	// else with a parenthesis in it is not a type the tool writes.
 	if written.contains("(^") then
-		return blockPointer(written, position, &known, depth)
+		return blockPointer(written, position, known, depth)
 
 	if written.contains("(") then
-		return functionPointer(written, &known, depth)
+		return functionPointer(written, known, depth)
 
 	// `char name[8]`, as a field's type is written; `float m[3][4]` is three
 	// of `float[4]`.
@@ -245,7 +262,7 @@ fn atDepth(text: str, position: Where, known: &Known, depth: i64): Option<Ty> = 
 		if length < 0 then
 			return .None
 
-		val .Some(element) = atDepth("\(before)\(inner)", position, &known, depth) else return .None
+		val .Some(element) = atDepth("\(before)\(inner)", position, known, depth) else return .None
 
 		return .Array(element: own (element), length:)
 	}
@@ -255,24 +272,23 @@ fn atDepth(text: str, position: Where, known: &Known, depth: i64): Option<Ty> = 
 		return .Named("cstring")
 
 	if written.stripSuffix("*") is .Some(pointee) {
-		val reads = pointee.trimStart().startsWith("const ")
+		val reads = readOnly(pointee)
 
 		// Only the outermost pointer of a parameter may be a reference:
 		// `Rectangle **` is a pointer to pointers, and a `ptr<&T>` would
 		// hold a reference, which nothing may.
-		val .Some(inner) = atDepth(pointee.trim(), .Field, &known, depth) else return .None
+		val .Some(inner) = atDepth(pointee.trim(), .Field, known, depth) else return .None
 
 		// A `const` pointer to a struct the header defines is one struct C
 		// reads: a reference, which a call lends a value to, or an `Option`
-		// of one where the header says it may be null. Anything else — a
-		// struct C writes, a handle, a scalar, `void` — stays a pointer,
-		// since it may be an array, or something C keeps; a call lends
-		// `&var x` to one all the same.
+		// of one where the header says it may be null. Anything else, a
+		// struct C writes, a handle, a scalar, `void`, stays a pointer,
+		// since it may be an array, or something C keeps.
 		val lendable =
 			position is .Parameter &&
 			reads &&
 			match inner {
-				.Tag(name) => known.records.contains(&name)
+				.Tag(name) => known.records.contains(name)
 				.Mapped(..) => true
 				_ => false
 			}
@@ -283,10 +299,16 @@ fn atDepth(text: str, position: Where, known: &Known, depth: i64): Option<Ty> = 
 		if lendable then
 			return .Ref(target: own (inner))
 
-		return .Pointer(own (inner))
+		val known = match inner {
+			.Tag(name) => known.records.contains(name)
+			_ => true
+		}
+		return .Pointer(target: own (inner), writes: !reads && known)
 	}
 
-	val unqualified = written.stripPrefix("const ").unwrapOr(written)
+	// `const int` and `int const` are one type.
+	val before = written.stripPrefix("const ").unwrapOr(written)
+	val unqualified = before.stripSuffix(" const").unwrapOr(before)
 	val bare = unqualified.stripPrefix("volatile ").unwrapOr(unqualified).trim()
 
 	for (c, wip) in SCALARS {
@@ -319,7 +341,7 @@ fn atDepth(text: str, position: Where, known: &Known, depth: i64): Option<Ty> = 
 		return .Named(stored.clone())
 
 	if depth < 10 && known.writtenAs(tag) is .Some(target) then
-		return atDepth(target, position, &known, depth + 1)
+		return atDepth(target, position, known, depth + 1)
 
 	// A name C's compiler keeps for itself — `__builtin_va_list`, what
 	// `va_list` is — is not one Wip has, and neither is a struct the
@@ -342,7 +364,7 @@ fn atDepth(text: str, position: Where, known: &Known, depth: i64): Option<Ty> = 
 fn functionPointer(written: str, known: &Known, depth: i64): Option<Ty> = {
 	val (result, rest) = written.splitOnce("(*)")?
 	val list = rest.trim().stripPrefix("(")?.stripSuffix(")")?
-	val returned = atDepth(result, .Field, &known, depth)?
+	val returned = atDepth(result, .Field, known, depth)?
 	var params: Vec<Ty> = Vec()
 	val pieces = topLevel(list)
 
@@ -351,7 +373,7 @@ fn functionPointer(written: str, known: &Known, depth: i64): Option<Ty> = {
 			if piece.trim() == "..." || piece.trim().isEmpty() then
 				return .None
 
-			val param = atDepth(piece, .Field, &known, depth)?
+			val param = atDepth(piece, .Field, known, depth)?
 			if param.isVoid() then
 				return .None
 
@@ -362,7 +384,7 @@ fn functionPointer(written: str, known: &Known, depth: i64): Option<Ty> = {
 	// A struct or a union by value, C passes in registers, where a Wip
 	// function value takes the address of one: such a function pointer
 	// does not cross.
-	if byValue(&returned, &known) || params.any((param) => byValue(&param, &known)) then
+	if byValue(returned, known) || params.any((param) => byValue(param, known)) then
 		return .None
 
 	return .Function(params:, result: own (returned))
@@ -382,7 +404,7 @@ fn blockPointer(written: str, position: Where, known: &Known, depth: i64): Optio
 	val mayBeNull = said.contains("_Nullable") || said.contains("__nullable")
 	val .Some(.Function(params, result: returned)) = functionPointer(
 		"\(result)(*)\(list)",
-		&known,
+		known,
 		depth,
 	) else {
 		return .None
@@ -391,9 +413,30 @@ fn blockPointer(written: str, position: Where, known: &Known, depth: i64): Optio
 	return .Some(if mayBeNull then .Nullable(own block) else block)
 }
 
+/// `ty` with no `var` before a pointer to a type of `opaque`, which the
+/// binding declares as one whose contents it does not know: a struct
+/// another header defines, which the header only points at.
+pub fn unwritten(ty: &var Ty, opaque: &Set<String>) = match ty {
+	.Pointer(target, writes) => {
+		if target is .Tag(name) && opaque.contains(name) then
+			writes = false
+
+		unwritten(target, opaque)
+	}
+	.Ref(target) | .Nullable(target) => unwritten(target, opaque)
+	.Array(element, ..) => unwritten(element, opaque)
+	.Function(params, result) | .Block(params, result) => {
+		for param in params do
+			unwritten(param, opaque)
+
+		unwritten(result, opaque)
+	}
+	.Named(..) | .Tag(..) | .Mapped(..) | .Void => {}
+}
+
 /// Whether `ty` is a struct or a union the header defines, by value.
 fn byValue(ty: &Ty, known: &Known): bool = match ty {
-	.Tag(name) => known.records.contains(&name)
+	.Tag(name) => known.records.contains(name)
 	.Mapped(..) => true
 	_ => false
 }
@@ -539,7 +582,7 @@ pub fn wipEscapes(text: str): Option<String> = {
 
 				val .Ok(code) = text[start..i].toInt(radix: 16) else return .None
 
-				if !pushEscaped(&var out, code) then
+				if !pushEscaped(out, code) then
 					return .None
 			}
 			// The control characters C names, and octal.
@@ -557,7 +600,7 @@ pub fn wipEscapes(text: str): Option<String> = {
 
 				val .Ok(code) = text[start..i].toInt(radix: 8) else return .None
 
-				if !pushEscaped(&var out, code) then
+				if !pushEscaped(out, code) then
 					return .None
 			}
 			_ => return .None

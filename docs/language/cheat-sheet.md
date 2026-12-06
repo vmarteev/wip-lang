@@ -131,7 +131,7 @@ fn main() = {
     assert(Point(x: 3.0, y:) == p) // `y:` is `y: y`
     assert(area(.Rect(width: 2.0, height: 3.0)) == 6.0)
     val shape = Shape::Circle(radius: 1.0) // nothing expected: the enum's name
-    assert(shape is .Circle(..) && area(&shape) == 3.0)
+    assert(shape is .Circle(..) && area(shape) == 3.0)
 }
 ```
 
@@ -215,16 +215,17 @@ fn double(value: &var i64) = {
 
 fn main() = {
     val numbers = [1, 2, 3]
-    assert(total(&numbers) == 6) // lent for reading
+    assert(total(numbers) == 6) // lent for reading
     var n = 4
-    double(&var n) // lent for writing, for the call
+    double(n) // lent for writing, for the call
     assert(n == 8)
 }
 ```
 
 A `&var` lives for the call it is lent to; a `&` may also be kept in a
-view. A reference is passed on as a value is lent, `total(&values)` of a
-`values: &[i64]`, and a closure by its name. [Page 7](07-references.md)
+view. An argument is written as itself, `total(values)`, the parameter's
+type saying whether it is lent to read or to write; a reference is passed
+on so too, and a closure by its name. [Page 7](07-references.md)
 
 ## Views, projections, `from`, `keeps`, `empties`
 
@@ -273,7 +274,7 @@ fn main() = {
 
     val words = Words(names: ["a", "b"])
     var found: Vec<Word> = Vec()
-    words.into(&var found)
+    words.into(found)
     assert(found[1].text == "b")
 
     var line = Line(text: "a b")
@@ -308,27 +309,27 @@ struct Toggle<S> {
 }
 
 fn press<S>(toggle: &Toggle<S>, state: &var S) = {
-    val now = toggle.place(&state)
-    toggle.place(&var state) = !now
+    val now = toggle.place(state)
+    toggle.place(state) = !now
 }
 
 fn raise(state: &var Settings, at: (s: &var Settings) => &var i64) = {
-    at(&var state) += 1
+    at(state) += 1
 }
 
 fn main() = {
     var settings = Settings()
     val dark: Toggle<Settings> = Toggle(place: .darkMode) // a field's path
-    press(&dark, &var settings)
-    raise(&var settings, .volume)
-    raise(&var settings, (s) => lend s.volume) // the same, as a lambda
+    press(dark, settings)
+    raise(settings, .volume)
+    raise(settings, (s) => lend s.volume) // the same, as a lambda
     assert(settings.darkMode && settings.volume == 7)
 
     // `?` where the place may not be there: changed only where it is.
     val chosen: lend (s: &Settings) => Option<&i64> = .palette?.chosen
-    assert(!chosen(&var settings, (n) => n += 1))
+    assert(!chosen(settings, (n) => n += 1))
     settings.palette = Palette()
-    assert(chosen(&var settings, (n) => n += 1))
+    assert(chosen(settings, (n) => n += 1))
     assert(settings.palette is .Some(palette) && palette.chosen == 1)
 }
 ```
@@ -351,7 +352,7 @@ struct Person {
 fn nickname(
     people: &Map<str, Person>,
     key: str,
-): Option<i64> = people[&key]?.nickname?.len()
+): Option<i64> = people[key]?.nickname?.len()
 
 fn parse(text: str): Result<i64, str> = {
     val n = text.toInt().mapErr((_) => "not a number")?
@@ -379,7 +380,7 @@ fn main() = {
     assert(sure == 3)
     var people: Map<str, Person> = Map()
     people.put("bo", Person(nickname: "Bobby")) // made a `String`, then `.Some`
-    assert(nickname(&people, "bo") == 5)
+    assert(nickname(people, "bo") == 5)
 }
 ```
 
@@ -418,8 +419,8 @@ fn areaOf(shape: &dyn Shape): f64 = shape.area()
 
 fn main() = {
     val squares = [Square(side: 2.0), Square(side: 3.0)]
-    assert(largest(&squares) == 9.0)
-    assert(areaOf(&squares[0]) == 4.0)
+    assert(largest(squares) == 9.0)
+    assert(areaOf(squares[0]) == 4.0)
     assert(squares[0] != squares[1] && "\(squares[0])" == "Square(side: 2)")
 }
 ```

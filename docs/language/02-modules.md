@@ -271,7 +271,7 @@ fn main() = {
     var rect = Rect(width: 3, height: 2)
     // `pub package var`: this package writes it.
     rect.width = 4
-    assert(area(&rect) == 8 && rect.drawn == 0)
+    assert(area(rect) == 8 && rect.drawn == 0)
 }
 
 // file: shapes/shapes.wip
@@ -541,7 +541,7 @@ val ARROWS: &[str] = ["up", "down", "left", "right"]
 
 fn commandOf(key: str): Option<str> = {
     for command in COMMANDS do
-        if command.keys.contains(&key) then
+        if command.keys.contains(key) then
             return command.name
 
     return .None
@@ -635,7 +635,7 @@ fn lengths(): Map<String, i64> = {
 fn main() = {
     assert(WORDS.len() == 3 && WORDS[1] == "green")
     val key = "blue".toString()
-    assert(LENGTHS.get(&key) == .Some(&4))
+    assert(LENGTHS.get(key) == .Some(&4))
     var mine = WORDS.clone()
     mine.push("cyan".toString())
     assert(mine.len() == 4 && WORDS.len() == 3)

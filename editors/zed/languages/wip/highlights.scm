@@ -330,6 +330,12 @@
     ">"
   ] @punctuation.bracket)
 
+(pointer_type
+  [
+    "<"
+    ">"
+  ] @punctuation.bracket)
+
 [
   ","
   ";"

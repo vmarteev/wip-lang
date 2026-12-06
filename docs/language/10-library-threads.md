@@ -86,14 +86,14 @@ fn sum(values: &[i64]): i64 = {
 fn main() = {
     val numbers = [1, 2, 3, 4, 5, 6, 7, 8]
     val (low, high) = future::both(
-        () => sum(&numbers[0..4]),
-        () => sum(&numbers[4..]),
+        () => sum(numbers[0..4]),
+        () => sum(numbers[4..]),
     )
     assert(low + high == 36)
 
     val counted = Atomic::of(0 as i64)
     var cells = [1, 1, 1, 1]
-    future::each(&var cells, (cell) => {
+    future::each(cells, (cell) => {
         cell *= 2
         counted.add(1)
     })
@@ -221,7 +221,7 @@ fn main() = {
 
     val seconds = Atomic::of(0.0)
     var frames = [0.25, 0.5, 0.25, 1.0]
-    future::each(&var frames, (frame) => { seconds.add(frame) })
+    future::each(frames, (frame) => { seconds.add(frame) })
     assert(seconds.load() == 2.0)
     assert(!seconds.replaceIf(-2.0, 0.0) && seconds.replaceIf(2.0, 0.0))
 }
@@ -301,12 +301,15 @@ fn main() = {
         bodies.push(Body(height: i as f64, speed: 0.0))
 
     for _ in 0..60 do
-        pool.each(&var bodies.items(), (body) => {
-            body.speed -= 9.8 / 60.0
-            body.height += body.speed / 60.0
-        })
+        pool.each(
+            bodies.items(),
+            (body) => {
+                body.speed -= 9.8 / 60.0
+                body.height += body.speed / 60.0
+            },
+        )
 
-    val heights = pool.map(&bodies.items(), (body) => body.height)
+    val heights = pool.map(bodies.items(), (body) => body.height)
     assert(heights.len() == 100 && heights[99] < 99.0)
 }
 ```

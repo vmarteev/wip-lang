@@ -2,7 +2,7 @@
 
 ## References
 
-A reference is written at a call, and is a parameter's type. A `&var`
+A reference is a parameter's type, which says what a call lends. A `&var`
 reference exists only while the call it was passed to is running: it is
 never a variable's type, a field's, or what a function answers, except for a
 projection, below. A `&` reference may also be kept where a view is kept,
@@ -23,17 +23,25 @@ fn bump(value: &var i64) = {
 
 fn main() = {
     val numbers = [1, 2, 3]
-    assert(total(&numbers) == 6)
+    assert(total(numbers) == 6)
 
     var count = 1
-    bump(&var count)
+    bump(count)
     assert(count == 2)
 }
 ```
 
-`&place` lends it for reading, `&var place` for reading and writing. An
-argument that is not a place — a literal, a call's result — is already lent
-where it is used, and takes no `&`:
+A parameter declared `&T` is lent what it is given to read, and one
+declared `&var T` to read and write, so an argument is written as itself:
+a variable, a field or an element, as a literal or a call's answer is. The
+type as declared decides, before a generic's type arguments are known. A
+place lent to write must be one that may change, a `var` or a part of one,
+or a `&var` parameter (E0412). The call does not show which of its
+arguments it writes: an editor draws `var` before each, and says, over
+one, the parameter it is lent to. An argument with no place of its own, a
+literal or a call's answer, is lent where it is used, whether the call
+makes a value or lends a place (a projection, below), so a caller is
+written without knowing which:
 
 ```wip,run
 fn total(values: &[i64]): i64 = {
@@ -46,16 +54,50 @@ fn total(values: &[i64]): i64 = {
 
 fn main() = {
     assert(total([1, 2, 3]) == 6)
+    val numbers: Vec<i64> = [4, 5]
+    assert(total(numbers.items()) == 9) // `items()` lends the elements
 }
 ```
 
+`&` or `&var` before an argument a reference parameter takes is refused,
+since the parameter's type says it already, and `wip fix` takes it away
+(E0494); so is `&` before a call's answer (E0493). `&` is the operator that
+makes a reference value, where one is kept or given as a value: a `val`
+that holds one, a view's field, a variant's payload, and an argument of a
+parameter declared `T`, as `kept.push(&node)` gives a `Vec<&Node>` its
+element. An element is a place, though its type's `at` may be called to
+find it: `&numbers[0]` makes a reference to it, as `&numbers` does.
+
+```wip,error=E0494
+fn bump(value: &var i64) = {
+    value += 1
+}
+
+fn main() = {
+    var count = 1
+    bump(&var count)
+}
+```
+
+
+```wip,error=E0493
+fn total(values: &[i64]): i64 = values.len()
+
+fn main() = {
+    val numbers: Vec<i64> = [4, 5]
+    assert(total(&numbers.items()) == 2)
+}
+```
+
+A call's answer given where a `&var` is taken is lent to write, as a place
+is: `fill(image.pixels())`.
+
 A reference stands for what it refers to, so passing one on lends what it
-refers to, and is written as lending a value of one's own is: a reference
+refers to, and is written as passing a place of one's own is: a reference
 parameter, a name a pattern binds behind a reference, and an element a
-`for` walks are each passed with `&`, or `&var` to be written. A call says
-what it lends whatever its arguments are, and a reader does not have to
-know how a name was made to know it. A closure is passed on by its name,
-as a function is:
+`for` walks are each given as themselves, and a reader does not have to
+know how a name was made to know what a call lends. A closure is passed on
+by its name, as a function is:
 
 ```wip,run
 fn total(values: &[i64]): i64 = {
@@ -66,12 +108,12 @@ fn total(values: &[i64]): i64 = {
     return sum
 }
 
-fn average(values: &[i64]): i64 = total(&values) / values.len()
+fn average(values: &[i64]): i64 = total(values) / values.len()
 
 fn largest(rows: &[Vec<i64>], measure: &(row: &[i64]) => i64): i64 = {
     var most = 0
     for row in rows do
-        most = most.max(measure(&row))
+        most = most.max(measure(row))
 
     return most
 }
@@ -79,21 +121,6 @@ fn largest(rows: &[Vec<i64>], measure: &(row: &[i64]) => i64): i64 = {
 fn main() = {
     assert(average([2, 4]) == 3)
     assert(largest([[1, 2], [5]], average) == 5)
-}
-```
-
-Without it, the name is what it refers to, as a value of its own would
-be, and is refused where a reference is expected, with the `&` to write;
-`wip fix` writes them ([page 12](12-tools.md#fixes)):
-
-```wip,error=E0476
-fn size(values: &Vec<i64>): i64 = values.len()
-
-fn twice(values: &Vec<i64>): i64 = size(values) * 2
-
-fn main() = {
-    val numbers: Vec<i64> = [1, 2]
-    assert(twice(&numbers) == 4)
 }
 ```
 
@@ -145,7 +172,7 @@ fn twice(a: &var i64, b: &var i64) = {
 
 fn main() = {
     var count = 1
-    twice(&var count, &var count)
+    twice(count, count)
 }
 ```
 
@@ -249,8 +276,8 @@ fn raise(mode: &var Mode, seen: &[i64]) = {
 fn main() = {
     var mode = Mode()
     // `levels` holds nothing of `mode`, which may be lent as `&var` beside it.
-    raise(&var mode, &levels(&mode))
-    assert(mode.high && levels(&mode)[1] == 40)
+    raise(mode, levels(mode))
+    assert(mode.high && levels(mode)[1] == 40)
 }
 ```
 
@@ -329,18 +356,18 @@ struct Toggle<S> {
 }
 
 fn press<S>(toggle: &Toggle<S>, state: &var S) = {
-    val now = toggle.place(&var state)
-    toggle.place(&var state) = !now
+    val now = toggle.place(state)
+    toggle.place(state) = !now
 }
 
 fn main() = {
     var settings = Settings()
     val toggle = Toggle(place: darkMode)
-    press(&toggle, &var settings)
+    press(toggle, settings)
     assert(settings.darkMode)
 
     val louder: (s: &var Settings) => &var i64 = Settings::volume
-    louder(&var settings) += 2
+    louder(settings) += 2
     assert(settings.volume == 7)
 }
 ```
@@ -390,24 +417,24 @@ struct Settings {
 
 // It takes an owned one, which may keep an index; `.darkMode` keeps none.
 fn turnOn(state: &var Settings, at: own<(s: &var Settings) => &var bool>) = {
-    at(&var state) = true
+    at(state) = true
 }
 
 fn raise(state: &var Settings, at: (s: &var Settings) => &var i64) = {
-    at(&var state) += 1
+    at(state) += 1
 }
 
 fn main() = {
     var settings = Settings()
     settings.items.push(Item())
-    turnOn(&var settings, .darkMode)
-    raise(&var settings, .audio.volume)
+    turnOn(settings, .darkMode)
+    raise(settings, .audio.volume)
     assert(settings.darkMode && settings.audio.volume == 6)
 
     // A path that keeps an index, called later.
     val at = 0
     val first: own<(s: &var Settings) => &var bool> = own .items[at].done
-    first(&var settings) = true
+    first(settings) = true
     assert(settings.items[0].done)
 
     // An index worked out where the path is written, `1`, and kept.
@@ -415,7 +442,7 @@ fn main() = {
     val next: own<(s: &var Settings) => &var bool> = own .items[row + 1].done
     row += 1
     settings.items.push(Item())
-    next(&var settings) = true
+    next(settings) = true
     assert(settings.items[1].done && row == 1)
 }
 ```
@@ -435,14 +462,14 @@ struct Sheet {
 fn pick(): i64 = 0
 
 fn raise(s: &var Sheet, at: &(s: &var Sheet) => &var i64) = {
-    at(&var s) += 1
+    at(s) += 1
 }
 
 fn main() = {
     var sheet = Sheet()
     sheet.rows.push(0)
     // Worked out first, `val row = pick()`, and indexed by `row`, it is one.
-    raise(&var sheet, .rows[pick()])
+    raise(sheet, .rows[pick()])
 }
 ```
 
@@ -464,13 +491,13 @@ fn shown<S, T>(
     s: &S,
     at: lend (s: &S) => &T,
     show: (t: &T) => String,
-): String = show(&at(&s))
+): String = show(at(s))
 
 fn main() = {
     val screen = Screen()
     // `S` is `Screen`, by `&screen`; `T` is `i64`, then `String`, by the path.
-    assert(shown(&screen, .count, (n) => "\(n)") == "3")
-    assert(shown(&screen, .rows[1], (row) => row.clone()) == "b")
+    assert(shown(screen, .count, (n) => "\(n)") == "3")
+    assert(shown(screen, .rows[1], (row) => row.clone()) == "b")
 }
 ```
 
@@ -505,22 +532,22 @@ struct Toggle<S> {
     place: lend (s: &S) => &bool
 }
 
-fn shown<S>(toggle: &Toggle<S>, state: &S): bool = toggle.place(&state)
+fn shown<S>(toggle: &Toggle<S>, state: &S): bool = toggle.place(state)
 
 fn press<S>(toggle: &Toggle<S>, state: &var S) = {
-    val now = toggle.place(&state)
-    toggle.place(&var state) = !now
+    val now = toggle.place(state)
+    toggle.place(state) = !now
 }
 
 fn main() = {
     var settings = Settings()
     val dark: Toggle<Settings> = Toggle(place: .darkMode)
-    assert(!shown(&dark, &settings))
-    press(&dark, &var settings)
-    assert(shown(&dark, &settings))
+    assert(!shown(dark, settings))
+    press(dark, settings)
+    assert(shown(dark, settings))
 
     val level: lend (s: &Settings) => &i64 = Settings::volume
-    level(&var settings) += level(&settings)
+    level(settings) += level(settings)
     assert(settings.volume == 10)
 }
 ```
@@ -552,21 +579,21 @@ struct Settings {
 fn via(
     settings: &var Settings,
     place: (s: &var Settings) => &var i64,
-): &var i64 = lend place(&var settings)
+): &var i64 = lend place(settings)
 
 // Two paths joined into one.
 fn joined<A, B, C>(
     outer: own<lend (a: &A) => &B>,
     inner: own<lend (b: &B) => &C>,
-): own<lend (a: &A) => &C> = own (a: &A) => lend inner(&outer(&a))
+): own<lend (a: &A) => &C> = own (a: &A) => lend inner(outer(a))
 
 fn main() = {
     var settings = Settings()
-    via(&var settings, .audio.volume) = 6
+    via(settings, .audio.volume) = 6
 
     val volume = joined<Settings, Audio, i64>(.audio, .volume)
-    volume(&var settings) += 1
-    assert(volume(&settings) == 7)
+    volume(settings) += 1
+    assert(volume(settings) == 7)
 }
 ```
 
@@ -612,25 +639,25 @@ struct Screen {
 
 // A control that shows its place where it is there, and changes it.
 fn shown(at: lend (s: &Screen) => Option<&i64>, screen: &Screen): i64 =
-    if at(&screen) is .Some(n) then n else -1
+    if at(screen) is .Some(n) then n else -1
 
 fn bump(at: lend (s: &Screen) => Option<&i64>, screen: &var Screen): bool = {
-    val changed = at(&var screen, (n) => n += 1)
+    val changed = at(screen, (n) => n += 1)
     return changed
 }
 
 fn main() = {
     var screen = Screen()
-    assert(shown(.palette?.chosen, &screen) == -1)
-    assert(!bump(.palette?.chosen, &var screen))
+    assert(shown(.palette?.chosen, screen) == -1)
+    assert(!bump(.palette?.chosen, screen))
 
     screen.palette = Palette()
-    assert(bump(.palette?.chosen, &var screen))
-    assert(shown(.palette?.chosen, &screen) == 1)
+    assert(bump(.palette?.chosen, screen))
+    assert(shown(.palette?.chosen, screen) == 1)
 
     screen.mode = .Editing(draft: Draft())
-    assert(bump(.mode.Editing?.draft.words, &var screen))
-    assert(bump(.count, &var screen))
+    assert(bump(.mode.Editing?.draft.words, screen))
+    assert(bump(.count, screen))
 }
 ```
 
@@ -653,17 +680,17 @@ struct Notes {
 }
 
 fn grow<S>(s: &var S, at: own<lend (s: &S) => Option<&i64>>): bool = {
-    val grew = at(&var s, (n) => n += 1)
+    val grew = at(s, (n) => n += 1)
     return grew
 }
 
 fn main() = {
     var notes = Notes()
     val id = notes.documents.add(Document())
-    assert(grow(&var notes, own .documents[id]?.words))
+    assert(grow(notes, own .documents[id]?.words))
     assert(notes.documents[id].words == 1)
     notes.documents.remove(id)
-    assert(!grow(&var notes, own .documents[id]?.words))
+    assert(!grow(notes, own .documents[id]?.words))
 }
 ```
 
@@ -693,13 +720,13 @@ fn text<S>(
     rows: &Vec<Place<S, String>>,
     state: &S,
     at: i64,
-): Option<&String> from state = rows[at](&state)
+): Option<&String> from state = rows[at](state)
 
 fn main() = {
     val screen = Screen()
     var rows: Vec<Place<Screen, String>> = [.title, .subtitle?]
-    assert(text(&rows, &screen, 1).isNone())
-    val title = text(&rows, &screen, 0)
+    assert(text(rows, screen, 1).isNone())
+    val title = text(rows, screen, 0)
     rows.clear()
     assert(title is .Some(t) && t == "Notes")
 }
@@ -711,7 +738,7 @@ and its half that writes is made from the same chain, each pair in it
 called with a `&var`, and one whose place may not be there given the rest
 of the chain as its function. So a path that may end is joined to the
 place inside, and a pair whose place always is is handed on as one,
-`(s) => lend total(&s)`:
+`(s) => lend total(s)`:
 
 ```wip,run
 struct Palette {
@@ -727,21 +754,21 @@ struct Screen {
 fn through<P, C, T>(
     path: own<lend (s: &P) => Option<&C>>,
     place: own<lend (c: &C) => Option<&T>>,
-): own<lend (s: &P) => Option<&T>> = own (s: &P) => lend place(&path(&s)?)?
+): own<lend (s: &P) => Option<&T>> = own (s: &P) => lend place(path(s)?)?
 
 fn main() = {
     val chosen = through<Screen, Palette, i64>(.palette?, .chosen)
     var screen = Screen()
-    assert(!chosen(&var screen, (n) => n += 1))
+    assert(!chosen(screen, (n) => n += 1))
 
     screen.palette = Palette()
-    assert(chosen(&var screen, (n) => n += 1))
-    assert(chosen(&screen) is .Some(1))
+    assert(chosen(screen, (n) => n += 1))
+    assert(chosen(screen) is .Some(1))
 
     val count: own<lend (s: &Screen) => &i64> = .count
     val maybe: own<lend (s: &Screen) => Option<&i64>> = own (s: &Screen) =>
-        lend count(&s)
-    assert(maybe(&var screen, (n) => n = 5))
+        lend count(s)
+    assert(maybe(screen, (n) => n = 5))
     assert(screen.count == 5)
 }
 ```
@@ -1052,7 +1079,7 @@ fn named(node: &Json, wanted: str): Vec<&Json> = {
     var found: Vec<&Json> = Vec()
     if node.get("inner").flatMap((inner) => inner.asArray()) is .Some(nodes) {
         for child in nodes.items() do
-            if kind(&child) == wanted then
+            if kind(child) == wanted then
                 found.push(&child)
     }
     return found
@@ -1064,7 +1091,7 @@ fn main() = {
     ) else {
         return
     }
-    assert(named(&tree, "Fn").len() == 1)
+    assert(named(tree, "Fn").len() == 1)
 }
 ```
 
@@ -1140,8 +1167,8 @@ fn main() = {
     var vm = Vm(names: Vec())
     val text = String::of("ab")
     var parser = Parser(source: text.toStr(), at: 0)
-    parser.step(&var vm)
-    parser.step(&var vm)
+    parser.step(vm)
+    parser.step(vm)
     assert(vm.names.len() == 2)
 }
 ```
@@ -1408,7 +1435,7 @@ extend Shelf {
 fn main() = {
     val shelf = Shelf(names: ["apple", "pear"])
     var labels: Vec<Label> = Vec()
-    shelf.labelled(&var labels)
+    shelf.labelled(labels)
     assert(labels.len() == 2 && labels[1].text == "pear")
 }
 ```

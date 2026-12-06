@@ -52,6 +52,9 @@ struct CheckMark {
 	pending: i64
 	constraints: i64
 	copies: i64
+	/// The arguments noted as lent to write, which an editor draws `var`
+	/// before: a value checked again may lend them otherwise.
+	written: i64
 }
 
 extend Lowerer {
@@ -65,6 +68,7 @@ extend Lowerer {
 		pending: self.state.pendingLocals.len(),
 		constraints: self.pendingConstraints.len(),
 		copies: self.pendingCopy.len(),
+		written: self.program.writtenArguments.len(),
 	)
 
 	/// Whether a local's value, checked since `mark`, leaves type arguments
@@ -118,10 +122,10 @@ extend Lowerer {
 			.Int(..) | .Float(..) => true
 			.Unary(op: .Neg, operand, ..) | .Paren(inner: operand) => self.numberShaped(operand)
 			.If(thenBlock, elseBranch, ..) => match elseBranch {
-				.Some(other) => self.blockNumberShaped(&thenBlock) && self.numberShaped(other)
+				.Some(other) => self.blockNumberShaped(thenBlock) && self.numberShaped(other)
 				.None => false
 			}
-			.Block(block) => self.blockNumberShaped(&block)
+			.Block(block) => self.blockNumberShaped(block)
 			.Match(arms, ..) => {
 				for arm in arms do
 					if !self.numberShaped(arm.body) then
@@ -133,7 +137,7 @@ extend Lowerer {
 		}
 	}
 
-	fn blockNumberShaped(block: &ast::Block): bool = match blockValue(self.ast, &block) {
+	fn blockNumberShaped(block: &ast::Block): bool = match blockValue(self.ast, block) {
 		.Some(value) => self.numberShaped(value)
 		.None => false
 	}
@@ -162,8 +166,8 @@ extend Lowerer {
 			.Float(..) => true
 			.Unary(op: .Neg, operand, ..) | .Paren(inner: operand) => self.floatShaped(operand)
 			.If(thenBlock, elseBranch: .Some(other), ..) =>
-				self.blockFloatShaped(&thenBlock) || self.floatShaped(other)
-			.Block(block) => self.blockFloatShaped(&block)
+				self.blockFloatShaped(thenBlock) || self.floatShaped(other)
+			.Block(block) => self.blockFloatShaped(block)
 			.Match(arms, ..) => {
 				for arm in arms do
 					if self.floatShaped(arm.body) then
@@ -175,21 +179,31 @@ extend Lowerer {
 		}
 	}
 
-	fn blockFloatShaped(block: &ast::Block): bool = match blockValue(self.ast, &block) {
+	fn blockFloatShaped(block: &ast::Block): bool = match blockValue(self.ast, block) {
 		.Some(value) => self.floatShaped(value)
 		.None => false
 	}
 
 	/// Takes back what checking `value` added since `mark`, and answers what
 	/// stands for it until its local's first use: an error of what is known
-	/// of its type. The expressions it added are the arena's last.
+	/// of its type. The expressions it added are the arena's last, and what
+	/// it checked ahead and did not reach is checked again where it is.
 	var fn standIn(mark: &CheckMark, value: ExprId): ExprId = {
 		val ty = self.tyOf(value)
 		val span = self.state.body.exprs[value].span
+		val undone: Vec<ast::ExprId> = [
+			for i in 0..self.state.early.len() do
+				if self.state.early.valueAt(i).number as i64 >= mark.exprs then
+					yield self.state.early.keyAt(i)
+		]
+		for written in undone do
+			self.state.early.remove(written)
+
 		self.state.body.exprs.truncate(mark.exprs)
 		self.diagnostics.truncate(mark.diagnostics)
 		self.pendingConstraints.truncate(mark.constraints)
 		self.pendingCopy.truncate(mark.copies)
+		self.program.writtenArguments.truncate(mark.written)
 		return self.alloc(.Error, ty, span)
 	}
 
@@ -200,7 +214,7 @@ extend Lowerer {
 
 		val .Name(sym) = self.ast.exprs[e].kind else return .None
 		val local = self.lookup(sym)?
-		return match self.state.pendingLocals.get(&local) {
+		return match self.state.pendingLocals.get(local) {
 			.Some(pending) if !pending.decided => local
 			_ => .None
 		}
@@ -210,7 +224,7 @@ extend Lowerer {
 	/// type.
 	fn waitingLiteral(e: ast::ExprId): Option<LocalId> = {
 		val local = self.waitingLocal(e)?
-		return if self.state.pendingLocals.at(&local).literal then local else .None
+		return if self.state.pendingLocals.at(local).literal then local else .None
 	}
 
 	/// The first use of a local that is a number literal, where `found` is
@@ -220,7 +234,7 @@ extend Lowerer {
 	/// expected, `into`, nor where a value of the type found widens to its
 	/// own, `from`, which compile as they are. Otherwise it keeps its own.
 	var fn decideLiteral(local: LocalId, found: Option<Ty>, into: bool, from: bool, at: Span) = {
-		val .Some(pending) = self.state.pendingLocals.get(&local) else return
+		val .Some(pending) = self.state.pendingLocals.get(local) else return
 		if pending.decided then
 			return
 
@@ -242,7 +256,7 @@ extend Lowerer {
 		} else
 			self.state.keptOwn.put(local, kept)
 
-		self.state.pendingLocals.at(&local).decided = true
+		self.state.pendingLocals.at(local).decided = true
 	}
 
 	/// Whether a number literal whose own type is `itsOwn` takes the type
@@ -258,7 +272,7 @@ extend Lowerer {
 	/// say the type.
 	fn withKeptOwn(diagnostic: Diagnostic, e: ExprId, wanted: Ty): Diagnostic = {
 		val .Local(local) = self.state.body.exprs[e].kind else return diagnostic
-		val .Some(kept) = self.state.keptOwn.get(&local) else return diagnostic
+		val .Some(kept) = self.state.keptOwn.get(local) else return diagnostic
 		val itsOwn = self.state.body.locals[local].ty
 		if !self.literalTakes(itsOwn, wanted) then
 			return diagnostic
@@ -288,14 +302,14 @@ extend Lowerer {
 	/// value is checked again as one of that type, among the names it was
 	/// declared among; where the use says too little, it is E0315 here.
 	var fn decide(local: LocalId, found: Ty, span: Span) = {
-		val .Some(pending) = self.state.pendingLocals.remove(&local) else return
+		val .Some(pending) = self.state.pendingLocals.remove(local) else return
 		val known = self.state.body.locals[local].ty
 		val ty = match self.filled(known, found) {
 			.Some(filled) => self.defaultsFilled(filled)
 			.None => known
 		}
 		if self.hasError(ty) {
-			self.report(self.notKnownHere(&pending, ty, span))
+			self.report(self.notKnownHere(pending, ty, span))
 			return
 		}
 		self.recheck(local, pending, ty)
@@ -304,7 +318,7 @@ extend Lowerer {
 	/// Checks a waiting local's value again, against `ty` or as it is, and
 	/// puts it in the `val` or `var` in place of what stood for it.
 	var fn recheck(local: LocalId, pending: PendingLocal, ty: Option<Ty>) = {
-		val scopes = mem::replace(&var self.state.scopes, pending.scopes)
+		val scopes = mem::replace(self.state.scopes, pending.scopes)
 		self.state.rechecking += 1
 		val value = match ty {
 			.Some(t) => self.check(pending.init, t)
@@ -332,7 +346,7 @@ extend Lowerer {
 				ending.push(entry.key)
 
 		for local in ending {
-			val pending = self.state.pendingLocals.remove(&local).unwrap()
+			val pending = self.state.pendingLocals.remove(local).unwrap()
 			// A number literal is checked against the type its first use
 			// decided, or its own.
 			val ty: Option<Ty> = if pending.literal then self.state.body.locals[local].ty else .None
@@ -369,7 +383,7 @@ extend Lowerer {
 			for i in 0..knownArgs.len() do
 				yield self.filled(knownArgs[i], foundArgs[i])?
 		]
-		return self.program.types.internList(&args)
+		return self.program.types.internList(args)
 	}
 
 	/// `ty`, with each of its own type arguments still unknown given its
@@ -393,13 +407,13 @@ extend Lowerer {
 			if solution[i].isSome() then
 				continue
 
-			if generics[i].default is .Ty(default) && self.resolved(default, &solution) {
-				val args = solved(&solution)
-				solution[i] = self.program.types.subst(default, &args)
+			if generics[i].default is .Ty(default) && self.resolved(default, solution) {
+				val args = solved(solution)
+				solution[i] = self.program.types.subst(default, args)
 			}
 		}
-		val tys = solved(&solution)
-		val args = self.program.types.internList(&tys)
+		val tys = solved(solution)
+		val args = self.program.types.internList(tys)
 		return match def {
 			.Struct(id) => self.intern(.Struct(id:, args:))
 			.Enum(id) => self.intern(.Enum(id:, args:))
@@ -445,7 +459,7 @@ extend Lowerer {
 				names.push(self.text(generics[i].name))
 			else if self.hasError(arg) {
 				val inside = self.holeNames(arg)
-				names.pushAll(&inside)
+				names.pushAll(inside)
 			}
 		}
 		return names
@@ -475,7 +489,7 @@ extend Lowerer {
 	var fn decideByMethod(local: LocalId, base: ast::ExprId, name: ast::Name, item: &ItemUse) = {
 		// A method says nothing of a number literal's type: the method is
 		// found by it.
-		if self.state.pendingLocals.at(&local).literal {
+		if self.state.pendingLocals.at(local).literal {
 			self.decideLiteral(
 				local,
 				.None,
@@ -497,7 +511,7 @@ extend Lowerer {
 			if method is .Some(id) &&
 				self.program.fns[id].receiver is .Some(kind) &&
 				kind != .Static {
-				found = self.receiverFromArguments(id, &item)
+				found = self.receiverFromArguments(id, item)
 			}
 		}
 		self.decide(local, found, self.ast.exprs[base].span)
@@ -543,7 +557,7 @@ extend Lowerer {
 					continue
 
 				var declared = params[at].ty
-				if self.resolved(declared, &solution) then
+				if self.resolved(declared, solution) then
 					continue
 
 				if self.isLambda(arg) then
@@ -560,11 +574,11 @@ extend Lowerer {
 					self.kind(self.tyOf(inferred)) !is .Ref(..) {
 					declared = inner
 				}
-				self.unify(declared, self.tyOf(inferred), &var solution)
+				self.unify(declared, self.tyOf(inferred), solution)
 			}
 		}
 		val receiver = self.underRefs(params[0].ty)
-		val args = solved(&solution)
-		return self.program.types.subst(receiver, &args)
+		val args = solved(solution)
+		return self.program.types.subst(receiver, args)
 	}
 }

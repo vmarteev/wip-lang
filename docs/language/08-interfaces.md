@@ -139,7 +139,7 @@ fn counted<C: Items<i64>>(container: &C): i64 = {
 
 fn main() = {
     val numbers = [3, 9, 4]
-    assert(largest(&numbers) == 9)
+    assert(largest(numbers) == 9)
     assert(counted(Vec::of([1, 2, 3])) == 6)
 }
 ```
@@ -203,7 +203,7 @@ fn total<T: Add + Zero + copy>(items: &[T]): T = {
 fn main() = {
     val counts = [1, 2, 3]
     val weights = [0.5, 0.25]
-    assert(total(&counts) == 6 && total(&weights) == 0.75)
+    assert(total(counts) == 6 && total(weights) == 0.75)
 }
 ```
 
@@ -239,8 +239,8 @@ fn firstPlusOne<S: Shelf<i64>>(shelf: &S): i64 = shelf.first() + 1
 
 fn main() = {
     val range = Range(from: 3, to: 9)
-    assert(firstOf(&range) == 3)
-    assert(firstPlusOne(&range) == 4)
+    assert(firstOf(range) == 3)
+    assert(firstPlusOne(range) == 4)
     val book: Range::Book = 7
     assert(book == 7)
 }
@@ -299,8 +299,8 @@ fn pinned<S: Shelf<B>, B>(shelf: &S): (B, B) = {
 
 fn main() = {
     val titles = Titles(names: ["Emma", "Persuasion"])
-    val (a, b) = twice(&titles)
-    val (c, _) = pinned(&titles)
+    val (a, b) = twice(titles)
+    val (c, _) = pinned(titles)
     assert(a == "Emma" && b == "Emma" && c == "Emma")
 }
 ```
@@ -364,7 +364,7 @@ own, checked as the program's is:
 | `Hash` | a key for `Map` and `Set` |
 | `Text` | what `\(value)` appends, and what printing uses |
 | `Clone` | `clone()`: a copy that owns what it holds |
-| `Encode` | the value written into a format: `json::encode(&value)` |
+| `Encode` | the value written into a format: `json::encode(value)` |
 | `Decode` | the value read back from one: `json::decode<T>(text)` |
 
 ```wip,run
@@ -414,7 +414,7 @@ fn main() = {
     var counts: Map<Mode, i64> = Map()
     counts.put(.Grow, 2)
     val grow = Mode::Grow
-    assert(counts.get(&grow).isSome())
+    assert(counts.get(grow).isSome())
     assert(Mode::Fit != .Grow)
 }
 ```
@@ -457,7 +457,7 @@ fn main() = {
     var names: Map<Id<Node>, String> = Map()
     names.put(Id(number: 1), "root")
     val root: Id<Node> = Id(number: 1)
-    assert(names.get(&root).isSome())
+    assert(names.get(root).isSome())
     assert(Pair(first: 1, second: 2) == Pair(first: 1, second: 2))
 }
 ```
@@ -475,7 +475,7 @@ where `Clone` is asked for. `@derive(Clone)` on such a type says nothing,
 and is warned of with the fix that takes it away; a generic type keeps it
 where some argument it may take owns memory. A generic type clones where
 its fields do, so a `Vec<T>` field clones where `T` does. Each field is
-cloned as a value of its own type — `cloneOf(&self.field)`, which the
+cloned as a value of its own type — `cloneOf(self.field)`, which the
 prelude has — so a view's field that is a `&T` is the reference copied,
 which asks nothing of `T`, and what the view owns is cloned. A field whose
 type does not clone — an `own<T>` of what does not, among them — is
@@ -540,7 +540,7 @@ fn main() = {
     var bindings: Map<String, Key> = Map()
     bindings.put("jump", .Letter(char: 'w'))
     val settings = Settings(bindings:, player: .None)
-    val text = json::encode(&settings)
+    val text = json::encode(settings)
     assert(text.startsWith("{\"volume\":0.8,\"bindings\":{\"jump\":"))
     assert(text.endsWith("{\"Letter\":{\"char\":\"w\"}}}}"), "no player")
     assert(json::decode<Settings>(text).unwrap() == settings)
@@ -622,7 +622,7 @@ fn main() = {
     var countdown = Countdown(3)
     assert(countdown.total() == 6)
     var more = Countdown(4)
-    assert(through(&var more) == 10)
+    assert(through(more) == 10)
 }
 ```
 
@@ -665,7 +665,7 @@ fn main() = {
     val also = 1
     val first: &i64 = &one
     val second: &i64 = &also
-    assert(same<&i64>(&first, &second))
+    assert(same<&i64>(first, second))
     val found: Option<&i64> = &one
     assert(found == .Some(&also))
 }
@@ -773,8 +773,8 @@ fn main() = {
         output.write("started")
 
     logger.outputs[1].write("again")
-    assert(writtenBy(&logger.outputs[0]) == 1)
-    assert(writtenBy(&logger.outputs[1]) == 2)
+    assert(writtenBy(logger.outputs[0]) == 1)
+    assert(writtenBy(logger.outputs[1]) == 2)
 }
 ```
 
@@ -846,8 +846,8 @@ fn twice<T: Area>(shape: &T): i64 = shape.area() * 2
 
 fn main() = {
     val rect = Rect(width: 2, height: 3)
-    assert(twice(&rect) == 12)
-    assert(shapes::described(&rect) == "6")
+    assert(twice(rect) == 12)
+    assert(shapes::described(rect) == "6")
     assert(rect.area() == 6)
 }
 
