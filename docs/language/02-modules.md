@@ -91,6 +91,34 @@ fn vibrate() = {}
 fn main() = vibrate()
 ```
 
+An import and a type alias may be for one target too, and take no other
+annotation. A system's own module, or its own spelling of a type, is then
+bound to one name, which the code that uses it writes once for every
+system. An import for another target is dropped before anything reads it,
+so its module is not looked for, and a module only one system has needs
+nothing for the others:
+
+```wip,run
+// Each system's handle, under one name.
+@target(family = "unix")
+type Descriptor = i32
+@target(family = "windows")
+type Descriptor = u64
+
+// What only a phone has: a build for any other system does not look for it.
+@target(os = "ios")
+import haptics
+
+fn main() = {
+    val out: Descriptor = 1
+    assert(out == 1)
+}
+```
+
+A field and a variant take no `@target`: a type alias for each target
+spells a field's type, and a struct that differs more than that is
+declared once for each.
+
 ## Constants a build defines
 
 A build is given settings with `--define NAME=VALUE`: a release without

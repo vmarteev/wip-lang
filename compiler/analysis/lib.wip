@@ -30,7 +30,7 @@
 import std::collections::{Map, Set, SortedMap, SortedSet}
 import std::future
 import std::mem
-import hir::{Binder, Body, ExprId, FnId, LocalId, NEVER, Pattern, Program, Ty}
+import hir::{Binder, Body, ExprId, FnId, GlobalId, Local, LocalId, NEVER, Pattern, Program, Ty}
 import syntax::{Code, Diagnostic, Interner, Span, split}
 
 /// What checking the moves found: what it reports, and in each body, the
@@ -53,6 +53,7 @@ pub fn check(program: &Program, interner: &Interner, threads: i64): Analysed = {
 	]
 	// The types that hold a C string, whose values borrow what it does.
 	val cHolders = CHolders::of(program)
+	val cVariables = cVariablesOf(program)
 	// The bodies split by how many expressions they hold, each range checked
 	// on a thread of its own: each body is checked apart, so the result is
 	// the same at any number of threads.
@@ -65,38 +66,36 @@ pub fn check(program: &Program, interner: &Interner, threads: i64): Analysed = {
 		}
 	}
 	val ranges = split(weights.items(), threads)
-	val found = future::map(
-		ranges.items(),
-		(range) => {
-			var said: Vec<Diagnostic> = Vec()
-			var given: Vec<(FnId, Vec<ExprId>)> = Vec()
-			// What a callee lends, worked out once for the bodies this thread
-			// checks.
-			var lent: Map<(FnId, Ty), Vec<Lends>> = Map()
-			for i in range.0..range.1 {
-				val id = bodies[i]
-				val .Some(body) = program.fns[id].body else continue
-				val implements = match implemented.get(id) {
-					.Some(declared) => Option::Some(declared)
-					.None => Option::None
-				}
-				val (diagnostics, moved) = checkBody(
-					program,
-					interner,
-					signatures,
-					cHolders,
-					lent,
-					id,
-					body,
-					implements,
-				)
-				said.append(diagnostics)
-				if !moved.isEmpty() then
-					given.push((id, moved))
+	val found = future::map(ranges.items()) { (range) =>
+		var said: Vec<Diagnostic> = Vec()
+		var given: Vec<(FnId, Vec<ExprId>)> = Vec()
+		// What a callee lends, worked out once for the bodies this thread
+		// checks.
+		var lent: Map<(FnId, Ty), Vec<Lends>> = Map()
+		for i in range.0..range.1 {
+			val id = bodies[i]
+			val .Some(body) = program.fns[id].body else continue
+			val implements = match implemented.get(id) {
+				.Some(declared) => Option::Some(declared)
+				.None => Option::None
 			}
-			return (said, given)
-		},
-	)
+			val (diagnostics, moved) = checkBody(
+				program,
+				interner,
+				signatures,
+				cHolders,
+				cVariables,
+				lent,
+				id,
+				body,
+				implements,
+			)
+			said.append(diagnostics)
+			if !moved.isEmpty() then
+				given.push((id, moved))
+		}
+		return (said, given)
+	}
 	var diagnostics: Vec<Diagnostic> = Vec()
 	var given: Vec<(FnId, Vec<ExprId>)> = Vec()
 	for (said, moved) in move found {
@@ -106,6 +105,20 @@ pub fn check(program: &Program, interner: &Interner, threads: i64): Analysed = {
 	diagnostics.sortByKey((d) => d.primary.span.lo)
 	return Analysed(diagnostics:, given:)
 }
+
+/// A local for each variable C owns, by its number: what a reference to
+/// one is rooted at in each body, numbered after the body's own locals. No
+/// scope declares it, so nothing ends it, and a `&var` of it, or a write,
+/// changes it as a local's changes the local.
+fn cVariablesOf(program: &Program): Vec<Local> = [
+	for variable in program.globals do
+		yield Local(
+			name: variable.name,
+			ty: variable.ty,
+			kind: if variable.isMut then .Var else .Let(keyword: variable.span),
+			span: variable.span,
+		)
+]
 
 /// Each method of an implementation, and the interface's method it
 /// implements.
@@ -135,6 +148,7 @@ fn checkBody(
 	interner: &Interner,
 	signatures: &[Vec<Lends>],
 	cHolders: &CHolders,
+	cVariables: &[Local],
 	lent: &var Map<(FnId, Ty), Vec<Lends>>,
 	id: FnId,
 	body: &Body,
@@ -145,6 +159,7 @@ fn checkBody(
 		interner,
 		signatures,
 		cHolders,
+		cVariables,
 		lent,
 		id,
 		body,
@@ -188,6 +203,7 @@ fn checkBodyWith(
 	interner: &Interner,
 	signatures: &[Vec<Lends>],
 	cHolders: &CHolders,
+	cVariables: &[Local],
 	lent: &var Map<(FnId, Ty), Vec<Lends>>,
 	id: FnId,
 	body: &Body,
@@ -221,6 +237,7 @@ fn checkBodyWith(
 		body: &body,
 		signatures: &signatures,
 		cHolders: &cHolders,
+		cVariables: &cVariables,
 		diagnostics: Vec(),
 		quiet: 0,
 		loops: Vec(),
@@ -545,6 +562,8 @@ view struct Checker {
 	signatures: &[Vec<Lends>]
 	/// The types that hold a C string.
 	cHolders: &CHolders
+	/// A local for each variable C owns, numbered after the body's.
+	cVariables: &[Local]
 	diagnostics: Vec<Diagnostic>
 	/// Nonzero while a loop is being iterated to its fixed point; diagnostics
 	/// are reported only in the final pass over it.
@@ -715,7 +734,7 @@ extend Checker {
 
 	/// The expression as the programmer wrote it, for messages: `car.engine`.
 	fn display(id: ExprId): String = match self.body.exprs[id].kind {
-		.Local(local) => self.interner.resolve(self.body.locals[local].name)
+		.Local(local) => self.interner.resolve(self.local(local).name)
 		.Field(base, index) => {
 			val .Struct(id: s, ..) = self.program.types.kind(self.ty(base)) else {
 				return self.display(base)
@@ -749,6 +768,10 @@ extend Checker {
 	/// Classifies a place expression; nothing for anything else.
 	fn place(id: ExprId): Option<Place> = match self.body.exprs[id].kind {
 		.Local(local) => .Path(Path(local:, projs: Vec()))
+		// What a variable C owns holds, read through its address.
+		.Deref(inner) if self.body.exprs[inner].kind is .CVariable(..) => self.cVariablePath(
+			inner,
+		).map(Place::Path)
 		.Field(base, index) => .Some(
 			match self.place(base) {
 				.Some(.Path(var further)) => {
@@ -787,9 +810,31 @@ extend Checker {
 		_ => .None
 	}
 
+	/// The local `id`: one of the body's, or, numbered after them, a
+	/// variable C owns.
+	fn local(id: LocalId): &Local =
+		if id.index() < self.body.locals.len() then lend self.body.locals[id]
+		else lend self.cVariables[id.index() - self.body.locals.len()]
+
+	/// The place of the variable C owns, `variable`: a root of its own.
+	fn cRoot(variable: GlobalId): Path = Path(
+		local: LocalId::of(self.body.locals.len() + variable.index()),
+		projs: Vec(),
+	)
+
+	/// The place of the variable C owns whose address `id` is, where it is
+	/// one.
+	fn cVariablePath(id: ExprId): Option<Path> = match self.body.exprs[id].kind {
+		.CVariable(id: variable) => self.cRoot(variable)
+		_ => .None
+	}
+
+	/// Whether `local` is a variable C owns, which nothing ends.
+	fn isCVariable(local: LocalId): bool = local.index() >= self.body.locals.len()
+
 	/// Whether the expression is a local a pattern bound.
 	fn isBindingLocal(id: ExprId): bool = match self.body.exprs[id].kind {
-		.Local(local) => self.body.locals[local].kind == .Binding
+		.Local(local) => self.local(local).kind == .Binding
 		_ => false
 	}
 }

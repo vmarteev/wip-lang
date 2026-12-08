@@ -1016,6 +1016,45 @@ fn main() = {
 }
 ```
 
+Where the function expected says the enum it answers, the variant is
+written with a dot, as where the enum is expected: `.Settings` where an
+`own<(action: SettingsAction) => TimerAction>` is expected is
+`TimerAction::Settings`. Where what the function answers is still being
+worked out, as `mapErr`'s is from the function given, the dot has no enum
+to name, and the variant is written by its path. A lambda that only wraps
+its parameter in such a variant, `(action) => .Settings(action:)`, is
+warned of, its fix the variant (E0478):
+
+```wip,run
+enum Inner {
+    Add(by: i64)
+}
+
+enum Outer {
+    Other
+    Wrapped(action: Inner)
+}
+
+fn wraps(actions: own<(action: Inner) => Outer>): Outer = actions(.Add(by: 1))
+
+fn main() = {
+    assert(wraps(.Wrapped) is .Wrapped(.Add(1)))
+    val some: (x: i64) => Option<i64> = .Some
+    assert(some(3) == 3)
+}
+```
+
+```wip,error=E0315
+enum Failure {
+    Io(code: i64)
+}
+
+fn main() = {
+    val read: Result<i64, i64> = .Err(5)
+    val failed = read.mapErr(.Io)
+}
+```
+
 A variant's field may have a default, which the variant takes where it is
 built without that field, as a struct's field and a parameter do.
 `()` takes every one:

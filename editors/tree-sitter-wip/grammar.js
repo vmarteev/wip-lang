@@ -88,6 +88,11 @@ module.exports = grammar({
     // `implicit val x = …`, or an expression that starts with a name: the
     // `val` after it says.
     [$.val_statement, $._expression],
+    // `f() {` or `row {`: a list in braces after the call, or a block
+    // after it: a condition's, or a statement of its own; what follows the
+    // `}` says.
+    [$.call_expression],
+    [$._expression, $.braced_call],
   ],
 
   rules: {
@@ -146,6 +151,7 @@ module.exports = grammar({
     // The path is written out rather than a rule of its own, so that the
     // token after a `::` decides: a name continues it, `{` names items.
     import_declaration: $ => seq(
+      repeat($.annotation),
       'import',
       field('path', $.identifier),
       repeat(seq('::', field('path', $.identifier))),
@@ -188,6 +194,7 @@ module.exports = grammar({
       field('name', $.identifier),
       optional(field('type_parameters', $.type_parameters)),
       field('parameters', $.parameters),
+      optional(field('second_list', $.second_list)),
       optional(seq(
         ':',
         field('return_type', $._type),
@@ -222,6 +229,10 @@ module.exports = grammar({
     parameters: $ => seq('(', commaSep(choice($.parameter, $.variadic)), ')'),
 
     variadic: _ => '...',
+
+    // `fn column(gap: i64)(children: Vec<Node>)`: the one parameter a call
+    // gives in braces after its parentheses, `column(gap: 8) { … }`.
+    second_list: $ => seq('(', $.parameter, optional(','), ')'),
 
     // `implicit rng: &var Sampler`: a call that leaves it out fills it from
     // the implicit of its name. `implicit` is a word only here and before
@@ -559,6 +570,7 @@ module.exports = grammar({
       $.parenthesized_expression,
       $.lambda_expression,
       $.call_expression,
+      $.braced_call,
       $.field_expression,
       $.index_expression,
       $.try_expression,
@@ -631,9 +643,51 @@ module.exports = grammar({
 
     lambda_parameter: $ => seq($.identifier, optional(seq(':', $._type))),
 
+    // A list in braces may follow the `)` on its line, given to the
+    // parameter of the function's second list: `column(gap: 8) { … }`.
     call_expression: $ => prec(PREC.postfix, seq(
       field('function', $._expression),
       field('arguments', $.arguments),
+      optional(prec.dynamic(1, field('list', choice($.trailing_list, $.braced_lambda)))),
+    )),
+
+    // `row { … }`: a call of a name or a path given nothing but the list
+    // in braces after it. In a statement it is one call, not a name and a
+    // block; in a condition, whose `{` begins its block (grammar.md R1),
+    // it is a reading that ends where no block follows, which every
+    // program a condition reads so has.
+    braced_call: $ => prec.dynamic(1, seq(
+      field('function', choice($.identifier, $.scoped_identifier, $.generic_expression)),
+      field('list', choice($.trailing_list, $.braced_lambda)),
+    )),
+
+    // The list after a call: a list literal's elements, one a line, or
+    // `,` between two on one, and `val` lines that name a value for the
+    // elements below them.
+    trailing_list: $ => seq(
+      '{',
+      optional($._element_separators),
+      repeat(seq(choice($._expression, $.val_statement), optional($._element_separators))),
+      '}',
+    ),
+
+    _element_separators: $ => repeat1(choice(',', $._terminator)),
+
+    // `{ (held) =>`: a lambda whose head ends the brace's line, and whose
+    // body is the rest of the braces, a block's statements. On one line,
+    // `{ (held) => held.wake() }` is a list of one lambda, which this
+    // reading gives way to.
+    braced_lambda: $ => prec.dynamic(-1, seq(
+      '{',
+      optional('own'),
+      '(',
+      commaSep($.lambda_parameter),
+      ')',
+      optional(seq(':', field('return_type', $._type))),
+      '=>',
+      optional($._separators),
+      repeat(seq($._statement, optional($._separators))),
+      '}',
     )),
 
     // A call whose callee names a struct builds it, `..base` last giving

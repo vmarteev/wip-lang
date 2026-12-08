@@ -20,6 +20,7 @@ import syntax::{
 	IMPL_TARGET,
 	KEEPS,
 	NOT_DISPATCHABLE,
+	NO_VALUE_REACHES,
 	PRELUDE_NAME,
 	REDUNDANT_PUB,
 	Span,
@@ -710,6 +711,12 @@ extend Lowerer {
 					ty = ERROR
 				}
 				self.program.interfaces[id].generics[index].default = .Ty(ty)
+				// A decided type's default is what an implementation that leaves
+				// it out decides, so it meets the header's bound, as a type an
+				// implementation writes does: checked here, once.
+				val declared = self.program.interfaces[id].generics[index].clone()
+				if declared.decided && !self.program.types.isGeneric(ty) then
+					self.checkConstraints(ty, declared, self.ast.types[written].span)
 			}
 		}
 	}
@@ -785,7 +792,14 @@ extend Lowerer {
 		// What is left out, as the interface's defaults say, with the type the
 		// block is for as `Self`: `extend Money: Add` is `Add<Money, Money>`.
 		val implementing = self.selfTyOf(owner, typeParams)
-		val allArgs = self.interfaceDefaults(id, argTys.clone(), implementing)
+		val allArgs = self.interfaceDefaults(id, argTys.clone(), implementing, true)
+		// The decided types left out, which took their defaults: a method
+		// written for another type is told so.
+		val defaulted: Vec<(Symbol, Ty)> = [
+			for i in written.len()..generics.len() do
+				if generics[i].decided then
+					yield (generics[i].name, allArgs[i])
+		]
 		// What the interface's own constraints name of its other parameters,
 		// `B: Maker<A>`, are the arguments beside it.
 		for i in 0..written.len() do
@@ -968,7 +982,18 @@ extend Lowerer {
 						args,
 						name,
 						typeParams.len(),
+						defaulted,
 					)
+					// An enum with no variants may be written, and its method too;
+					// but no call reaches it, and it has one spelling, left out. A
+					// `never` written was refused where it is.
+					if self.noValueReaches(want.id, owner, args) &&
+						self.takesNoValue(implementation) &&
+						!self.refusedParam(implementation) {
+						val declared = block.methods.find((m) => m.sig.name.span == name.span)
+						if declared is .Some(written) then
+							self.warnNoValueReaches(implementation, name, written.writtenSpan())
+					}
 					methods.push(implementation)
 				}
 				.Some((_, .None)) => methods.push(want.id)
@@ -978,6 +1003,11 @@ extend Lowerer {
 					self.addDefault(owner, want.id)
 					methods.push(want.id)
 				}
+				// A method no value can reach needs no body: what stands for it
+				// panics, since only unchecked code makes such a value.
+				.None if self.noValueReaches(want.id, owner, args) => methods.push(
+					self.program.unreachableMethod(want.id),
+				)
 				.None => {
 					missing.push(self.text(wantName))
 					methods.push(want.id)
@@ -1255,6 +1285,9 @@ extend Lowerer {
 	/// `implementsWith`, with the interface's arguments as they are rather
 	/// than interned.
 	fn implementsArgs(ty: Ty, interfaceId: InterfaceId, wanted: &[Ty]): bool = {
+		if ty == NEVER then
+			return self.neverImplements(interfaceId, wanted)
+
 		// Plain data is its own clone, a `&T` among it, and a `&T` answers what
 		// `T` answers about itself.
 		if self.program.isClone(interfaceId) && self.program.clonesByCopy(ty) then
@@ -1303,6 +1336,141 @@ extend Lowerer {
 					return true
 		}
 		return false
+	}
+
+	/// Whether `never` implements the interface, with no implementation
+	/// written: where it has a method, each with no default is one no value
+	/// can reach once `Self` is `never`, and each decided type, which `never`
+	/// decides as `never`, meets its bound. An interface with no methods
+	/// promises something of its type's values, and `never` has none to
+	/// keep it. Its ordinary parameters are whoever names it's, and change
+	/// nothing.
+	fn neverImplements(interfaceId: InterfaceId, wanted: &[Ty]): bool = {
+		val def = &self.program.interfaces[interfaceId]
+		if def.methods.isEmpty() then
+			return false
+
+		for method in def.methods do
+			if !method.hasDefault && !self.takesItsSelf(method.id) then
+				return false
+
+		// What `never` decides, in the place of each decided type, which its
+		// bounds are read with.
+		var given: Vec<Ty> = Vec()
+		for (at, param) in def.generics.indexed() {
+			val asked = if at < wanted.len() then wanted[at] else NEVER
+			if !param.decided {
+				given.push(asked)
+				continue
+			}
+			val open = self.kind(asked) is .Assoc(base, ..) && base == NEVER
+			if asked != NEVER && !open then
+				return false
+
+			given.push(NEVER)
+		}
+		for param in def.generics {
+			if !param.decided then
+				continue
+
+			for bound in param.interfaces {
+				// A bound's arguments read with what `never` decides, which were
+				// made where the bound was; one that was not is not met.
+				var args: Vec<Ty> = Vec()
+				for arg in self.program.types.list(bound.args) {
+					val .Some(read) = self.program.types.trySubstFind(arg, given) else return false
+					args.push(read)
+				}
+				if !self.implementsArgs(NEVER, bound.interfaceId, args) then
+					return false
+			}
+		}
+		return true
+	}
+
+	/// Whether an interface's method needs a value of `Self` to be called: it
+	/// takes `self`, or a parameter that is a `Self` or a reference to one.
+	fn takesItsSelf(method: FnId): bool = {
+		val def = &self.program.fns[method]
+		if def.receiver is .Some(receiver) && receiver != .Static then
+			return true
+
+		for param in def.params {
+			var ty = param.ty
+			if self.kind(ty) is .Ref(inner, ..) then
+				ty = inner
+
+			if self.kind(ty) is .Param(param: p) && p.index == 0 then
+				return true
+		}
+		return false
+	}
+
+	/// Whether the interface's method `method`, implemented for `owner` with
+	/// the interface's arguments `args`, takes a parameter of a type with no
+	/// values: one no call can reach, which the implementation need not
+	/// write. Its own types decide it, not those it is later used with.
+	var fn noValueReaches(method: FnId, owner: TypeDef, args: TyList): bool = {
+		val def = self.program.fns[method].clone()
+		var all = Vec::of([self.ownSelfTy(owner)])
+		for t in self.program.types.list(args) do
+			all.push(t)
+
+		for k in all.len()..def.generics.len() {
+			val param = &def.generics[k]
+			all.push(
+				self.intern(.Param(TyParam(index: k as u32, name: param.name, copy: param.copy))),
+			)
+		}
+		val params: Vec<Ty> = [
+			for param in def.params do
+				yield self.program.types.subst(param.ty, all)
+		]
+		return params.any((ty) => self.hasNoValues(ty))
+	}
+
+	/// Whether an implementation's method, as written, takes a parameter of
+	/// a type with no values: one that matches its interface's.
+	fn takesNoValue(method: FnId): bool = self.program.fns[method].params.any(
+		(param) => self.hasNoValues(param.ty),
+	)
+
+	/// Whether a parameter of an implementation's method was refused where
+	/// it is written: a `never`, among others.
+	fn refusedParam(method: FnId): bool = self.program.fns[method].params.any(
+		(param) => self.hasError(param.ty),
+	)
+
+	/// The warning of an implementation's method no value can reach, written
+	/// anyway: an enum with no variants as a parameter's type. Its fix
+	/// removes what `declared` covers, the method.
+	var fn warnNoValueReaches(method: FnId, name: ast::Name, declared: Span) = {
+		val def = self.program.fns[method].clone()
+		var empty = String::of("its parameter's type")
+		for param in def.params do
+			if self.hasNoValues(param.ty) then
+				empty = self.tyName(param.ty)
+
+		val text = String::of(self.text(name.sym))
+		self.report(
+			Diagnostic::warning(
+				NO_VALUE_REACHES,
+				"`\(text)` is never called: \(empty) has no values",
+				name.span,
+				"no value can reach it",
+			).withNote(
+				"a method one of whose parameters has no values cannot be called, and an implementation leaves it out",
+			).withFix("remove it", [Edit::replace(declared, "")]),
+		)
+	}
+
+	/// Whether no value has type `ty`: `never`, an enum with no variants,
+	/// or a reference to either. What holds one is not read through.
+	fn hasNoValues(ty: Ty): bool = match self.kind(ty) {
+		.Never => true
+		.Enum(id, ..) => self.program.enums[id].variants.isEmpty()
+		.Ref(inner, ..) => self.hasNoValues(inner)
+		_ => false
 	}
 
 	/// Which of the interface's arguments asked of `ty` are whatever its
@@ -1596,7 +1764,8 @@ extend Lowerer {
 	/// The same, where the constraint's own type arguments name the item's
 	/// parameters: they are substituted with what those turned out to be.
 	var fn checkConstraintsIn(ty: Ty, param: &GenericParamDef, span: Span, solution: &[Ty]) = {
-		if self.isPoisoned(ty) then
+		// `never` implements what it can, and is checked as any type is.
+		if self.hasError(ty) then
 			return
 
 		var constraints: Vec<Constraint> = [for declared in param.interfaces {
@@ -1731,6 +1900,10 @@ extend Lowerer {
 		val unmet = self.unmetChain(ty, constraint)
 		val paramName = String::of(self.text(written))
 		val note = when {
+			// `never` implements what no value is needed to call, with nothing
+			// written.
+			ty == NEVER =>
+				"`never` implements an interface that has a method, each with no default taking `self` or a `Self`, with no implementation written; a static method or a constant with no default, or an interface with no methods, needs a value it has none of"
 			// A reference answers only what reads its value.
 			self.program.referred(ty).isSome() &&
 				!self.program.answeredThroughReferences(interfaceId) =>
@@ -1807,6 +1980,42 @@ extend Lowerer {
 		}
 	}
 
+	/// An implementation's parameters with the implicits of the interface's
+	/// method it left out put in their places, each unnamed, of the
+	/// interface's name and type, and where each of its own parameters went:
+	/// none where what it declares is not the interface's with some of its
+	/// implicits left out, which the signature's check says.
+	var fn implicitsLeftOut(
+		wanted: &FnDef,
+		got: &FnDef,
+		args: TyList,
+	): Option<(Vec<ParamDef>, Vec<u32>)> = {
+		var params: Vec<ParamDef> = Vec()
+		var moved: Vec<u32> = Vec()
+		var next = 0
+		for want in wanted.params {
+			val mine = got.params.get(next)
+			val declared = mine is .Some(p) && (!want.implicit || p.implicit && p.name == want.name)
+			if declared {
+				moved.push(params.len() as u32)
+				params.push(got.params[next].clone())
+				next += 1
+			} else if want.implicit then
+				params.push(ParamDef(
+					name: want.name,
+					nameSpan: got.nameSpan,
+					ty: self.substSelf(want.ty, args),
+					span: got.nameSpan,
+					default: .None,
+					implicit: true,
+					unnamed: true,
+				))
+			else
+				return .None
+		}
+		return if next == got.params.len() then (params, moved) else .None
+	}
+
 	/// An implementation's method against the interface's, with `Self` read
 	/// as the type: the same receiver, the same parameters and the same
 	/// result.
@@ -1817,10 +2026,16 @@ extend Lowerer {
 		interfaceArgs: TyList,
 		name: ast::Name,
 		typeParams: i64,
+		defaulted: &[(Symbol, Ty)],
 	) = {
+		// A parameter refused where it is written was reported there, and a
+		// type that is an error matches nothing.
+		if self.refusedParam(got) then
+			return
+
 		val selfTy = self.ownSelfTy(owner)
 		val wanted = self.program.fns[want].clone()
-		val gotDef = self.program.fns[got].clone()
+		var gotDef = self.program.fns[got].clone()
 		val .Some(interfaceId) = wanted.interfaceId else {
 			panic("an interface's method knows its interface")
 		}
@@ -1874,6 +2089,18 @@ extend Lowerer {
 				"a method has the type parameters its interface declares",
 			)
 			return
+		}
+		// An implicit the implementation does not use, it may leave out: it is
+		// given it as a parameter its body names by nothing, so that what calls
+		// it passes what the interface declares.
+		if gotDef.params.len() < wanted.params.len() &&
+			self.implicitsLeftOut(wanted, gotDef, args) is .Some((params, moved)) {
+			self.program.fns[got].params = params
+			self.program.fns[got].keeps = [
+				for kept in gotDef.keeps do
+					yield moved[kept as i64]
+			]
+			gotDef = self.program.fns[got].clone()
 		}
 		if wanted.params.len() != gotDef.params.len() {
 			self.signatureMismatch(
@@ -1946,7 +2173,26 @@ extend Lowerer {
 					name,
 					wanted.nameSpan,
 					label,
-					"a call through the interface fills the implicits it declares, by their names, so an implementation declares them as it does",
+					"a call through the interface fills the implicits it declares, by their names, so an implementation declares those it uses as the interface does, and leaves out the rest",
+				)
+				return
+			}
+			// A call through the interface is written as it says, a list in
+			// braces where its parameter is in the second list, whichever
+			// implementation it reaches.
+			if wanted.params[i].trailing != gotDef.params[i].trailing {
+				val param = String::of(self.text(gotDef.params[i].name))
+				val label: String =
+					if wanted.params[i].trailing then
+						"`\(param)` is in the first list, and the interface's in the second"
+					else "`\(param)` is in the second list, and the interface's in the first"
+				self.signatureMismatch(
+					method,
+					interfaceName,
+					name,
+					wanted.nameSpan,
+					label,
+					"a call through the interface is written as the interface says, its list in braces where it declares the parameter in its second list, so an implementation declares it there too",
 				)
 				return
 			}
@@ -1955,6 +2201,23 @@ extend Lowerer {
 				val expectedName = self.tyName(expected)
 				val actual = self.tyName(gotDef.params[i].ty)
 				val param = String::of(self.text(gotDef.params[i].name))
+				// A decided type left out took its default, which is likely not
+				// what the method was written for.
+				if defaulted.find((d) => d.1 == expected) is .Some((left, _)) {
+					val leftName = String::of(self.text(left))
+					val bare = actual.toStr()[1..actual.len() - 1]
+					self.report(
+						Diagnostic::error(
+							IMPL_METHODS,
+							"`\(method)` does not match `\(interfaceName)`",
+							name.span,
+							"`\(param)` is \(actual), and the interface declares \(expectedName)",
+						).withSecondary(wanted.nameSpan, "declared here")
+							.withNote("`\(leftName)` was left out where `\(interfaceName)` is named, so it is its default, \(expectedName)")
+							.withHelp("say what it is where `\(interfaceName)` is named: `\(leftName)` is `\(bare)`"),
+					)
+					return
+				}
 				self.signatureMismatch(
 					method,
 					interfaceName,

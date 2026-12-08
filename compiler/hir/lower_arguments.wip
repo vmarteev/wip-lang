@@ -10,14 +10,20 @@ import syntax::{
 	ARGUMENTS_SWAPPED,
 	ARGUMENT_NAMED_WITH_EQUALS,
 	ARGUMENT_TWICE,
+	BRACE_LITERAL,
 	Diagnostic,
 	Edit,
 	INVALID_DEFAULT,
 	MISMATCHED_TYPES,
 	NAME_SAID_TWICE,
+	BRACES_HOLD,
 	NO_IMPLICIT,
+	SECOND_PAIR,
 	Span,
 	Symbol,
+	TRAILING_EMPTY,
+	TRAILING_LITERAL,
+	TRAILING_NOT_TAKEN,
 	UNKNOWN_ARGUMENT_NAME
 }
 
@@ -31,6 +37,10 @@ struct Slot {
 	default: Option<DefaultValue>
 	/// An implicit parameter, filled where no argument gives it a value.
 	implicit: bool = false
+	/// The second list's, which the list in braces after a call is given.
+	trailing: bool = false
+	/// Whether its default is the empty list.
+	emptyDefault: bool = false
 }
 
 /// Where the arguments of one call went.
@@ -51,6 +61,9 @@ struct Matched {
 	/// Where each name an argument is given is written, and the slot it
 	/// names.
 	labels: Vec<(Span, i64)> = Vec()
+	/// A slot whose argument was refused for what it is, which is then
+	/// not reported as missing too.
+	refused: Option<i64> = .None
 }
 
 extend Matched {
@@ -61,12 +74,68 @@ extend Matched {
 		if self.unknown then
 			return missing
 
-		for i in 0..slots.len() do
-			if self.slots[i].isNone() && slots[i].default.isNone() && !slots[i].implicit then
+		for i in 0..slots.len() {
+			if self.slots[i].isNone() &&
+				slots[i].default.isNone() &&
+				!slots[i].implicit &&
+				self.refused != i {
 				missing.push(i)
+			}
+		}
 
 		return missing
 	}
+
+	/// Takes the argument `arg` from the slot it gives, refused for what it
+	/// is: what was said of it is said, so it is not checked again, and its
+	/// slot is not missing.
+	var fn refuse(arg: i64) = {
+		for (slot, given) in self.slots.indexed() {
+			if given != arg then
+				continue
+
+			self.slots[slot] = .None
+			self.refused = slot
+			return
+		}
+	}
+}
+
+/// What the braces after a call hold, by the type of the parameter they are
+/// given to: a list's elements, one lambda, or one value.
+enum Braced {
+	List
+	Function
+	One
+}
+
+/// A second pair of parentheses after a call, `pool.each(items)(check)`:
+/// the call it follows, the pair, its one argument if it has one and no
+/// name, and whether the function called claimed it.
+struct SecondPair {
+	call: Span
+	pair: Span
+	arg: Option<Span>
+	claimed: bool = false
+}
+
+/// The slot of the second list, among `slots`, which the list in braces
+/// after a call is given.
+fn trailingSlot(slots: &[Slot]): Option<i64> = {
+	for (i, s) in slots.indexed() do
+		if s.trailing then
+			return i
+
+	return .None
+}
+
+/// The name of the list in braces after a call, among its arguments' names.
+fn bracesName(names: &[Option<ast::Name>]): Option<ast::Name> = {
+	for name in names do
+		if name is .Some(n) && n.sym == Symbol::trailingList() then
+			return n
+
+	return .None
 }
 
 /// The slot of a name, among `slots`.
@@ -124,6 +193,22 @@ extend Lowerer {
 			}
 			var slot = 0
 			when {
+				// `column(gap: .Small) { … }`: the list in braces, given to the
+				// parameter of the function's second list.
+				name is .Some(n) && n.sym == Symbol::trailingList() => {
+					val .Some(found) = trailingSlot(slots) else {
+						if what == "field" then
+							self.structBraces(n.span, owner, args[i])
+						else
+							self.bracesNotTaken(n.span, owner)
+
+						matched.unmatched.push(i)
+						// What the list was meant for is not missing too.
+						matched.unknown = true
+						continue
+					}
+					slot = found
+				}
 				name is .Some(n) => {
 					val .Some(found) = slotNamed(slots, n.sym) else {
 						val text = self.text(n.sym)
@@ -189,6 +274,535 @@ extend Lowerer {
 			matched.slots[slot] = i
 		}
 		return matched
+	}
+
+	/// `pool.each(items)(check)`, the second pair meant for the parameter of
+	/// `callee`'s second list, which the call gives nothing (E0513): the
+	/// call claims the pair, so that neither the argument missing nor the
+	/// call of what the call answers is reported, and the error says where
+	/// the argument goes. A function that answers a function is called by
+	/// the pair, as any is.
+	var fn claimSecondPair(
+		callee: FnId,
+		slots: &[Slot],
+		matched: &Matched,
+		names: &[Option<ast::Name>],
+		call: Span,
+		owner: str,
+	): bool = {
+		val .Some(pair) = self.state.secondPair else return false
+		if pair.call != call || pair.claimed then
+			return false
+
+		val .Some(t) = trailingSlot(slots) else return false
+		if matched.slots[t].isSome() || bracesName(names).isSome() then
+			return false
+
+		if self.answersFunction(self.program.fns[callee].ret) then
+			return false
+
+		val param = String::of(self.text(slots[t].name))
+		var diagnostic = Diagnostic::error(
+			SECOND_PAIR,
+			"`\(param)` is given in braces after the call, or by its name in its parentheses",
+			pair.pair,
+			"a second pair of parentheses",
+		).withNote("`\(owner)` declares `\(param)` in its second list, which a call gives in braces after its parentheses; a list or a function made elsewhere is given in them by its name").withHelp("`\(owner)(...) { ... }`, or `\(owner)(..., \(param): ...)`")
+		if pair.arg is .Some(arg) {
+			val joined = if names.isEmpty() then "\(param): " else ", \(param): "
+			diagnostic = diagnostic.withFix(
+				"give it by its name, `\(param): ...`",
+				[
+					Edit::replace(Span::new(lo: call.hi - 1, hi: arg.lo), joined),
+					Edit::replace(Span::new(lo: arg.hi, hi: pair.pair.hi), ")"),
+				],
+			)
+		}
+		self.report(diagnostic)
+		self.state.secondPair = SecondPair(
+			call: pair.call,
+			pair: pair.pair,
+			arg: pair.arg,
+			claimed: true,
+		)
+		return true
+	}
+
+	/// What braces given to a parameter of type `ty` hold, by the type as
+	/// declared, an `Option` classed as what it holds: a list literal's
+	/// elements where a list literal may be one, one lambda where it is a
+	/// function, and one value for anything else, a type parameter among
+	/// them, whatever a call makes it.
+	fn bracedShape(ty: Ty): Braced = {
+		val held = match self.kind(ty) {
+			.Enum(args, ..) if self.isOption(ty) => self.program.types.list(args)[0]
+			_ => ty
+		}
+		return when {
+			self.listLiteralMayBe(held) => .List
+			self.answersFunction(held) => .Function
+			else => .One
+		}
+	}
+
+	/// The lambda `e` is, `own` or not, as written.
+	fn lambdaWritten(e: ast::ExprId): Option<ast::ExprId> = match self.ast.exprs[e].kind {
+		.Lambda(..) => e
+		.Unary(op: .Own, operand, ..) if self.ast.exprs[operand].kind is .Lambda(..) => operand
+		_ => .None
+	}
+
+	/// The arguments of a call as its parameters take them: where the
+	/// braces after it are given to a function, the lambda they hold, which
+	/// the parser read as a list of one where it stands on one line. Braces
+	/// that hold anything else there, and a lambda's head ending the
+	/// brace's line where the parameter is a list, are refused (E0514), and
+	/// the argument's place among `args` is answered with them.
+	var fn bracedArguments(
+		slots: &[Slot],
+		args: &[ast::ExprId],
+		names: &[Option<ast::Name>],
+	): (Vec<ast::ExprId>, Option<i64>) = {
+		var given: Vec<ast::ExprId> = [
+			for a in args do
+				yield a
+		]
+		val .Some(t) = trailingSlot(slots) else return (given, .None)
+		var at: Option<i64> = .None
+		for (i, name) in names.indexed() do
+			if name is .Some(n) && n.sym == Symbol::trailingList() then
+				at = i
+
+		val .Some(i) = at else return (given, .None)
+		val braces = args[i]
+		val param = String::of(self.text(slots[t].name))
+		val span = self.ast.exprs[braces].span
+		match self.bracedShape(slots[t].ty) {
+			.Function => {
+				if self.lambdaWritten(braces) is .Some(lambda) {
+					self.state.lambdasForBraces.add(lambda)
+					return (given, .None)
+				}
+
+				val .Array(elems) = self.ast.exprs[braces].kind else return (given, .None)
+				val one = if elems.len() == 1 then self.lambdaWritten(elems[0]) else .None
+				val .Some(lambda) = one else {
+					var diagnostic = Diagnostic::error(
+						BRACES_HOLD,
+						"`\(param)` is given one lambda in braces",
+						span,
+						if elems.isEmpty() then "nothing in them" else "not one lambda",
+					).withNote(
+						"the braces after a call that gives a function hold the lambda written there, its head on the brace's line: `{ (item) =>`; a function made elsewhere is given in the parentheses, by its name",
+					)
+					diagnostic = diagnostic.withHelp(
+						if slots[t].default.isSome() then
+							"give a named function as `\(param): name` in the parentheses, or leave the braces out for the default"
+						else "give a named function as `\(param): name` in the parentheses",
+					)
+					self.report(diagnostic)
+					return (given, i)
+				}
+				// `{ (held) => { … } }`: the lambda's own braces, a second
+				// spelling of the lambda in braces.
+				if self.ast.exprs[lambda].kind is .Lambda(body, ..) &&
+					self.ast.exprs[body].kind is .Block(..) {
+					val inner = self.ast.exprs[body].span
+					self.report(
+						Diagnostic::error(
+							BRACES_HOLD,
+							"a lambda in braces has no braces of its own",
+							inner,
+							"the lambda's own braces",
+						).withNote(
+							"the braces after the call are the lambda's body, after its head on the brace's line, so it is written one way",
+						).withFix("take its braces away", [
+							Edit::replace(Span::new(lo: inner.lo, hi: inner.lo + 1), ""),
+							Edit::replace(Span::new(lo: inner.hi - 1, hi: inner.hi), ""),
+						]),
+					)
+				}
+				self.state.lambdasForBraces.add(lambda)
+				given[i] = elems[0]
+				return (given, .None)
+			}
+			.List => {
+				val .Some(lambda) = self.lambdaWritten(braces) else return (given, .None)
+				if !self.ast.bracedLambdas.contains(lambda) then
+					return (given, .None)
+
+				self.report(
+					Diagnostic::error(
+						BRACES_HOLD,
+						"`\(param)` is given a list, and the braces hold a lambda",
+						span,
+						"a lambda's head ends the brace's line",
+					).withNote(
+						"a lambda's head that ends the line of the brace makes the braces its body, which they are where the parameter is a function",
+					).withHelp(
+						"write the lambda as an element, on the line after the `{`, with braces of its own where its body is several lines",
+					),
+				)
+				return (given, i)
+			}
+			.One => return self.oneValue(slots[t].name, slots[t].default.isSome(), given, i)
+		}
+	}
+
+	/// The one value braces given to a parameter of any other type hold:
+	/// `val` lines and then one element, a value; a lambda, as for a
+	/// function, where a call makes a type parameter one. A second element,
+	/// none, or one that yields, a `for`, an `if` without `else` or a block
+	/// with a `yield`, is refused (E0514).
+	var fn oneValue(
+		name: Symbol,
+		defaulted: bool,
+		args: Vec<ast::ExprId>,
+		i: i64,
+	): (Vec<ast::ExprId>, Option<i64>) = {
+		var given = args
+		val braces = given[i]
+		val param = String::of(self.text(name))
+		val span = self.ast.exprs[braces].span
+		if self.lambdaWritten(braces) is .Some(lambda) {
+			self.state.lambdasForBraces.add(lambda)
+			return (given, .None)
+		}
+		val .Array(elems) = self.ast.exprs[braces].kind else return (given, .None)
+		val why: Option<str> = when {
+			elems.isEmpty() => "nothing in them"
+			elems.len() > 1 => "more than one value"
+			self.ast.valLines.contains(elems[0]) && !self.valLinesGiveOne(elems[0]) =>
+				"not one value"
+			!self.ast.valLines.contains(elems[0]) && self.ast.yields(elems[0]) =>
+				"a statement that yields"
+			else => .None
+		}
+		if why is .Some(label) {
+			val help =
+				if elems.isEmpty() && defaulted then
+					"leave the braces out for the default, or give one value in them"
+				else "give one value, with `val` lines before it where it needs a name"
+			self.report(
+				Diagnostic::error(
+					BRACES_HOLD,
+					"`\(param)` takes one value in braces",
+					span,
+					label,
+				).withNote(
+					"the braces after a call that gives a parameter of this type hold one value: an expression, an `if` with an `else`, or a `match`, with `val` lines before it",
+				).withHelp(help),
+			)
+			return (given, i)
+		}
+		val element = elems[0]
+		if self.ast.valLines.contains(element) then
+			self.state.oneValues.add(element)
+		else if self.lambdaWritten(element) is .Some(lambda) {
+			self.state.lambdasForBraces.add(lambda)
+			// `{ (x) => { … } }`, the lambda's own braces.
+			if self.ast.exprs[lambda].kind is .Lambda(body, ..) &&
+				self.ast.exprs[body].kind is .Block(..) {
+				val inner = self.ast.exprs[body].span
+				self.report(
+					Diagnostic::error(
+						BRACES_HOLD,
+						"a lambda in braces has no braces of its own",
+						inner,
+						"the lambda's own braces",
+					).withNote(
+						"the braces after the call are the lambda's body, after its head on the brace's line, so it is written one way",
+					).withFix("take its braces away", [
+						Edit::replace(Span::new(lo: inner.lo, hi: inner.lo + 1), ""),
+						Edit::replace(Span::new(lo: inner.hi - 1, hi: inner.hi), ""),
+					]),
+				)
+			}
+		}
+
+		given[i] = element
+		return (given, .None)
+	}
+
+	/// Whether the block the parser made of `val` lines gives one value: its
+	/// `val`s, and then one value yielded.
+	fn valLinesGiveOne(block: ast::ExprId): bool = {
+		val .Block(written) = self.ast.exprs[block].kind else return false
+		var values = 0
+		for stmt in written.stmts {
+			match self.ast.stmts[stmt].kind {
+				.Let(..) => {}
+				.Yield(..) => values += 1
+				_ => return false
+			}
+		}
+		return values == 1 &&
+			self.ast.stmts[written.stmts[written.stmts.len() - 1]].kind is .Yield(..)
+	}
+
+	/// Whether `ty` is a function a call may call: a function type, or a
+	/// closure lent or owned.
+	fn answersFunction(ty: Ty): bool = match self.kind(ty) {
+		.Fn(..) => true
+		.Ref(inner, ..) | .Own(inner) => self.kind(inner) is .Fn(..)
+		_ => false
+	}
+
+	/// Whether the arguments a call misses are only the second list's, which
+	/// a second pair it claimed was meant for.
+	fn missesOnlyBraced(slots: &[Slot], matched: &Matched): bool =
+		matched.extra == 0 && matched.missing(slots).all((i) => slots[i].trailing)
+
+	/// Braces after a call of a function that declares no second list,
+	/// whose parameter they could be given to (E0507).
+	var fn bracesNotTaken(span: Span, owner: str) = self.report(
+		Diagnostic::error(
+			TRAILING_NOT_TAKEN,
+			"`\(owner)` takes no list in braces",
+			span,
+			"braces after the call",
+		).withNote(
+			"a function takes a list in braces after its call where it declares a second list, after the first: `fn column(gap: i64)(children: Vec<Node>)`",
+		),
+	)
+
+	/// A struct or a variant written with braces, `Size { width, height }`
+	/// (E0133), as the parser refuses one whose braces name its fields. The
+	/// braces, from the end of its name, become the call's parentheses where
+	/// each element is a name: `Size(width:, height:)`.
+	var fn structBraces(span: Span, owner: str, list: ast::ExprId) = {
+		val diagnostic = Diagnostic::error(
+			BRACE_LITERAL,
+			"a struct is built with a call",
+			span,
+			"written with braces",
+		).withNote(
+			"a struct is built as a variant is: its name, and its fields as a call's arguments, by position and then by name",
+		)
+		val .Array(elems) = self.ast.exprs[list].kind else return self.report(diagnostic)
+		if elems.items().any((e) => self.ast.exprs[e].kind !is .Name(..)) then
+			return self.report(diagnostic)
+
+		val names: Vec<String> = [
+			for e in elems do
+				if self.ast.exprs[e].kind is .Name(sym) then
+					yield "\(self.text(sym)):"
+		]
+		val call = "(\(names.join(", ")))"
+		self.report(diagnostic.withFix("write `\(owner)\(call)`", [Edit::replace(span, call)]))
+	}
+
+	/// Braces after a call of a value of a function type (E0507), whose type
+	/// has one list.
+	var fn bracesToValue(span: Span) = self.report(
+		Diagnostic::error(
+			TRAILING_NOT_TAKEN,
+			"a function value takes no list in braces",
+			span,
+			"braces after the call",
+		).withNote(
+			"a function type has one list of parameters, so a value of one is given its list in its parentheses",
+		),
+	)
+
+	/// Whether a default, as written, is the empty list: a list literal with
+	/// no elements, `[]` or `own []`, or `Vec()` where a `Vec` is expected,
+	/// a vector with every field its own default, which is an empty one.
+	fn emptyListWritten(value: ast::ExprId, ty: Ty): bool = match self.ast.exprs[value].kind {
+		.Array(elems) => elems.isEmpty()
+		.Unary(op: .Own, operand, ..) => self.emptyListWritten(operand, ty)
+		.Call(callee, args, rest: .None, ..) if args.isEmpty() &&
+			self.program.vecElement(ty).isSome() => match self.ast.exprs[callee].kind {
+			.Name(sym) => sym == Symbol::vecType()
+			.Path(segments, ..) => segments.len() == 1 && segments[0].sym == Symbol::vecType()
+			_ => false
+		}
+		_ => false
+	}
+
+	/// `row {}` where the second list's parameter's default is the empty list
+	/// (E0510): an empty row is written one way, `row()`, and the fix takes
+	/// the braces away.
+	var fn emptyBraces(slots: &[Slot], args: &[ast::ExprId], names: &[Option<ast::Name>]) = {
+		val .Some(t) = trailingSlot(slots) else return
+		if !slots[t].emptyDefault then
+			return
+
+		for (i, name) in names.indexed() {
+			val .Some(n) = name else continue
+			if n.sym != Symbol::trailingList() then
+				continue
+
+			val .Array(elems) = self.ast.exprs[args[i]].kind else return
+			if !elems.isEmpty() then
+				return
+
+			val bare = self.ast.bareBraces.contains(args[i])
+			val text = self.text(slots[t].name)
+			self.report(
+				Diagnostic::error(
+					TRAILING_EMPTY,
+					"empty braces say `\(text)`'s default again",
+					self.ast.exprs[args[i]].span,
+					"the empty list, as the default is",
+				).withNote(
+					"where the second list's parameter's default is the empty list, a call that gives it none leaves the braces out, so an empty one is written one way",
+				).withFix("leave the braces out", [
+					Edit::replace(n.span, if bare then "()" else ""),
+				]),
+			)
+			return
+		}
+	}
+
+	/// A list literal given in the parentheses to the parameter of the
+	/// second list (E0508), which takes it in braces after them. Where it is
+	/// the last argument written, the fix moves it there: from the end of
+	/// the argument before it, or its own start, through its `[`, the text
+	/// becomes `) {`, and its `]` through the call's `)` becomes `}`.
+	var fn trailingInParens(
+		slots: &[Slot],
+		matched: &Matched,
+		args: &[ast::ExprId],
+		names: &[Option<ast::Name>],
+		call: Span,
+	) = {
+		val .Some(t) = trailingSlot(slots) else return
+		val .Some(a) = matched.slots[t] else return
+		if bracesName(names).isSome() then
+			return
+
+		val value = self.ast.exprs[args[a]].span
+		if self.lambdaWritten(args[a]) is .Some(lambda) &&
+			self.bracedShape(slots[t].ty) is .Function {
+			self.lambdaInParens(slots[t].name, a, lambda, args, names, call)
+			return
+		}
+		if self.bracedShape(slots[t].ty) is .One {
+			self.valueInParens(slots[t].name, a, args, names, call)
+			return
+		}
+		if self.ast.exprs[args[a]].kind !is .Array(..) then
+			return
+
+		val name = if a < names.len() then names[a] else .None
+		val text = self.text(slots[t].name)
+		var diagnostic = Diagnostic::error(
+			TRAILING_LITERAL,
+			"`\(text)` is given its list in braces after the call",
+			match name {
+				.Some(n) => n.span.to(value)
+				.None => value
+			},
+			"a list literal in the parentheses",
+		).withNote(
+			"the second list's parameter takes a list literal one way, in braces after the call's parentheses; a list that is not a literal is given in them",
+		)
+		if a == args.len() - 1 {
+			val start = when {
+				a > 0 => self.ast.exprs[args[a - 1]].span.hi
+				name is .Some(n) => n.span.lo
+				else => value.lo
+			}
+			diagnostic = diagnostic.withFix("write it in braces after the call", [
+				Edit::replace(Span::new(lo: start, hi: value.lo + 1), ") {"),
+				Edit::replace(Span::new(lo: value.hi - 1, hi: call.hi), "}"),
+			])
+		}
+		self.report(diagnostic)
+	}
+
+	/// One value given in the parentheses to the parameter of the second
+	/// list, of a type that takes one value in braces (E0508), by name or by
+	/// its place: one value has one spelling, in the braces after the call,
+	/// whatever the expression, so it does not move when a name becomes a
+	/// call. Where it is the last argument written, the fix moves it there.
+	var fn valueInParens(
+		param: Symbol,
+		a: i64,
+		args: &[ast::ExprId],
+		names: &[Option<ast::Name>],
+		call: Span,
+	) = {
+		val value = self.ast.exprs[args[a]].span
+		val name = if a < names.len() then names[a] else .None
+		val text = self.text(param)
+		var diagnostic = Diagnostic::error(
+			TRAILING_LITERAL,
+			"`\(text)` is given its value in braces after the call",
+			match name {
+				.Some(n) => n.span.to(value)
+				.None => value
+			},
+			"a value in the parentheses",
+		).withNote(
+			"the second list's parameter of this type takes its one value one way, in braces after the call's parentheses, whatever the value is",
+		)
+		if a == args.len() - 1 {
+			val start = when {
+				a > 0 => self.ast.exprs[args[a - 1]].span.hi
+				name is .Some(n) => n.span.lo
+				else => value.lo
+			}
+			diagnostic = diagnostic.withFix("write it in braces after the call", [
+				Edit::replace(Span::new(lo: start, hi: value.lo), ") { "),
+				Edit::replace(Span::new(lo: value.hi, hi: call.hi), " }"),
+			])
+		}
+		self.report(diagnostic)
+	}
+
+	/// A lambda written in the parentheses for the parameter of the second
+	/// list, a function (E0508), which takes it in braces after them. Where
+	/// it is the last argument written, the fix moves it there: the text
+	/// from the argument before it to the lambda's start becomes `) {`, and
+	/// a block's braces become the call's, or ` }` closes one that is an
+	/// expression.
+	var fn lambdaInParens(
+		param: Symbol,
+		a: i64,
+		lambda: ast::ExprId,
+		args: &[ast::ExprId],
+		names: &[Option<ast::Name>],
+		call: Span,
+	) = {
+		self.state.lambdasForBraces.add(lambda)
+		val value = self.ast.exprs[args[a]].span
+		val name = if a < names.len() then names[a] else .None
+		val text = self.text(param)
+		var diagnostic = Diagnostic::error(
+			TRAILING_LITERAL,
+			"`\(text)` is given its lambda in braces after the call",
+			match name {
+				.Some(n) => n.span.to(value)
+				.None => value
+			},
+			"a lambda in the parentheses",
+		).withNote(
+			"the second list's parameter takes a lambda written at the call one way, in braces after the call's parentheses, its head on the brace's line; a function made elsewhere is given in them",
+		)
+		if a == args.len() - 1 {
+			val start = when {
+				a > 0 => self.ast.exprs[args[a - 1]].span.hi
+				name is .Some(n) => n.span.lo
+				else => value.lo
+			}
+			val .Lambda(body, ..) = self.ast.exprs[lambda].kind else return self.report(diagnostic)
+			val inner = self.ast.exprs[body].span
+			var edits: Vec<Edit> = [Edit::replace(Span::new(lo: start, hi: value.lo), ") { ")]
+			// The body's statements are the braces' lines after the head, so
+			// its `{` becomes a line break, which a lambda written on one line,
+			// `(x) => { log(x); x }`, needs and `wip fmt` takes away where
+			// there was one.
+			if self.ast.exprs[body].kind is .Block(..) {
+				edits.push(Edit::replace(Span::new(lo: inner.lo, hi: inner.lo + 1), "\n"))
+				edits.push(Edit::replace(Span::new(lo: inner.hi - 1, hi: call.hi), "}"))
+			} else
+				edits.push(Edit::replace(Span::new(lo: value.hi, hi: call.hi), " }"))
+
+			diagnostic = diagnostic.withFix("write it in braces after the call", edits.intoBuffer())
+		}
+		self.report(diagnostic)
 	}
 
 	/// A warning for a call whose arguments by position include two or more

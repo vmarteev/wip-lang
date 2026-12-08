@@ -662,6 +662,32 @@ fn main() = {
 }
 ```
 
+A path given the enum itself begins with the variant, `.Editing?.draft`,
+as a lambda's chain may, `(m) => lend m.Editing?.draft`:
+
+```wip,run
+struct Draft {
+    words: i64 = 0
+}
+
+enum Mode {
+    Browsing
+    Editing(draft: Draft)
+}
+
+fn bump(at: lend (m: &Mode) => Option<&i64>, mode: &var Mode): bool = {
+    val changed = at(mode, (n) => n += 1)
+    return changed
+}
+
+fn main() = {
+    var mode = Mode::Editing(draft: Draft())
+    assert(bump(.Editing?.draft.words, mode))
+    var browsing = Mode::Browsing
+    assert(!bump(.Editing?.draft.words, browsing))
+}
+```
+
 An index followed by `?` is a lookup, as in an expression: `.documents[id]?`
 reads the element by the container's `get`, and writes it through
 `x[k]` where `get` finds it, both with the value the path keeps, so the

@@ -476,8 +476,9 @@ quits, and `wait()` waits for the next. `number()` is what the system
 numbers one, which `libc::kill` sends to pass it on. `descriptor()` is
 ready while one waits, for an event queue. No handler runs at a moment
 of the system's choosing, so what a program does about a signal is
-ordinary code. Where the `Signals` ends, each is as it was; a program
-started meanwhile handles them as it would have. On Linux a signal is
+ordinary code. Where the `Signals` ends, each is as it was; two that
+catch one signal may end in either order, and it is put back where the
+last ends. A program started meanwhile handles them as it would have. On Linux a signal is
 held back in the thread that catches it and those it starts after, so a
 program catches what it wants as it begins:
 

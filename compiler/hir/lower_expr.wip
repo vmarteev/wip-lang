@@ -10,6 +10,7 @@ import syntax::{
 	CANNOT_INFER,
 	DROP_RULES,
 	Diagnostic,
+	EXPECTED,
 	Edit,
 	FN_VALUE_REF,
 	INTEGER_OUT_OF_RANGE,
@@ -86,6 +87,9 @@ extend Lowerer {
 		if self.maybeWhereAlwaysThere(id, hint) is .Some(refused) then
 			return refused
 
+		if self.variantToNoField(id, hint) is .Some(refused) then
+			return refused
+
 		// `.items[at].done` where a function that lends a place is expected:
 		// the lambda that lends it, which the parser built beside the chain.
 		if self.ast.paths.get(id) is .Some(lambda) && self.lendingExpected(hint) {
@@ -128,7 +132,8 @@ extend Lowerer {
 		return match expr.kind {
 			.Int(v) => self.numberOfInt(false, v, hint, span)
 			.Block(block) => {
-				val (checked, ty) = self.checkBlock(block, hint)
+				val yielded = self.state.oneValues.contains(id)
+				val (checked, ty) = self.blockOf(block, hint, false, yielded)
 				self.alloc(.Block(checked), ty, span)
 			}
 			.If(cond, thenBlock, elseBranch, ..) => self.ifExpr(
@@ -724,6 +729,15 @@ extend Lowerer {
 		if leftThePrelude(text) is .Some(help) then
 			return diagnostic.withHelp(help)
 
+		// An implicit of the interface's that this implementation left out.
+		if self.state.function is .Some(function) &&
+			self.program.fns[function].params.find((p) => p.unnamed && p.name == sym) is .Some(
+				left,
+			) {
+			return diagnostic.withHelp("declare it to use it: `implicit \(text): \(self.program.tyName(left.ty, self.interner))`").withNote(
+				"an implementation leaves out an implicit of its interface's that it does not use, and names it only where it declares it",
+			)
+		}
 		return match suggest(text, candidates) {
 			.Some(similar) => diagnostic.withFix(
 				"a name with a similar spelling exists: `\(similar)`",
@@ -738,7 +752,7 @@ extend Lowerer {
 		// An array's length is part of its type, known where it is written; a
 		// list whose `yield`s decide its length is a `Vec`.
 		for e in elems do
-			if yields(file, e) then
+			if file.yields(e) then
 				return self.builtList(elems, hint, true, span)
 
 		// `[a, if c { b }]`: an element that is no value.
@@ -1163,7 +1177,7 @@ extend Lowerer {
 		// `yield`s decide how long it is.
 		if file.exprs[operand].kind is .Array(elems) {
 			for e in elems do
-				if yields(file, e) then
+				if file.yields(e) then
 					return self.builtList(elems, hint, false, span)
 		}
 		if file.exprs[operand].kind is .ForElement(..) then
@@ -1183,6 +1197,9 @@ extend Lowerer {
 		}
 
 		if self.maybeWhereAlwaysThere(operand, hint) is .Some(refused) then
+			return refused
+
+		if self.variantToNoField(operand, hint) is .Some(refused) then
 			return refused
 
 		if hint is .Some(pair) && self.lendingHalves(pair).isSome() {
@@ -2589,6 +2606,36 @@ extend Lowerer {
 		return self.errorExpr(span)
 	}
 
+	/// `.Editing?` where a pair whose place may not be there is expected: a
+	/// path that begins with a variant goes on to a field of it, as one
+	/// through a variant after a field does.
+	var fn variantToNoField(id: ast::ExprId, hint: Option<Ty>): Option<ExprId> = {
+		val .Some(pair) = hint else return .None
+		val .Try(inner) = self.ast.exprs[id].kind else return .None
+		val .Path(leadingDot: true, segments, typeArgs: .None) = self.ast.exprs[inner].kind else {
+			return .None
+		}
+		if segments.len() != 1 || !self.partialPair(pair) then
+			return .None
+
+		val name = self.text(segments[0].sym)
+		if name.isEmpty() || !name.chars().next().unwrap().isUppercase() then
+			return .None
+
+		val span = self.ast.exprs[id].span
+		self.report(
+			Diagnostic::error(
+				EXPECTED,
+				"a path through a variant names the field of it that it goes on to",
+				segments[0].span,
+				"which field of it",
+			).withHelp("name the field after `?`: `.\(name)?.field`").withNote(
+				"a variant is not a place of its own: its fields are",
+			),
+		)
+		return self.errorExpr(span)
+	}
+
 	/// Whether no variant of an enum carries anything.
 	fn namesAlone(id: EnumId): bool = {
 		return self.program.enums[id].variants.all((v) => v.fields.isEmpty())
@@ -2625,28 +2672,34 @@ extend Lowerer {
 		if !named then
 			return .None
 
-		self.reportVariantUnder(enumId, base, name)
-		self.infer(base, .None)
+		val braced = self.ast.bracedLineDots.contains(field)
+		self.reportVariantUnder(enumId, base, name, braced)
+		// In braces, the line above was an element too, of the type expected.
+		self.infer(base, if braced then hint else .None)
 		return self.errorExpr(self.ast.exprs[id].span)
 	}
 
 	/// E0126: `.name`, a variant of the enum `enumId`, at the start of a
 	/// line under `base`, with the fix that writes the enum's name before it.
-	var fn reportVariantUnder(enumId: EnumId, base: ast::ExprId, name: ast::Name) = {
+	var fn reportVariantUnder(enumId: EnumId, base: ast::ExprId, name: ast::Name, braced: bool) = {
 		val enumName = String::of(self.text(self.program.enums[enumId].name))
 		val variant = String::of(self.text(name.sym))
 		val dot = Span::new(name.span.lo - 1, name.span.lo)
+		var diagnostic = Diagnostic::error(
+			VARIANT_UNDER_EXPRESSION,
+			"`.\(variant)` starts a line, so it is a member of the line above",
+			dot.to(name.span),
+			"a variant of `\(enumName)`, read as a member",
+		).withSecondary(self.ast.exprs[base].span, "the expression it continues").withNote(
+			"a `.` at the start of a line continues the expression above it, as it would on one line",
+		)
+		if braced then
+			diagnostic = diagnostic.withNote("in braces after a call, the line joined the element above it: variants are written on one line, `{ .\(variant), ... }`, or with their type")
+
 		self.report(
-			Diagnostic::error(
-				VARIANT_UNDER_EXPRESSION,
-				"`.\(variant)` starts a line, so it is a member of the line above",
-				dot.to(name.span),
-				"a variant of `\(enumName)`, read as a member",
-			).withSecondary(self.ast.exprs[base].span, "the expression it continues")
-				.withNote(
-					"a `.` at the start of a line continues the expression above it, as it would on one line",
-				)
-				.withFix("write the variant with its type", [Edit::replace(dot, "\(enumName)::")]),
+			diagnostic.withFix("write the variant with its type", [
+				Edit::replace(dot, "\(enumName)::"),
+			]),
 		)
 	}
 }

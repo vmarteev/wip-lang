@@ -601,3 +601,10 @@ fn giveUp(): never = panic("gave up")
 
 val n: i64 = if ready then 1 else giveUp()
 ```
+
+No variable, field or parameter is written `never` (E0347), since no
+value of it could be held. As a type argument it is any type with no
+values: an interface's method that takes one is left out of an
+implementation, and `never` implements the interfaces none of whose
+methods could be called without a value of it
+([page 8](08-interfaces.md#a-method-no-value-can-reach)).

@@ -117,10 +117,10 @@ fn main() = {
     var queue = io::EventQueue::new().unwrap()
     val waker = queue.waker(1).unwrap()
     val (answers, inbox) = future::channel<i64>()
-    val worker = Future::run(own () => {
+    val worker = Future::run { own () =>
         answers.send(6 * 7)
         waker.wake()
-    })
+    }
     var events: Vec<io::Event> = Vec()
     assert(queue.wait(.None, events).isOk()) // until the wake
     assert(events[0].token == 1)

@@ -2,6 +2,125 @@
 
 Each version published, newest first.
 
+## 0.24.0 - 2026-12-07
+
+**What a call is about, in braces after it:** the parameter a function
+declares in a second list is given in braces after the call's
+parentheses, and its type says what the braces hold, a list's elements,
+one lambda or one value.
+
+```wip
+column(gap: 8) {
+    text("Today")
+    val count = items.len()
+    text("\(count) items")
+    for item in items do
+        yield text(item.name)
+}
+names.lock() { (all) => all.push(name) }
+future::each(cells) { (cell) =>
+    cell *= 2
+}
+floating(attachTo: 7) { menu }
+```
+
+- **The second list,** `fn column(gap: i64 = 0)(children: Vec<Node>)`,
+  holds one parameter, of any type, which a call gives in braces after
+  its `)`, or after the function's name where nothing else is given,
+  `row { a, b }`; a function taken as a value is called with every
+  argument in its parentheses. An empty second list, two parameters, an
+  implicit, `...` and a C function's second list are refused (E0509), and
+  so is a second pair of parentheses after a call that gives the
+  parameter nothing, `column(gap: 8)(rows)`, with the fix that names it
+  in the first (E0513). An interface's method says it, and its
+  implementations declare the same. Signature help and hover show the
+  call as it is written.
+- **A list's elements,** for a `Vec`, an `own<[T]>`, an array or an
+  `Option` of one: a list literal's, one a line or `,` between two on
+  one, a `for`, an `if` and a block that yield among them. `{}` is the
+  empty list. A `val` line names a value for the lines below it, worked
+  out in its place; any other statement there is refused (E0506). Braces
+  in a condition followed by `.` on their line are refused, with the fix
+  that puts the call in parentheses (E0511).
+- **One lambda,** for a function, or an `Option` of one: its head ends the
+  brace's line, `{ (cell) =>`, and the rest of the braces is its body;
+  `{ (n) => n * 2 }` on one line. `return` and `?` leave the lambda. Its
+  own braces, a named function, empty braces and two lambdas are refused
+  (E0514); a named function is given in the parentheses.
+- **One value,** for anything else, a type parameter among them: `val`
+  lines, then one expression, an `if` with an `else` or a `match`; two
+  values, none, a `for` and an `if` without `else` are refused (E0514).
+  An `Option` takes it as its `.Some`.
+- **One spelling.** A list literal, a lambda or one value written in the
+  parentheses for the parameter is refused, with the fix that writes it
+  in the braces (E0508), so `wip fix` moves a program's calls.
+- **`wip fmt`** writes the braces on the call's line, a lambda or a value
+  on one line where it fits, and keeps a method's `()` before them,
+  `menu.add() { ... }`, which it dropped. Tree-sitter's grammar, Neovim's
+  and Zed's read every form.
+
+**The language**
+
+- **A function answering a known enum may be named by its variant:**
+  `.Settings` where a function answering `TimerAction` is expected is
+  `TimerAction::Settings`, and the lambda it replaces,
+  `(action) => .Settings(action:)`, is warned of (E0478). A path may begin
+  with a variant, `.Editing?.draft`, where a place of the enum itself is
+  expected.
+- **An implementation may leave out an implicit its body does not use;**
+  calls through the interface pass what they passed before, and a body
+  that names it is told to declare it.
+- **`@target` before an import or a type alias,** so two imports of one
+  name, each for its system, bind the system's module once. An unused
+  import's fix takes away its `@target` with it.
+- **A reference to a variable C owns borrows it,** as one to a local
+  borrows the local: a `&var` of the variable lent while the reference is
+  still used, or a write of it, is refused at the use after (E0436). It
+  was checked only within one call's arguments.
+- **A type an implementation decides may have a default,**
+  `interface Shows<type Action: Clone = never>`, which an implementation
+  that leaves it out decides; a constraint that leaves it out still asks
+  for any. A method written for another type, where it was left out, is
+  told it took the default.
+- **A method no value can reach is left out.** An implementation need not
+  write a method one of whose parameters, its types put in, is `never` or
+  an enum with no variants: `extend Still: Shows<never>` writes no
+  `perform`. One with an empty enum written is warned of (E0512), and
+  `wip fix` takes it away.
+- **What `never` implements:** an interface that has a method, each with
+  no default taking `self` or a `Self`, deciding `never` for its decided
+  types, with nothing written. Given where a bound has a static method
+  with no default, or is an interface with no methods, it is refused
+  (E0342); it was let through every bound, and the compiler panicked on
+  some.
+- **A `for` over a list of function values** binds each by copy; the
+  compiler panicked on it.
+- **A call through a `&dyn` matches its arguments as a direct call
+  does:** one that left a parameter to its default made the compiler
+  panic, and a named argument was checked against the parameter in its
+  place.
+- **A walk that lends each element cannot walk function values:**
+  `for (i, f) in fns.indexed()`, `forwards()` and `backwards()` called
+  garbage, since a reference to a function value would be read as a
+  closure. They are refused (E0450), and so is a call of their `next`;
+  `for f in fns` and `fns.copies()` walk them by copy.
+
+**The library**
+
+- **Scopes and parallel work take their lambda in braces:**
+  `Mutex.lock`, `future::each` and `map`, `Pool.each` and `map`, and
+  `Future::run`. **Breaking:** a lambda written in their parentheses is
+  refused, and `wip fix` moves it into the braces (E0508); a named
+  function is still given in the parentheses.
+- **On Windows, a rename to a name longer than 127 UTF-16 units,** or with
+  a character past U+00FF, no longer stops the program, as every whole
+  temporary path the compiler moves its builds to did.
+- **Two `Signals` of one signal may end in either order.** How many catch
+  each signal is counted for the whole process, and the last to end puts
+  it back as it was before the first. Ended out of order, a Mac left the
+  signal to end the program while the other still caught it, and Linux
+  let it through.
+
 ## 0.23.0 - 2026-12-06
 
 **Packages from git repositories:** `@depends` names a repository beside

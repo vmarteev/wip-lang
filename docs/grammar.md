@@ -172,14 +172,15 @@ on its line, in a place where line breaks are **significant**:
   condition of `if`, `while` and `match`, and in the head of `for`, up to
   the `{` that begins its body.
 - **Line breaks are significant** at the top level and directly inside
-  `{ }`: in blocks, match arms, struct and enum declarations and extern
-  blocks. The innermost bracket decides, so a block inside an
+  `{ }`: in blocks, match arms, struct and enum declarations, extern
+  blocks and the list in braces after a call. The innermost bracket decides, so a block inside an
   argument list is significant again.
 
 Where line breaks are significant:
 
-1. **They separate things.** Statements, match arms, fields, variants and
-   extern declarations are separated by a line break. Two of them on one
+1. **They separate things.** Statements, match arms, fields, variants,
+   extern declarations and the elements of a list in braces after a call
+   are separated by a line break. Two of them on one
    line need a `;` (statements) or `,` (everything else) between them
    (E0112).
 2. **They end a complete expression.** An expression does not continue
@@ -270,6 +271,8 @@ annArg      = ( IDENT "=" )? ( INT | STR | "true" | "false" | IDENT ) ;
                                            checker knows it *)
 importDecl  = "import" path ( "as" IDENT
                            | "::" "{" importItem ( lsep importItem )* lsep? "}" )? ;
+                                        (* an import, and a `typeDecl`, take
+                                           `@target` alone of the annotations *)
 importItem  = ( IDENT | "self" ) ( "as" IDENT )? ;
                                         (* "self" names the module *)
 path        = IDENT ( "::" IDENT )* ;
@@ -353,8 +356,19 @@ method      = annotation* visibility? ( "var" | "move" | "static" | "lend" )? fn
                                             `lend` both ways *)
 
 fnDecl      = fnSig "=" expr ;
-fnSig       = "fn" IDENT generics? "(" params? ")" ( ":" type ( "as" IDENT )? lendsFrom? )? keeps?
+fnSig       = "fn" IDENT generics? "(" params? ")" secondList? ( ":" type ( "as" IDENT )? lendsFrom? )? keeps?
               "empties"? assertExpr* ;
+                                         (* `secondList`: the one parameter
+                                            a call gives in braces after its
+                                            parentheses, `fn column(gap: i64)
+                                            (children: Vec<Node>)`; of any
+                                            type, which says what the
+                                            braces hold; no
+                                            implicit, no `...`, and none in a
+                                            C function. Its place among the
+                                            parameters is before the
+                                            implicits; a function type has
+                                            one list *)
                                          (* `empties`: a call leaves the
                                             receiver, a `var fn`'s, holding no
                                             view; a word here alone *)
@@ -396,6 +410,7 @@ constraint  = path typeArgs? ;           (* `copy`, or an interface with the
                                             module's by its path,
                                             `shapes::Area` *)
 params      = param ( "," param )* ","? ;
+secondList  = "(" param ","? ")" ;
 param       = "implicit"? ( IDENT | "_" ) ":" type ( "=" expr )? ;
                                           (* a default: a constant;
                                              `_`: not used; `implicit`:
@@ -552,8 +567,11 @@ unary       = ( "-" | "!" | "&" | "move" | "own" ) unary
                the parser refuses it, with the fix that takes it away *)
             (* `own` before a lambda makes an owned closure, which holds what
                it captured on the heap *)
-postfix     = primary ( "." fieldName typeArgs? | "." INT | "(" args? ")" | "[" index "]" | "?" )* ;
+postfix     = primary ( "." fieldName typeArgs? | "." INT | "(" args? ")" braces? | "[" index "]" | "?" )* ;
             (* `pair.0` is a tuple's element *)
+            (* braces after `)`, on its line and not at a condition's top
+               level (R1), give the parameter of the function's second
+               list its list *)
             (* `expr?` is the value, or an early return of the other variant
                of an `Option` or a `Result`; `x[k]?`, an index straight
                before it, is `x.get(k)?`, the element where the key finds
@@ -571,8 +589,11 @@ index       = expr | ".." expr? | expr ".." | "..=" expr ;
                                            the `at` of `Index` *)
 primary     = lambda
             | INT | FLOAT | STRING | CHAR | BYTE | INTERP | "true" | "false"
-            | pathExpr
-            | IDENT
+            | pathExpr braces?
+            | IDENT braces?              (* `row { … }`: a call with no
+                                            arguments but its braces, on
+                                            the name's line and not at a
+                                            condition's top level *)
             | "self"                     (* a method's receiver *)
             | arrayLit
             | block
@@ -622,8 +643,9 @@ jump        = "return" expr? | "become" expr | "break" IDENT? | "continue" IDENT
                                             loop *)
 
 pathExpr    = "." fieldName | exprPath ; (* "." names a variant of the type
-                                           expected, or called, one of its
-                                           functions; a longer path names a
+                                           expected, or of the type a
+                                           function expected answers, or
+                                           called, one of its functions; a longer path names a
                                            module. A keyword after "." is a
                                            field's name: no variant is
                                            named by one *)
@@ -633,7 +655,8 @@ pathExpr    = "." fieldName | exprPath ; (* "." names a variant of the type
                place may not be there is expected, `lend (s: &S) =>
                Option<&T>`, it may hold postfix `?` after a step that is an
                `Option`, and a variant's name and `?` before the field of it
-               it goes on to: `.palette?.chosen`, `.mode.Editing?.draft`;
+               it goes on to: `.palette?.chosen`, `.mode.Editing?.draft`,
+               and given the enum, `.Editing?.draft`;
                `[k]?` is a lookup, read by the container's `get` and written
                through `x[k]` where it finds the element: `.documents[id]?` *)
 exprPath    = IDENT typeArgs? ( "::" IDENT typeArgs? )* ;
@@ -643,6 +666,23 @@ exprPath    = IDENT typeArgs? ( "::" IDENT typeArgs? )* ;
                Keymap::readFor<A>(...) *)
 
 arrayLit    = "[" ( element ( ";" expr | ( "," element )* ","? ) )? "]" ;
+braces      = "{" NL* ( braceLine ( lsep braceLine )* lsep? )? "}"
+            | "{" "own"? "(" ( lambdaParam ( "," lambdaParam )* ","? )? ")" ( ":" type )? "=>" NL stmt* "}" ;
+braceLine   = element | "val" IDENT ( ":" type )? "=" expr ;
+                            (* a list after a call, its elements an arrayLit's,
+                               one a line or `,` between two on one (R4); a
+                               `val` names a value for the lines below it,
+                               worked out in its place, and an element
+                               follows it; any other statement among them is
+                               refused (E0506) *)
+                            (* the second form, a lambda whose head ends the
+                               brace's line, a comment allowed after it, and
+                               whose body is the rest of the braces, a
+                               block's statements; read by the line, with no
+                               types. Given to a function, or an `Option` of
+                               one; on one line, `{ (x) => e }` is a list of
+                               one lambda, which a function takes as the
+                               lambda *)
 element     = expr | forElement ;
 forElement  = "for" pattern "in" expr loopBody ;
                             (* an element that yields — a `for`, or an `if`,
@@ -775,6 +815,14 @@ with `IDENT :` only where a labelled loop does, so `IDENT {` followed by
 and followed by `IDENT :` and anything else is refused as a struct written
 with braces (E0133).
 
+The same `{` after a call, or after a name, is not the list in braces it
+would be elsewhere: the call is put in parentheses there, `if (row { a
+}).isEmpty() {`, and inside a condition's parentheses, brackets or a
+call's arguments the braces are taken as anywhere, `if isEmpty(row { a
+}) {`. Braces that begin the block and are followed on their line by `.`,
+`if row { a }.isEmpty() {`, are refused (E0511), with a fix that puts the
+call in parentheses.
+
 ### R2 — `&` is positional
 
 Prefix `&` borrows; infix `&` is bitwise and. `&&` in borrow position is
@@ -787,9 +835,12 @@ a prefix operator.
 
 ### R4 — Separators in brace lists
 
-Match arms, fields, variants and struct-literal fields are separated by line
-breaks, or by `,` when two share a line. A missing `,` between two arms on
-one line is E0104.
+Match arms, fields, variants, struct-literal fields and the elements of a
+list in braces after a call are separated by line breaks, or by `,` when
+two share a line. A missing `,` between two arms on one line is E0104.
+Inside the braces after a call a line that begins with `-` is an element
+of its own, as at the top level, and E0113 does not apply; a line that
+begins with `.` continues the element above it.
 
 ### R5 — Trailing separators
 
@@ -874,6 +925,9 @@ Each has its own diagnostic rather than a generic "unexpected token"
 - `var` before a name in a pattern after `var` (E0136), with a fix that
   takes it out; `var` before anything but a name (E0101).
 - The R4 diagnostic (E0104), and a struct written with braces (E0133).
+- A statement among the elements of a list in braces after a call but a
+  `val`, and a `val` with no element after it (E0506), and braces after a call in a condition, followed on their line
+  by `.` (E0511), with a fix that puts the call in parentheses.
 - A program nested more than 10,000 levels deep (E0137): each expression,
   `else if`, type and pattern inside another is a level, and so is each
   call, field, index or operator of a chain. It is said once, where the

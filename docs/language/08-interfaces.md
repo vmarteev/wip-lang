@@ -48,7 +48,10 @@ each is as visible as the interface, so none of them says `pub`. An
 
 Each method is declared as the interface declares it, with `Self` read as
 the type: the same receiver, parameters and result, and the same type
-parameters, asking no more of them. A call through the interface checks
+parameters, asking no more of them. An implicit parameter the interface's
+method declares may be left out where the implementation does not use it,
+and is then not in its scope
+([page 3](03-functions.md#implicit-parameters)). A call through the interface checks
 only what the interface asks, so an implementation's `fn show<T: Ord>`,
 where the interface's is `fn show<T>`, is refused (E0341):
 
@@ -248,8 +251,15 @@ fn main() = {
 
 - **A constraint may leave it out.** `S: Shelf` asks for a shelf of
   anything; `S: Shelf<i64>` pins what it holds, positionally. So decided
-  types come after the ones a constraint names, and have no default
-  (E0365).
+  types come after the ones a constraint names (E0365).
+- **It may have a default,** which an implementation that leaves it out
+  decides: `interface Shows<type Action: Clone = never>`, and `extend
+  Still: Shows` decides `never`. A constraint that leaves it out still
+  asks for any, so `S: Shows` is any `Shows`, and the default is checked
+  against the header's bound where the interface is declared. Its default
+  may name `Self` and the parameters before it, as an ordinary
+  parameter's may. A method written for another type than the default,
+  where the type was left out, is told that it took the default (E0341).
 - **It is read as `S::Book`,** wherever a type is written, by the name the
   interface gives it; a concrete type's is what its implementation says:
   `Range::Book` is `i64`, and `Chars::Item` is `char`. Where two interfaces
@@ -350,6 +360,108 @@ iterator it was made from: `it.map(f)` is a `Mapped<I, U>`, with `f`
 taking an `I::Item`. `IntoIterator<type Iter: Iterator>` says that what it
 answers is an iterator, so a type that answers something else is refused
 where it says so.
+
+### A method no value can reach
+
+A method one of whose parameters has no values, once an implementation's
+types are put in, cannot be called, and the implementation leaves it out.
+A type with no values is `never`, or an enum with no variants, or a
+reference to either. A view of nothing to do decides its actions `never`,
+which the interface makes the default, and writes no `perform`:
+
+```wip,run
+interface Shows<type Action: Clone = never> {
+    fn show(): str
+    var fn perform(action: Action)
+}
+
+struct Still
+
+extend Still: Shows {
+    fn show(): str = "still"
+}
+
+fn shown<S: Shows>(s: &S): str = s.show()
+
+fn main() = {
+    assert(shown(Still()) == "still")
+}
+```
+
+A view with actions names them, and a `perform` written for them where
+they were left out is told that they took the default:
+
+```wip,error=E0341
+interface Shows<type Action: Clone = never> {
+    fn show(): str
+    var fn perform(action: Action)
+}
+
+enum TimerAction {
+    Start
+}
+
+struct Timer
+
+// `Action` is `never` here: `Shows<TimerAction>` was meant.
+extend Timer: Shows {
+    fn show(): str = "timer"
+    var fn perform(action: TimerAction) = {}
+}
+
+fn main() = {}
+```
+
+- **A method that can be reached is still asked for,** so one with actions
+  that leaves out `perform` is refused (E0341). What is reachable is
+  decided by the implementation's own types: `extend Wrapper<A: Clone>:
+  Shows<A>` writes `perform`, since an `A` may have values, though one of
+  its uses is `Wrapper<never>`.
+- **Left out, it is still the interface's.** A call through a constraint
+  reaches what the compiler gives in its place, which panics, since only
+  unchecked code makes a value of a type that has none.
+- **Written, a `never` is refused** (E0347), as a parameter of `never` is
+  anywhere, and so is an alias of it. A method that takes an enum with no
+  variants is warned of (E0512), and `wip fix` takes it away, so the
+  method has one spelling, left out.
+
+**`never` implements an interface with no implementation written** where
+the interface has a method, and each of its methods with no default takes
+`self` or a `Self`: none can be called without a value of it, and it has
+none. It decides `never` for each decided type, which must meet its bound
+by the same rule; the interface's ordinary parameters may be anything. So
+generic code may be given `never`, and is checked and compiled for it,
+where it is never run:
+
+```wip
+interface Seq<type Item> {
+    var fn next(): Option<Item>
+}
+
+fn first<T: Seq>(t: &var T): Option<T::Item> = t.next()
+
+pub fn neverRuns(n: &var never) = {
+    first<never>(n)
+    assert(n.clone() == n)
+}
+```
+
+An interface with a static method or a constant that has no default needs
+a value of the type to answer, and one with no methods promises something
+of the type's values, so `never` implements neither (E0342). A static
+method or a constant with a default is met by its default:
+
+```wip,error=E0342
+interface Made {
+    static fn made(): Self
+}
+
+fn make<T: Made>(): T = T::made()
+
+fn main() = {
+    make<never>()
+}
+```
 
 ## `@derive`
 

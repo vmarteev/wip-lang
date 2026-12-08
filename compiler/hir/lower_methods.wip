@@ -885,59 +885,76 @@ extend Lowerer {
 		self.ensureParamDefaults(method)
 		val params = self.program.fns[method].params.clone()
 		var hirArgs = Vec::of([lent])
-		var checked: Vec<ExprId> = [
-			// Checked as any call's arguments are: a place is lent where a
-			// parameter takes a reference.
-			for (i, arg) in args.indexed() {
-				if i + 1 >= params.len() {
-					yield self.inferArgument(arg, .None)
-					continue
-				}
-				val param = params[i + 1].ty
-				yield self.checkArgument(arg, param, self.kind(param) is .Ref(..), .None)
-			},
+		val slots: Vec<Slot> = [
+			for i in 1..params.len() do
+				yield Slot(
+					name: params[i].name,
+					ty: params[i].ty,
+					span: params[i].span,
+					default: params[i].default.clone(),
+					implicit: params[i].implicit,
+					trailing: params[i].trailing,
+					emptyDefault: params[i].emptyDefault,
+				)
 		]
-		// The implicits the arguments leave out, filled where the call is, as
-		// a call to the method itself fills them.
+		// Matched to the parameters as a call of the method itself is: by
+		// name or by place, the list in braces to the second list's, and
+		// what is left out its default or its implicit.
+		val names = item.argNames()
 		val nameText = String::of(self.text(name.sym))
-		var filled = args.len() + 1
-		while filled < params.len() && params[filled].implicit {
-			val slot = Slot(
-				name: params[filled].name,
-				ty: params[filled].ty,
-				span: params[filled].span,
-				default: .None,
-				implicit: true,
-			)
-			checked.push(
-				self.implicitArgument(slot, &nameText, item.span, item.place.unwrapOr(item.span)),
-			)
-			filled += 1
-		}
-		if filled != params.len() {
-			val slots: Vec<Slot> = [
-				for i in 1..params.len() do
-					yield Slot(
-						name: params[i].name,
-						ty: params[i].ty,
-						span: params[i].span,
-						default: params[i].default.clone(),
-						implicit: params[i].implicit,
-					)
-			]
-			val names = item.argNames()
-			val matched = self.matchArguments(slots, args, names, "parameter", &nameText)
-			for slot in matched.named do
-				self.state.body.namedArguments.push((method, (slot + 1) as u32))
+		val (given, refused) = self.bracedArguments(slots, args, names)
+		val args = &given
+		var matched = self.matchArguments(slots, args, names, "parameter", &nameText)
+		if refused is .Some(arg) then
+			matched.refuse(arg)
 
-			for (span, slot) in matched.labels do
-				self.program.names.push((span, .Param(id: method, index: (slot + 1) as u32)))
+		self.trailingInParens(slots, matched, args, names, item.span)
+		self.emptyBraces(slots, args, names)
+		val claimed = self.claimSecondPair(method, slots, matched, names, item.span, &nameText)
+		for slot in matched.named do
+			self.state.body.namedArguments.push((method, (slot + 1) as u32))
 
-			val sigSpan = self.program.fns[method].span
+		for (span, slot) in matched.labels do
+			self.program.names.push((span, .Param(id: method, index: (slot + 1) as u32)))
+
+		val sigSpan = self.program.fns[method].span
+		if !(claimed && self.missesOnlyBraced(slots, matched)) then
 			self.reportArgumentCount(&nameText, slots, matched, names, sigSpan, item.span)
+
+		// Checked as any call's arguments are: a place is lent where a
+		// parameter takes a reference; one refused for what the braces hold
+		// is not checked again.
+		var checked: Vec<Option<ExprId>> = [
+			for _ in 0..args.len() do
+				yield .None
+		]
+		for (slot, arg) in matched.slots.indexed() {
+			val .Some(a) = arg else continue
+			checked[a] = if refused == a then self.errorExpr(self.ast.exprs[args[a]].span) else {
+				val param = slots[slot].ty
+				val context: Option<(Span, str)> = (slots[slot].span, "parameter declared here")
+				self.checkArgument(args[a], param, self.kind(param) is .Ref(..), context)
+			}
 		}
-		for c in checked do
-			hirArgs.push(c)
+		for arg in matched.unmatched do
+			self.inferArgument(args[arg], .None)
+
+		val (values, written) = self.arrangeArguments(
+			slots,
+			matched,
+			checked,
+			item.span,
+			item.place.unwrapOr(item.span),
+			&nameText,
+		)
+		hirArgs.append(values)
+		// The receiver is evaluated first, before the arguments.
+		var order: Vec<u32> = Vec()
+		if !written.isEmpty() {
+			order.push(0)
+			for i in written do
+				order.push(i + 1)
+		}
 
 		val ret = self.program.fns[method].ret
 		// The receiver is a pointer to a value whose type is not known here.
@@ -948,7 +965,7 @@ extend Lowerer {
 		val list = self.program.types.internList(paramTys)
 		val fnTy = self.intern(.Fn(params: list, ret:))
 		return self.alloc(
-			.DynCall(interfaceId:, index: index as u32, fnTy:, args: hirArgs, order: Vec()),
+			.DynCall(interfaceId:, index: index as u32, fnTy:, args: hirArgs, order:),
 			ret,
 			item.span,
 		)

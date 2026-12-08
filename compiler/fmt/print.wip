@@ -339,7 +339,7 @@ extend Printer {
 	}
 
 	var fn item(item: &Item): Doc = match item {
-		.Import(decl) => self.importDecl(decl)
+		.Import(decl) => concat([self.annotations(decl.annotations), self.importDecl(decl)])
 		.Val(decl) => self.valDecl(decl)
 		.Assert(decl) => concat([self.annotations(decl.annotations), self.expr(decl.assertion)])
 		.Struct(decl) => self.structDecl(decl, false)
@@ -349,6 +349,7 @@ extend Printer {
 		.Extend(block) => self.extendBlock(block)
 		.Interface(decl) => self.interfaceDecl(decl)
 		.Type(alias) => concat([
+			self.annotations(alias.annotations),
 			text("\(seenWord(alias.isPub, alias.isPackage))type \(self.sym(alias.name.sym))\(self.generics(alias.generics)) = "),
 			self.ty(alias.ty),
 		])
@@ -601,7 +602,12 @@ extend Printer {
 		// `...` where it is written: last, or before what is refused after it,
 		// which the formatter does not move.
 		var dotsLast = sig.variadic.isSome()
+		// The second list's parameter, which the tree keeps among the others
+		// before the implicits, is written after the first list.
 		for p in sig.params {
+			if p.isTrailing then
+				continue
+
 			if sig.variadic is .Some(dots) && dotsLast && p.span.lo > dots.hi {
 				params.push(text("..."))
 				dotsLast = false
@@ -616,6 +622,16 @@ extend Printer {
 			text("\(seenWord(isPub, isPackage))\(keyword) \(self.sym(sig.name.sym))\(self.generics(sig.generics))"),
 			self.listEnding("(", params, ")", !dotsLast),
 		])
+		// It holds one parameter, and breaks only where a comment stands
+		// before it: otherwise the first list breaks to make room for it,
+		// `)(children: Vec<Node>): Node` on the line of the first's `)`.
+		if sig.params.find((p) => p.isTrailing) is .Some(given) {
+			val lead = self.leading(given.span.lo)
+			if forcesBreak(lead) then
+				parts.push(self.listEnding("(", [concat([lead, self.field(given)])], ")", true))
+			else
+				parts.push(concat([text("("), self.field(given), text(")")]))
+		}
 		if sig.ret is .Some(ret) {
 			parts.push(text(": "))
 			parts.push(self.ty(ret))
@@ -941,6 +957,12 @@ extend Printer {
 				return group(concat([text("{"), indent(concat([.Line, e])), .Line, text("}")]))
 			}
 		}
+		return concat([text("{"), indent(self.blockLines(b, close)), .Hard, text("}")])
+	}
+
+	/// A block's statements, each on a line of its own, and the comments
+	/// before its `}`, at `close`.
+	var fn blockLines(b: &Block, close: u32): Doc = {
 		var inner: Vec<Doc> = Vec()
 		var prev: Option<u32> = .None
 		for (i, stmt) in b.stmts.indexed() {
@@ -961,7 +983,7 @@ extend Printer {
 			prev = span.hi
 		}
 		inner.push(self.trailing(close))
-		return concat([text("{"), indent(concat(inner)), .Hard, text("}")])
+		return concat(inner)
 	}
 
 	/// Whether a comment comes before `end` that has not been written.
@@ -1784,7 +1806,11 @@ extend Printer {
 					return chained
 
 				val calleeDoc = self.expr(callee)
-				self.callRest(e.span, calleeDoc, args, names, rest)
+				// Only a function's name or path is called by braces alone,
+				// `row { … }`.
+				val keepsParens =
+					self.ast.exprs[callee].kind !is .Name(..) | .Path(leadingDot: false, ..)
+				self.callRest(e.span, calleeDoc, keepsParens, args, names, rest)
 			}
 			.Index(base, index) => concat([self.expr(base), text("["), self.expr(index), text("]")])
 			.SubSlice(base, lo, hi, inclusive) => {
@@ -1829,14 +1855,34 @@ extend Printer {
 	}
 
 	/// A call's arguments, after what is called: `calleeDoc` is the
-	/// callee as written, or a chain's `.name`.
+	/// callee as written, or a chain's `.name`; `keepsParens` says it is not
+	/// a function's name or path, and keeps its parentheses before braces: a
+	/// method, `menu.add() { … }`, or a call's answer, `make()() { … }`.
 	var fn callRest(
 		span: Span,
 		calleeDoc: Doc,
+		keepsParens: bool,
 		args: &[ExprId],
 		names: &[Option<Name>],
 		rest: Option<ExprId>,
 	): Doc = {
+		// `row { … }`: the list in braces after the call, given to the
+		// parameter of its function's second list, after the call's
+		// parentheses where it has other arguments, and alone after its name
+		// where it has none.
+		if names.last() is .Some(.Some(last)) && last.sym == Symbol::trailingList() {
+			val n = args.len() - 1
+			val list = args[n]
+			// A method is not named without a call: `menu.add() { … }`.
+			if n == 0 && rest.isNone() {
+				val braces = self.braces(list)
+				return concat([calleeDoc, text(if keepsParens then "() " else " "), braces])
+			}
+			val before = Span::new(lo: span.lo, hi: self.ast.exprs[list].span.lo)
+			val call = self.callRest(before, calleeDoc, keepsParens, args[0..n], names[0..n], rest)
+			val braces = self.braces(list)
+			return concat([call, text(" "), braces])
+		}
 		// The last argument hugs the parentheses where it is a
 		// literal of several parts or a lambda, and the others are
 		// short: `push(Entry {` … `})`, as Prettier writes it.
@@ -1879,6 +1925,67 @@ extend Printer {
 			}
 		}
 		return self.listedArgs(calleeDoc, args, names, rest)
+	}
+
+	/// A list in braces after a call: on one line where it fits, `{ a, b }`,
+	/// and otherwise one element a line with no comma, as a declaration's
+	/// fields are.
+	var fn braces(list: ExprId): Doc = {
+		if self.bracedLambda(list) is .Some((lambda, owned)) then
+			return self.lambdaInBraces(lambda, owned)
+
+		val .Array(elems) = self.ast.exprs[list].kind else return self.expr(list)
+		val close = self.ast.exprs[list].span.hi - 1
+		if elems.isEmpty() && !self.commentBefore(close) then
+			return text("{}")
+
+		// From the first `val` line on, the lines of the block the parser
+		// made of them, as they were written: a list with one is broken.
+		var docs: Vec<Doc> = Vec()
+		var lines = false
+		for el in elems {
+			val .Block(block) = self.ast.exprs[el].kind else {
+				docs.push(concat([self.leading(self.ast.exprs[el].span.lo), self.expr(el)]))
+				continue
+			}
+			if !self.ast.valLines.contains(el) {
+				docs.push(concat([self.leading(self.ast.exprs[el].span.lo), self.expr(el)]))
+				continue
+			}
+			lines = true
+			for stmt in block.stmts {
+				val lead = self.leading(self.ast.stmts[stmt].span.lo)
+				docs.push(
+					match self.ast.valLineElements.get(stmt) {
+						.Some(written) => concat([lead, self.expr(written)])
+						.None => concat([lead, self.stmt(stmt)])
+					},
+				)
+			}
+		}
+		val inside = self.trailing(close)
+		if lines then
+			return concat([
+				text("{"),
+				indent(concat([.Hard, join(docs, .Hard), inside])),
+				.Hard,
+				text("}"),
+			])
+
+		return group(
+			concat([
+				text("{"),
+				indent(
+					concat([
+						.Line,
+						join(docs, concat([ifBreak(text(""), text(",")), .Line])),
+						inside,
+					]),
+				),
+				.Line,
+				text("}"),
+			]),
+		)
 	}
 
 	/// A call's arguments as a list: on one line where they fit, and one to
@@ -1964,7 +2071,7 @@ extend Printer {
 			fields.clear()
 			val callSpan = self.ast.exprs[call].span
 			val .Call(args, names, rest, ..) = self.ast.exprs[call].kind else panic("a call")
-			val segment = self.callRest(callSpan, named, args, names, rest)
+			val segment = self.callRest(callSpan, named, true, args, names, rest)
 			if written == 0 {
 				first.push(text("."))
 				first.push(segment)
@@ -2043,6 +2150,52 @@ extend Printer {
 			return rigid(concat([written, self.arrowBody(body)]))
 
 		return concat([rigid(written), self.arrowBody(body)])
+	}
+
+	/// The lambda written in braces after a call that `e` is, and whether
+	/// it is `own`.
+	fn bracedLambda(e: ExprId): Option<(ExprId, bool)> = match self.ast.exprs[e].kind {
+		.Lambda(..) if self.ast.bracedLambdas.contains(e) => (e, false)
+		.Unary(op: .Own, operand, ..) if self.ast.bracedLambdas.contains(operand) => (operand, true)
+		_ => .None
+	}
+
+	/// `{ (held) =>`: the lambda's head on the brace's line, and the rest of
+	/// the braces its body, indented once, with the `}` under the call's
+	/// line; on one line, `{ (held) => held.wake() }`, where the body is one
+	/// expression that fits.
+	var fn lambdaInBraces(id: ExprId, owned: bool): Doc = {
+		val .Lambda(params, ret, body) = self.ast.exprs[id].kind else panic("a lambda")
+		val .Block(block) = self.ast.exprs[body].kind else panic("a lambda in braces has a block")
+		val docs: Vec<Doc> = [
+			for p in params do
+				yield match p.ty {
+					.Some(ty) => concat([text("\(self.sym(p.name.sym)): "), self.ty(ty)])
+					.None => text(self.sym(p.name.sym))
+				}
+		]
+		var head = Vec::of([text(if owned then "{ own " else "{ "), self.list("(", docs, ")")])
+		if ret is .Some(ret) {
+			head.push(text(": "))
+			head.push(self.ty(ret))
+		}
+		head.push(text(" =>"))
+		val close = if block.span.hi > 0 then block.span.hi - 1 else 0
+		if block.stmts.len() == 1 && !self.commentBefore(close) {
+			val only = &self.ast.stmts[block.stmts[0]]
+			if only.kind is .Expr(value) &&
+				!isBlockLike(self.ast.exprs[value].kind) &&
+				!self.commentBefore(only.span.lo) {
+				head.push(indent(concat([.Line, self.expr(value)])))
+				head.push(.Line)
+				head.push(text("}"))
+				return group(concat(head))
+			}
+		}
+		head.push(indent(self.blockLines(block, close)))
+		head.push(.Hard)
+		head.push(text("}"))
+		return concat(head)
 	}
 
 	/// Whether a hugging lambda's body is a call or a list of at most one

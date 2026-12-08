@@ -465,6 +465,13 @@ extend Parser {
 					}
 					kind = .Call(callee: e, args: values, names:, rest:)
 				}
+				// `column(gap: .Small) { … }`: a list in braces on the line of a
+				// call's `)`, outside a condition, whose `{` would otherwise
+				// begin its block.
+				next == .LBrace && !self.noStruct && !self.lineBreak() && self.bracesFit(e) => {
+					self.giveBraces(e)
+					continue
+				}
 				next == .LBracket && !self.lineBreak() => {
 					val open = self.bump()
 					// `xs[i]`, or a range of elements `xs[lo..hi]` with
@@ -560,10 +567,18 @@ extend Parser {
 			return
 
 		val first = segments[0]
-		if (steps.isEmpty() || missing) && self.text(first.span).charAt(0).0.isUppercase() then
-			return
-
 		steps.reverse()
+		// `.Editing?.draft`: a path that begins with a variant, given the enum.
+		val variantFirst =
+			steps.len() >= 2 &&
+			self.ast.exprs[steps[0]].kind is .Try(..) &&
+			self.ast.exprs[steps[1]].kind is .Field(..)
+		if (steps.isEmpty() || missing) &&
+			!variantFirst &&
+			self.text(first.span).charAt(0).0.isUppercase() {
+			return
+		}
+
 		val span = self.ast.exprs[chain].span
 		// The indexes it works out, in the order written.
 		val worked: Vec<ExprId> = [
@@ -583,7 +598,7 @@ extend Parser {
 		val path =
 			if worked.isEmpty() then chain
 			else self.allocExpr(self.ast.exprs[chain].kind.clone(), span)
-		self.pathHalves(path, first, steps, missing, span)
+		self.pathHalves(path, first, steps, missing, variantFirst, span)
 		self.kept.clear()
 		self.keptCount = 0
 		if worked.isEmpty() then
@@ -607,8 +622,17 @@ extend Parser {
 
 	/// The lambdas of a path, built beside it: the one that lends its place,
 	/// where it says with no `?` that it may be missing, and the two halves
-	/// of a pair whose place may not be there.
-	var fn pathHalves(path: ExprId, first: Name, steps: &[ExprId], missing: bool, span: Span) = {
+	/// of a pair whose place may not be there. One that begins with a
+	/// variant, `variantFirst`, is given the enum, and that variant is its
+	/// first step.
+	var fn pathHalves(
+		path: ExprId,
+		first: Name,
+		steps: &[ExprId],
+		missing: bool,
+		variantFirst: bool,
+		span: Span,
+	) = {
 		val param = Name(sym: Symbol::pathRoot(), span: first.span)
 		if !missing {
 			val given = self.allocExpr(.Name(symbol: param.sym), first.span)
@@ -636,8 +660,26 @@ extend Parser {
 			.Field(base: writeRoot, name: first, typeArgs: .None),
 			first.span,
 		)
-		val reading = self.maybeStep(steps, 0, readFirst, false)
-		val writing = self.maybeStep(steps, 0, writeFirst, true)
+		// Begun with a variant, the halves are given the enum, and the variant
+		// is matched as a step after a field is.
+		var walked: Vec<ExprId> = Vec()
+		if variantFirst then
+			walked.push(readFirst)
+
+		for step in steps do
+			walked.push(step)
+
+		val (reading, writing) = if variantFirst {
+			val readGiven = self.allocExpr(.Name(symbol: param.sym), first.span)
+			val writeGiven = self.allocExpr(.Name(symbol: param.sym), first.span)
+			(
+				self.maybeStep(walked, 0, readGiven, false),
+				self.maybeStep(walked, 0, writeGiven, true),
+			)
+		} else (
+			self.maybeStep(steps, 0, readFirst, false),
+			self.maybeStep(steps, 0, writeFirst, true),
+		)
 		val (.Some(readBody), .Some(writeBody)) = (reading, writing) else return
 		val place = Name(sym: Symbol::pathPlace(), span: first.span)
 		val read = self.allocExpr(
@@ -1799,6 +1841,27 @@ extend Parser {
 	/// `(a, b: B): R => body`. A parameter's type, and the
 	/// result's, may be left out where the expected type gives them.
 	var fn lambda(): ExprId = {
+		val open = self.span()
+		val (params, ret) = self.lambdaHead()
+		val lends = self.lends
+		val body = if self.expect(.FatArrow) then self.expr() else self.errorExpr()
+		val span = open.to(self.exprSpan(body))
+		val lambda = self.allocExpr(.Lambda(params:, ret:, body:), span)
+		// A lambda that lends may be given where a lending pair is expected,
+		// and its writing half is then the same body checked again, with a
+		// function of its own; or, where the pair's place may not be there,
+		// made from the body's chain.
+		if self.lends > lends {
+			self.twin(lambda)
+			self.keepChain(lambda)
+		}
+
+		return lambda
+	}
+
+	/// A lambda's head, up to its `=>`: `(a, b: B)`, and `: R` where it says
+	/// its result's type.
+	var fn lambdaHead(): (Vec<LambdaParam>, Option<TypeId>) = {
 		val open = self.bump()
 		val (params, _) = self.list(
 			open,
@@ -1812,20 +1875,7 @@ extend Parser {
 			},
 		)
 		val ret: Option<TypeId> = if self.eat(.Colon) then self.lambdaResultTy() else .None
-		val lends = self.lends
-		val body = if self.expect(.FatArrow) then self.expr() else self.errorExpr()
-		val span = open.to(self.exprSpan(body))
-		val lambda = self.allocExpr(.Lambda(params: params.clone(), ret:, body:), span)
-		// A lambda that lends may be given where a lending pair is expected,
-		// and its writing half is then the same body checked again, with a
-		// function of its own; or, where the pair's place may not be there,
-		// made from the body's chain.
-		if self.lends > lends {
-			self.twin(lambda)
-			self.keepChain(lambda)
-		}
-
-		return lambda
+		return (params, ret)
 	}
 
 	/// An expression starting with an identifier: a name, a struct literal or
@@ -1842,21 +1892,341 @@ extend Parser {
 		if next == .Lt && self.typeArgsAt(1) then
 			return self.pathExpr(name)
 
-		// `Row { … }`, a struct written with braces.
-		// In a condition, `IDENT {` is the name and the block, but a
-		// block starts with `IDENT :` only where a labelled loop does, so
-		// any other one was meant as a struct too.
-		if brace &&
-			(!self.noStruct ||
-				((isIdent(self.nth(2)) || isKeyword(self.nth(2))) &&
-					self.nth(3) == .Colon &&
-					!(isIdent(self.nth(2)) && self.nth(4) is .While | .For))) {
+		// `Row { name: … }`, a struct written with braces. In a condition,
+		// `IDENT {` is the name and the block, but a block starts with
+		// `IDENT :` only where a labelled loop does, so any other one was
+		// meant as a struct too.
+		if brace && self.fieldsAt(2) {
 			self.bump()
 			return self.braceLiteral([name], .None)
 		}
 		self.bump()
-		return self.allocExpr(.Name(symbol:), name.span)
+		val named = self.allocExpr(.Name(symbol:), name.span)
+		// `row { … }`: a call of nothing but a list in braces.
+		if brace && !self.noStruct then
+			return self.braced(named)
+
+		return named
 	}
+
+	/// Whether the `{` `n - 1` tokens ahead holds what a struct written with
+	/// braces held: an element that begins `IDENT :`, and is not a labelled
+	/// loop, or `..base`; in a condition, where they are its block or its
+	/// arms, the first element only, and never `..`, a range's pattern. No list's element begins so. Read from the tokens,
+	/// not by `nth`, which counts each look as a step.
+	fn fieldsAt(n: i64): bool = {
+		val open = self.pos + n - 1
+		if self.tooDeep || open < 0 || open >= self.closers.len() || self.closers[open] < 0 then
+			return false
+
+		val close = self.closers[open]
+		var depth = 0
+		var k = open + 1
+		while k < close {
+			val kind = self.tokens[k].kind
+			val starts =
+				depth == 0 &&
+				(k == open + 1 || self.tokens[k].lineStart || self.tokens[k - 1].kind == .Comma)
+			// In a condition the braces are its block, whose statements may
+			// begin so; only its first says a struct was meant.
+			if starts && k > open + 1 && self.noStruct then
+				return false
+
+			if starts {
+				// In a condition, `..` begins an arm's range pattern.
+				if kind == .DotDot && !self.noStruct then
+					return true
+
+				if (isIdent(kind) || isKeyword(kind)) &&
+					self.tokens[k + 1].kind == .Colon &&
+					!(isIdent(kind) && self.tokens[k + 2].kind is .While | .For) {
+					return true
+				}
+			}
+			match kind {
+				// An interpolation's pieces are brackets too: `"\(n, width: 3)"`.
+				.LParen | .LBracket | .LBrace | .StrStart(..) => depth += 1
+				.RParen | .RBracket | .RBrace | .StrEnd(..) => depth -= 1
+				_ => {}
+			}
+			k += 1
+		}
+		return false
+	}
+
+	/// Whether braces after `e` are a list it is given: `e` is a call
+	/// written with parentheses, and not given one already.
+	fn bracesFit(e: ExprId): bool = match self.ast.exprs[e].kind {
+		.Call(names, ..) =>
+			!(names.last() is .Some(.Some(last)) && last.sym == Symbol::trailingList())
+		_ => false
+	}
+
+	/// The call `call` given the list in braces after it, as its last
+	/// argument, named for the parameter of its function's second list.
+	/// The call stays where it is in the tree, and now ends at the `}`.
+	var fn giveBraces(call: ExprId) = {
+		val list = self.trailingList()
+		val .Call(callee, args, names, rest) = self.ast.exprs[call].kind.clone() else {
+			panic("braces are given to a call")
+		}
+		var given = args.clone()
+		given.push(list)
+		var named = names.clone()
+		// Named from the `)` on, what the braces add to the call.
+		val added = Span::new(lo: self.exprSpan(call).hi, hi: self.exprSpan(list).hi)
+		named.push(Name(sym: Symbol::trailingList(), span: added))
+		self.ast.exprs[call].kind = .Call(callee:, args: given, names: named, rest:)
+		self.ast.exprs[call].span = self.exprSpan(call).to(self.exprSpan(list))
+	}
+
+	/// `row { … }`: a call of `callee`, a name or a path, given nothing but
+	/// the list in braces after it.
+	var fn braced(callee: ExprId): ExprId = {
+		val list = self.trailingList()
+		val span = self.exprSpan(callee).to(self.exprSpan(list))
+		// Named from the end of the callee on, what the braces add to it.
+		val added = Span::new(lo: self.exprSpan(callee).hi, hi: span.hi)
+		self.ast.bareBraces.add(list)
+		return self.allocExpr(
+			.Call(
+				callee:,
+				args: [list],
+				names: [Name(sym: Symbol::trailingList(), span: added)],
+				rest: .None,
+			),
+			span,
+		)
+	}
+
+	/// A list in braces after a call, `{ title("Today") … }`: a list
+	/// literal's elements, one a line or `,` between two on one, which the
+	/// call gives the parameter of its function's second list.
+	var fn trailingList(): ExprId = {
+		val open = self.bump()
+		if self.lambdaHeadEndsLine() then
+			return self.bracedLambda(open)
+
+		val list = BraceList(sep: .Comma, what: "an element", items: "elements", code: SEPARATOR)
+		val (read, close) = self.braceList(
+			open,
+			list,
+			(kind) => kind == .For || canStartExpr(kind) || startsStatement(kind),
+			(p) => p.trailingElement(),
+		)
+		val elems = self.valLines(read)
+		return self.allocExpr(.Array(elems:), open.to(close))
+	}
+
+	/// The elements of a list in braces, from its first `val` line on, made
+	/// one block that yields: the `val`s, each element a value yields, and
+	/// each `for`, `if` or block that yields itself a statement, so a
+	/// `val`'s name is seen by the lines below it, and they are worked out
+	/// in order.
+	var fn valLines(elems: Vec<ExprId>): Vec<ExprId> = {
+		val .Some(first) = elems.items().indexWhere((e) => self.valHolders.contains(e)) else {
+			return elems
+		}
+		var stmts: Vec<StmtId> = Vec()
+		var last: Option<ExprId> = .None
+		// The `val`s after the last element, which name nothing a line uses.
+		var dangling: Vec<ExprId> = Vec()
+		for e in elems[first..elems.len()] {
+			if self.valHolders.contains(e) {
+				if self.ast.exprs[e].kind is .Block(block) {
+					if last.isSome() then
+						dangling.push(e)
+					else
+						stmts.push(block.stmts[0])
+				}
+				continue
+			}
+			for held in dangling do
+				if self.ast.exprs[held].kind is .Block(block) then
+					stmts.push(block.stmts[0])
+
+			dangling.clear()
+			last = e
+			val span = self.exprSpan(e)
+			val kind: StmtKind = match self.ast.exprs[e].kind.clone() {
+				.ForElement(binding, source, body) => .For(label: .None, binding:, source:, body:)
+				_ if self.ast.yields(e) => .Expr(value: e)
+				_ => .Yield(value: e)
+			}
+			val stmt = self.allocStmt(kind, span)
+			self.ast.valLineElements.put(stmt, e)
+			stmts.push(stmt)
+		}
+		val start = self.exprSpan(elems[first])
+		val .Some(after) = last else {
+			self.danglingVal(start)
+			return elems[0..first].toVec()
+		}
+		for held in dangling do
+			self.danglingVal(self.exprSpan(held))
+
+		val span = start.to(self.exprSpan(after))
+		val block = self.allocExpr(.Block(block: Block(stmts:, span:)), span)
+		self.ast.valLines.add(block)
+		var kept: Vec<ExprId> = elems[0..first].toVec()
+		kept.push(block)
+		return kept
+	}
+
+	/// A `val` among the elements of a list in braces with no element after
+	/// it, which names nothing a line below uses (E0506).
+	var fn danglingVal(span: Span) = self.report(
+		Diagnostic::error(
+			TRAILING_STATEMENT,
+			"a `val` with no element after it in the braces",
+			span,
+			"names nothing a line below uses",
+		).withNote("a `val` among the elements of a list in braces is for the elements below it"),
+	)
+
+	/// Whether the brace just read is followed, on its line, by a lambda's
+	/// head that ends the line: `(all) =>`, `own () =>`, `(x): i32 =>`, a
+	/// comment allowed after it. Read from the tokens, by the line alone,
+	/// so the formatter and the editors read it with no types.
+	fn lambdaHeadEndsLine(): bool = {
+		var k = self.pos
+		if self.tooDeep || k >= self.tokens.len() || self.tokens[k].lineStart then
+			return false
+
+		if self.tokens[k].kind == .Own then
+			k += 1
+
+		if k >= self.tokens.len() || self.tokens[k].kind != .LParen || self.tokens[k].lineStart then
+			return false
+
+		var last = -1
+		while k < self.tokens.len() && !(k > self.pos && self.tokens[k].lineStart) {
+			if self.tokens[k].kind == .Eof then
+				return false
+
+			last = k
+			k = if self.closers[k] >= 0 then self.closers[k] + 1 else k + 1
+		}
+		return last >= 0 && self.tokens[last].kind == .FatArrow
+	}
+
+	/// `{ (all) =>`: the lambda's head ending the brace's line, and the rest
+	/// of the braces its body, a block's statements without braces of their
+	/// own, whose value is the lambda's as `(all) => { … }` gives it.
+	var fn bracedLambda(open: Span): ExprId = self.inBraces((p) => {
+		val ownWord: Option<Span> = if p.at(.Own) then p.bump() else .None
+		val start = p.span()
+		val lends = p.lends
+		val (params, ret) = p.lambdaHead()
+		val arrow = p.span()
+		p.expect(.FatArrow)
+		val read = p.blockBody(open)
+		val span = arrow.to(read.span)
+		val body = p.allocExpr(.Block(block: Block(stmts: read.stmts, span:)), span)
+		val lambda = p.allocExpr(.Lambda(params:, ret:, body:), start.to(span))
+		if p.lends > lends {
+			p.twin(lambda)
+			p.keepChain(lambda)
+		}
+		p.ast.bracedLambdas.add(lambda)
+		return match ownWord {
+			.Some(word) => p.allocExpr(
+				.Unary(op: .Own, opSpan: word, operand: lambda),
+				word.to(span),
+			)
+			.None => lambda
+		}
+	})
+
+	/// `if row { a }.isEmpty() {`: a condition's `{` begins its block, so
+	/// braces after a call are not taken there, and braces followed on
+	/// their line by `.` were meant as the call's (E0511). The fix puts the
+	/// call in parentheses. The braces are read as the list they were
+	/// meant to be, then the rest of the condition, and an error stands for
+	/// all of it; the caller reads the block after it.
+	var fn bracesInCondition(cond: ExprId): Option<ExprId> = {
+		if !self.at(.LBrace) || self.ast.exprs[cond].kind !is .Name(..) | .Path(..) | .Call(..) then
+			return .None
+
+		if self.tooDeep || self.pos >= self.closers.len() then
+			return .None
+
+		val after = self.closers[self.pos] + 1
+		if after <= 0 || after >= self.tokens.len() then
+			return .None
+
+		if self.tokens[after].kind != .Dot || self.tokens[after].lineStart then
+			return .None
+
+		val condSpan = self.exprSpan(cond)
+		val block = self.exprSpan(self.trailingList())
+		self.report(
+			Diagnostic::error(
+				TRAILING_IN_CONDITION,
+				"braces after a call in a condition begin its block",
+				condSpan.to(block),
+				"read as the condition and its block",
+			).withNote(
+				"a condition's `{` begins its block, so a call given a list in braces is put in parentheses there",
+			).withFix("put the call in parentheses", [
+				Edit::insert(condSpan.lo, "("),
+				Edit::insert(block.hi, ")"),
+			]),
+		)
+		self.cond()
+		return self.allocExpr(.Error, condSpan.to(self.prevSpan()))
+	}
+
+	/// An element of a list in braces, or a `val` line among them, held
+	/// until the list is read. Any other statement there is refused
+	/// (E0506), and read as one, so that what follows it is read too.
+	var fn trailingElement(): Option<ExprId> = {
+		val start = self.span()
+		if self.at(.Val) {
+			val .Some(stmt) = self.stmt() else return .None
+			val span = start.to(self.prevSpan())
+			if self.ast.stmts[stmt].kind !is .Let(..) {
+				self.statementInBraces(span)
+				return .None
+			}
+			val holder = self.allocExpr(.Block(block: Block(stmts: [stmt], span:)), span)
+			self.valHolders.add(holder)
+			return holder
+		}
+		if startsStatement(self.peek()) {
+			self.stmt()
+			self.statementInBraces(start.to(self.prevSpan()))
+			return .None
+		}
+		val element = self.element()
+		if self.ast.exprs[element].kind is .Assign(..) {
+			self.statementInBraces(self.exprSpan(element))
+			return .None
+		}
+		// `.Dark` on a line of its own joined the element above it.
+		val last = match self.ast.exprs[element].kind {
+			.Call(callee, ..) => callee
+			_ => element
+		}
+		if self.ast.lineDots.contains(last) then
+			self.ast.bracedLineDots.add(last)
+
+		return element
+	}
+
+	/// A statement among the elements of a list in braces (E0506).
+	var fn statementInBraces(span: Span) = self.report(
+		Diagnostic::error(
+			TRAILING_STATEMENT,
+			"a statement among the elements of a list in braces",
+			span,
+			"a statement, not an element",
+		).withHelp(
+			"name a value with a `val` line for the elements below it, or put the statement before the call",
+		).withNote(
+			"the braces after a call hold a list's elements, each a value, as a list literal's brackets do, and `val` lines that name a value for those below them",
+		),
+	)
 
 	/// `Row { name: x, size }`: a struct written with braces, which is
 	/// refused (E0133), with a fix that writes the call.
@@ -1979,15 +2349,22 @@ extend Parser {
 				.None => return self.allocExpr(.Error, start.to(self.prevSpan()))
 			}
 		}
-		// `pkg::Point { … }`, as an unqualified one.
-		if self.at(.LBrace) && !self.noStruct && !self.lineBreak() then
+		val braces = self.at(.LBrace) && !self.noStruct && !self.lineBreak()
+		// `pkg::Point { name: … }`, as an unqualified one.
+		if braces && self.fieldsAt(1) then
 			return self.braceLiteral(segments, typeArgs)
 
 		val span = start.to(self.prevSpan())
 		if self.firstOnLine(start.lo) then
 			self.ast.linePaths.add(start.lo)
 
-		return self.allocExpr(.Path(leadingDot: false, segments:, typeArgs:), span)
+		val path = self.allocExpr(.Path(leadingDot: false, segments:, typeArgs:), span)
+		// `ui::row { … }`, `row<Todos> { … }`: a call of nothing but a list in
+		// braces.
+		if braces then
+			return self.braced(path)
+
+		return path
 	}
 
 	/// The type arguments at `<` in a path, for the segment `after`. A path
@@ -2122,14 +2499,19 @@ extend Parser {
 	/// braces.
 	var fn ifWritten(): ExprId = {
 		val start = self.bump()
-		val cond = self.cond()
+		var cond = self.cond()
 		val thenAt: Option<Span> = if self.at(.Then) then self.span() else .None
 		val thenBlock = match thenAt {
 			.Some(thenSpan) => {
 				self.bump()
 				self.oneExpressionBranch(thenSpan, "`then`")
 			}
-			.None => self.block()
+			.None => {
+				if self.bracesInCondition(cond) is .Some(error) then
+					cond = error
+
+				self.block()
+			}
 		}
 		// `else` continues across a line break: it cannot begin a statement.
 		var elseBranch: Option<ExprId> = .None
@@ -2190,7 +2572,10 @@ extend Parser {
 
 	var fn matchExpr(): ExprId = {
 		val start = self.bump()
-		val scrutinee = self.cond()
+		var scrutinee = self.cond()
+		if self.bracesInCondition(scrutinee) is .Some(error) then
+			scrutinee = error
+
 		return self.matchArms(start, scrutinee)
 	}
 

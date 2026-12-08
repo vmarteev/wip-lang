@@ -1,7 +1,7 @@
 // Reference arguments and `&var` parameters.
 
 import std::collections::{SortedSet}
-import hir::{ExprId, FnId, GlobalId, LocalId, Ty, evaluationOrder}
+import hir::{ExprId, FnId, LocalId, Ty, evaluationOrder}
 import syntax::{
 	CHANGED_WHILE_BORROWED,
 	CONFLICTING_REFERENCES,
@@ -19,13 +19,6 @@ fn partOf(path: &Path, matched: &Path): bool =
 /// inside it, reach there, so the `match` may write through them.
 fn intoPayload(path: &Path, matched: &Path): bool =
 	partOf(path, matched) && path.projs[matched.projs.len()] is .Payload(..) | .Element | .Elements
-
-/// A variable C owns, lent to a call, and whether it is lent `&var`.
-struct CLent {
-	variable: GlobalId
-	writes: bool
-	span: Span
-}
 
 /// How a reference argument is said in messages.
 fn referenceLabel(writes: bool): str = if writes then "a `&var` reference" else "a `&` reference"
@@ -64,13 +57,15 @@ extend Checker {
 		var changes: Vec<(Path, Span)> = Vec()
 		// The places lent when the call begins: each argument, and its place.
 		var lent: Vec<(ExprId, ExprId)> = Vec()
-		// The variables C owns lent to the call.
-		var cLent: Vec<CLent> = Vec()
 		val body = self.body
 		for arg in args {
-			// `&` of a variable C owns is its address.
-			if body.exprs[arg].kind is .CVariable(id: variable) then
-				self.lendCVariable(arg, variable, cLent, callee, params)
+			// `&` of a variable C owns is its address: its place, which a
+			// `&var` changes, and which no other reference may be lent with.
+			if self.cVariablePath(arg) is .Some(path) {
+				val writes = self.isVarRef(body.exprs[arg].ty)
+				self.lendArgument(arg, .None, [(path, writes)], mark, changes, callee, params)
+				continue
+			}
 
 			if body.exprs[arg].kind is .Ref(place) {
 				if self.keptReferenceBehind(place).isNone() && self.place(place).isNone() {
@@ -282,36 +277,6 @@ extend Checker {
 		return .None
 	}
 
-	/// A variable C owns is a place of its own, which no call's end changes:
-	/// lent to a call by `arg`, its address, `&var` or not, it may not be lent `&var`
-	/// with another reference to it, as a local may not (E0413). A field of
-	/// it is read from a copy, and lent as a temporary is.
-	var fn lendCVariable(
-		arg: ExprId,
-		variable: GlobalId,
-		cLent: &var Vec<CLent>,
-		callee: Option<FnId>,
-		args: &[ExprId],
-	) = {
-		val span = self.body.exprs[arg].span
-		val writes = self.isVarRef(self.body.exprs[arg].ty)
-		for other in cLent {
-			if other.variable == variable && (writes || other.writes) {
-				self.reportConflicting(
-					self.display(arg),
-					writes,
-					span,
-					other.span,
-					other.writes,
-					callee,
-					args,
-				)
-				break
-			}
-		}
-		cLent.push(CLent(variable:, writes:, span:))
-	}
-
 	/// What a closure written as the argument captured, each place with
 	/// whether it holds a `&var` to it — what it writes — rather than a `&`;
 	/// nothing where the argument is not a closure made there.
@@ -359,6 +324,9 @@ extend Checker {
 			.None => .None
 		}
 		.Deref(inner) => {
+			if self.cVariablePath(inner) is .Some(path) then
+				return path
+
 			// The `&own<T>` to `&T` coercion wraps the reference it converts:
 			// `Deref(Ref(x))` is `x`.
 			if self.body.exprs[inner].kind is .Ref(x) then
@@ -606,7 +574,7 @@ extend Checker {
 
 		val .Ref(place) = self.body.exprs[params[0]].kind else return .None
 		val .Local(local) = self.body.exprs[place].kind else return .None
-		if self.program.types.kind(self.body.locals[local].ty) is .Ref(..) then
+		if self.program.types.kind(self.local(local).ty) is .Ref(..) then
 			return .None
 
 		return local
@@ -622,7 +590,7 @@ extend Checker {
 			if self.quiet > 0 || !self.reported.add(first) then
 				continue
 
-			val name = self.interner.resolve(self.body.locals[param].name)
+			val name = self.interner.resolve(self.local(param).name)
 			val verb = if m.definite then "is" else "may be"
 			val diagnostic = Diagnostic::error(
 				VAR_PARAMETER_LEFT_EMPTY,

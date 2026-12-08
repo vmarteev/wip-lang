@@ -5,8 +5,13 @@
 // the system holds each signal back and keeps it, and the program reads
 // what it kept. That is a kqueue on a Mac and on iOS, where a signal caught
 // is otherwise ignored, so that it ends nothing, and a `signalfd` on Linux,
-// where it is held back. Where the `Signals` ends, each is as it was
-// before.
+// where it is held back.
+//
+// Several `Signals` may catch one signal, and end in any order: how many
+// catch each is counted for the whole process, in the runtime's words, so
+// the first to catch it changes it and keeps what it was, and the last to
+// end puts that back. The words are changed under a lock of their own, by
+// one thread at a time.
 
 import std::io
 import std::libc
@@ -37,6 +42,19 @@ extend Signal {
 		.Child => libc::SIGCHLD
 	}
 
+	/// Where its words are among the runtime's, after the lock: how many
+	/// catch it, then what it was before the first did.
+	fn counted(): ptr<var i64> = runtimeWord(SIGNAL_WORDS + 1 + 2 * self.place())
+	fn before(): ptr<var i64> = runtimeWord(SIGNAL_WORDS + 2 + 2 * self.place())
+
+	fn place(): i64 = match self {
+		.Interrupt => 0
+		.Terminate => 1
+		.Hangup => 2
+		.Quit => 3
+		.Child => 4
+	}
+
 	/// The signal the system numbers `number`, of those a program catches.
 	static fn numbered(number: i64): Option<Signal> = {
 		for signal in [Signal::Interrupt, .Terminate, .Hangup, .Quit, .Child] do
@@ -48,14 +66,11 @@ extend Signal {
 }
 
 /// The signals a program catches, which the system keeps for it until it
-/// asks; as each was before where this ends. Two that catch one signal
-/// put it back as it was when each began, and so end as blocks do, the
-/// later first.
+/// asks; each as it was before where the last `Signals` that catches it
+/// ends, whichever order they end in.
 pub struct Signals {
 	fd: c_int
 	caught: Vec<Signal>
-	// What each was before, which is put back where this ends.
-	before: Before
 }
 
 extend Signals {
@@ -71,8 +86,24 @@ extend Signals {
 			if !caught.contains(signal) then
 				caught.push(signal)
 
-		val (fd, before) = caughtBy(caught.items())?
-		return Signals(fd:, caught:, before:)
+		locked()
+		for signal in caught {
+			val was = held(signal)
+			val count = atomicLoad(signal.counted())
+			if count == 0 then
+				atomicStore(signal.before(), was)
+
+			atomicStore(signal.counted(), count + 1)
+		}
+		unlocked()
+		val fd = match opened(caught.items()) {
+			.Ok(fd) => fd
+			.Err(why) => {
+				caughtOneFewer(caught.items())
+				return .Err(why)
+			}
+		}
+		return Signals(fd:, caught:)
 	}
 
 	/// The signals that came since it was last asked, without waiting; one
@@ -96,6 +127,28 @@ extend Signals {
 
 extend Signals: Destroy {
 	var fn destroy() = {
-		released(self.fd, self.caught.items(), self.before)
+		libc::close(self.fd)
+		caughtOneFewer(self.caught.items())
 	}
 }
+
+/// `signals` caught one time fewer, each the last time put back as it was
+/// before the first.
+fn caughtOneFewer(signals: &[Signal]) = {
+	locked()
+	for signal in signals {
+		val count = atomicLoad(signal.counted()) - 1
+		atomicStore(signal.counted(), count)
+		if count == 0 then
+			putBack(signal, atomicLoad(signal.before()))
+	}
+	unlocked()
+}
+
+/// The signals' words taken, waiting while another thread has them.
+fn locked() = {
+	while !atomicCompareSwap(runtimeWord(SIGNAL_WORDS), 0, 1) {}
+}
+
+/// The signals' words given back.
+fn unlocked() = atomicStore(runtimeWord(SIGNAL_WORDS), 0)

@@ -20,20 +20,20 @@ import std::future::{Future, channel}
 
 fn main() = {
     val data = Vec::of([1, 2, 3, 4])
-    val sum = Future::run(own () => {
+    val sum = Future::run { own () =>
         var total = 0
         for x in data do
             total += x
 
         total
-    })
+    }
     assert(sum.get() == 10)
 
     val (tx, rx) = channel<String>()
-    val producer = Future::run(own () => {
+    val producer = Future::run { own () =>
         for i in 0..3 do
             tx.send("line \(i)")
-    })
+    }
     var lines = 0
     for line in move rx do
         lines += 1
@@ -57,7 +57,8 @@ dropped waits for its thread, so work never outlives what started it.
 Work may also borrow what is around it, where the call that runs it waits
 for it. `future::both(first, second)` runs `first` on a thread of its own
 and `second` on this one, and answers both results once both are done;
-`future::each(items, work)` and `future::map(items, work)` split a slice
+`future::each(items) { (item) => ... }` and `future::map(items) { (item) =>
+... }` split a slice
 among the processors, as many as `future::cores()` says are working. The
 closures are lent for the call, so what they capture is checked as the
 call's arguments are: what one writes, no other touches, and several may
@@ -93,19 +94,19 @@ fn main() = {
 
     val counted = Atomic::of(0 as i64)
     var cells = [1, 1, 1, 1]
-    future::each(cells, (cell) => {
+    future::each(cells) { (cell) =>
         cell *= 2
         counted.add(1)
-    })
+    }
     assert(counted.load() == 4 && cells[0] == 2)
     assert(future::cores() >= 1)
 
     val names: Mutex<Vec<String>> = Mutex::of(Vec())
     future::both(
-        () => names.lock((all) => all.push("ann")),
-        () => names.lock((all) => all.push("bob")),
+        () => names.lock() { (all) => all.push("ann") },
+        () => names.lock() { (all) => all.push("bob") },
     )
-    assert(names.lock((all) => all.len()) == 2)
+    assert(names.lock() { (all) => all.len() } == 2)
 }
 ```
 
@@ -221,7 +222,7 @@ fn main() = {
 
     val seconds = Atomic::of(0.0)
     var frames = [0.25, 0.5, 0.25, 1.0]
-    future::each(frames, (frame) => { seconds.add(frame) })
+    future::each(frames) { (frame) => seconds.add(frame) }
     assert(seconds.load() == 2.0)
     assert(!seconds.replaceIf(-2.0, 0.0) && seconds.replaceIf(2.0, 0.0))
 }
@@ -301,15 +302,12 @@ fn main() = {
         bodies.push(Body(height: i as f64, speed: 0.0))
 
     for _ in 0..60 do
-        pool.each(
-            bodies.items(),
-            (body) => {
-                body.speed -= 9.8 / 60.0
-                body.height += body.speed / 60.0
-            },
-        )
+        pool.each(bodies.items()) { (body) =>
+            body.speed -= 9.8 / 60.0
+            body.height += body.speed / 60.0
+        }
 
-    val heights = pool.map(bodies.items(), (body) => body.height)
+    val heights = pool.map(bodies.items()) { (body) => body.height }
     assert(heights.len() == 100 && heights[99] < 99.0)
 }
 ```

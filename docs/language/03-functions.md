@@ -198,11 +198,57 @@ fn main() = {
   implicit parameters is not a value (E0456): it would be called somewhere
   else and filled from there, where a lambda that calls it, `(x) =>
   f(x)`, is filled where it is written.
-- **An interface's method says its implicits,** and an implementation
-  declares the same ones; a call through the interface, a constraint or a
-  `&dyn` fills what the interface says.
+- **An interface's method says its implicits,** and a call through the
+  interface, a constraint, a `&dyn` or the type fills what it says. An
+  implementation declares those it uses, by the interface's name and type,
+  and may leave out the rest; what it leaves out, its body cannot name, so
+  its signature still says what it reads.
 - **`implicit` is a word only there,** before a parameter and before
   `val` or `var`. Elsewhere it is a name.
+
+A view that never starts a timer leaves out the context its interface
+passes, and one that does declares it and hands it on with nothing
+written:
+
+```wip,run
+struct Timers {
+    started: i64 = 0
+}
+
+interface View {
+    fn render(implicit cx: &var Timers): String
+}
+
+struct Label {
+    text: String
+}
+
+struct Clock {
+    seconds: i64
+}
+
+extend Label: View {
+    fn render(): String = self.text.clone()
+}
+
+fn tick(implicit cx: &var Timers) = cx.started += 1
+
+extend Clock: View {
+    fn render(implicit cx: &var Timers): String = {
+        tick()
+        return "\(self.seconds)s"
+    }
+}
+
+fn shown<V: View>(view: &V, implicit cx: &var Timers): String = view.render()
+
+fn main() = {
+    implicit var cx = Timers()
+    assert(shown(Label(text: "Focus")) == "Focus")
+    assert(shown(Clock(seconds: 3)) == "3s")
+    assert(cx.started == 1)
+}
+```
 
 ```wip,run
 struct Draw<G> {
@@ -325,6 +371,271 @@ not at the `panic`. Only `Location` is filled so: the place of the call is
 the one value a reader always knows, since it is where the reader is
 looking. A function that takes one, as any function with implicit
 parameters, is not a value (E0456).
+
+## A list in braces after the call
+
+A function may declare a second list of parameters, after the first, that
+holds one parameter: a call gives it a list in braces after the call's
+parentheses, one element a line, as a tree of views or a menu's items is
+written. The declaration is written as the call is, the parameter after
+the others:
+
+```wip,run
+struct Node {
+    name: String
+    children: Vec<Node>
+}
+
+fn column(gap: i64 = 0)(children: Vec<Node> = Vec()): Node = Node(
+    name: "column \(gap)",
+    children:,
+)
+
+fn row()(children: Vec<Node> = Vec()): Node = Node(name: "row", children:)
+
+fn text(name: str): Node = Node(name:, children: Vec())
+
+fn main() = {
+    val done = 2
+    val tags = ["home", "work"]
+    val page = column(gap: 8) {
+        text("Today")
+        row { text("\(done) done"), text("1 left") }
+        val count = tags.len()
+        text("\(count) tags")
+        for tag in tags do
+            yield text(tag)
+        if done > 1 then yield text("well done")
+    }
+    assert(page.children.len() == 6)
+    assert(page.children[1].children.len() == 2)
+    assert(row().children.isEmpty())
+}
+```
+
+- **The elements are a list literal's:** values, a `for` or an `if` that
+  yields, and a block that yields, `{ val n = count(); yield text("\(n)")
+  }`. They are separated by line breaks, or by `,` where two share a
+  line.
+- **A `val` line names a value for the lines below it,** worked out in
+  its place among the elements, `val count = items.len()`, then
+  `text("\(count) items")`. An element follows it; any other statement
+  among them, a `var` or an assignment among them, is refused (E0506),
+  and goes before the call. A line that begins with `-` is an
+  element of its own; one that begins with `.` continues the element
+  above it, so variants are written on one line, `{ .Light, .Dark }`.
+- **After the parentheses, or after the name alone.** The braces stand on
+  the line of the call's `)`, or after a function's name or path where it
+  is given nothing else, `row { … }`, and with type arguments,
+  `listOf<i64> { 1, 2 }`. A method keeps its parentheses, `menu.add() {
+  … }`. A chain may follow the `}`: `row { a }.children.len()`.
+- **One form.** A list literal given to the second list's parameter in the
+  parentheses is refused, with a fix that writes it in braces (E0508); a
+  list that is not a literal is given there, by name or by position,
+  `column(gap: 8, children: built)`. Where the parameter's default is the
+  empty list, a call that gives it none leaves the braces out, and `row
+  {}` is refused, with a fix that writes `row()` (E0510); where it has no
+  default, `{}` is the empty list.
+- **In a condition, in parentheses.** A condition's `{` begins its block,
+  so a call given braces is put in parentheses there, `if (row { a
+  }).isEmpty() {`, or stands inside a call's, `if isEmpty(row { a }) {`.
+  Braces followed on their line by `.`, `if row { a }.isEmpty() {`, are
+  refused with a fix that adds the parentheses (E0511).
+- **The second list holds one parameter,** not an implicit and not `...`,
+  of any type, and its type as declared says what the braces hold: a
+  list's elements for a `Vec`, an `own<[T]>` or an array, one lambda for
+  a function, and one value for anything else (below), an `Option` held
+  as what it holds; a C function has none (E0509). A function that declares none takes no
+  braces, nor does a value of a function type, whose type has one list
+  (E0507); a struct is built with a call, and braces after its name are
+  refused as a struct written with braces is (E0133).
+- **One function, one call.** The second list is not a second call: the
+  parameter's place is after the first list's others and before its
+  implicits, so a function taken as a value is called with every argument
+  in its parentheses, `f(8, rows)`. A second pair of parentheses after a
+  call that gives the parameter nothing, `column(gap: 8)(rows)`, is
+  refused, with a fix that names it in the first, `column(gap: 8,
+  children: rows)` (E0513); where the call answers a function, the pair
+  calls it, as any call's answer is called.
+- **An interface's method says it,** and its implementations declare the
+  same parameter in their second list (E0341), so a call through the
+  interface, a constraint or a `&dyn` is written as the interface says.
+
+```wip,error=E0506
+fn sum()(xs: Vec<i64>): i64 = xs.len()
+
+fn main() = {
+    val n = sum {
+        var first = 1
+        first
+    }
+}
+```
+
+```wip,error=E0508
+fn sum()(xs: Vec<i64>): i64 = xs.len()
+
+fn main() = {
+    val n = sum(xs: [1, 2])
+}
+```
+
+```wip,error=E0513
+fn column(gap: i64 = 0)(children: Vec<i64> = Vec()): i64 = gap + children.len()
+
+fn main() = {
+    val rows: Vec<i64> = [1, 2]
+    val n = column(gap: 8)(rows)
+}
+```
+
+### A lambda in braces
+
+Where the second list's parameter is a function, the braces hold the
+lambda: its head ends the brace's line, and the rest of the braces is its
+body, a block's statements without braces of their own. A scope a
+function opens, work it runs elsewhere and a handler read as the blocks
+they are:
+
+```wip,run
+struct Counter {
+    value: i64
+}
+
+extend Counter {
+    var fn with<R>()(body: &var (value: &var i64) => R): R = body(self.value)
+}
+
+fn each(items: &[i64])(work: &var (item: i64) => void) = {
+    for i in items do
+        work(i)
+}
+
+fn measure(name: str)(by: Option<(n: i64) => i64> = .None): i64 = match by {
+    .Some(h) => h(name.len())
+    .None => -1
+}
+
+fn main() = {
+    var counter = Counter(value: 2)
+    val next = counter.with() { (value) =>
+        value += 1
+        return value * 10
+    }
+    assert(next == 30 && counter.value == 3)
+    var total = 0
+    each([1, 2, 3]) { (item) => // one at a time
+        total += item
+    }
+    assert(total == 6)
+    assert(measure("abc") { (n) => n * 2 } == 6)
+    assert(measure("abc") == -1)
+}
+```
+
+- **The head says a function begins,** `(value) =>`, or `own () =>`, or
+  with its result's type, `(x): i64 =>`, a comment allowed after it; a
+  lambda of no parameters keeps it, `() =>`. The parser reads it by the
+  line, with no types.
+- **`return` and `?` leave the lambda,** not the function around the
+  call, as they do in a lambda written in the parentheses; `break` and
+  `continue` reach no loop outside it.
+- **On one line,** `{ (n) => n * 2 }` is a list of one lambda,
+  which a function takes as the lambda; `wip fmt` writes it so where its
+  body is one expression that fits, and breaks after the head where it
+  does not.
+- **One form.** The lambda has no braces of its own, `{ (x) => {`, which
+  is refused with a fix that takes them away; a named function, empty
+  braces or two lambdas are refused too (E0514), and a named function is
+  given in the parentheses, `each(items, work: show)`. A lambda written
+  in the parentheses is refused, with a fix that moves it into the braces
+  (E0508). A head that ends the brace's line where the parameter is a
+  list makes the braces a body, and is refused (E0514): an element that
+  is a lambda stands on the line after the `{`.
+- **An `Option` of a function** takes the lambda as its `.Some`; leaving
+  the braces out takes the default, `.None`.
+
+```wip,error=E0514
+fn each(items: &[i64])(work: &var (item: i64) => void) = {
+    for i in items do
+        work(i)
+}
+
+fn main() = {
+    var total = 0
+    each([1, 2]) { (item) => { total += item } }
+}
+```
+
+### One value in braces
+
+Where the second list's parameter is of any other type, a child, a layer,
+the content a call wraps, the braces hold its one value: `val` lines, and
+then one expression, an `if` with an `else` or a `match`.
+
+```wip,run
+struct Node {
+    name: String
+}
+
+fn text(name: str): Node = Node(name:)
+
+fn floating(attachTo: i64)(child: Node): String = "\(attachTo): \(child.name)"
+
+fn badge()(child: Option<Node> = .None): String = match child {
+    .Some(c) => c.name.clone()
+    .None => "none"
+}
+
+fn wrap<T>()(value: T): T = value
+
+fn main() = {
+    val menu = text("menu")
+    assert(floating(attachTo: 7) { menu } == "7: menu")
+    val tip = floating(attachTo: 2) {
+        val count = 3
+        if count > 1 then text("\(count) items") else text("one item")
+    }
+    assert(tip == "2: 3 items")
+    assert(badge { text("new") } == "new")
+    assert(badge() == "none")
+    assert(wrap { 5 } == 5)
+    assert(wrap { (n: i64) => n + 1 }(2) == 3)
+}
+```
+
+- **The declared type decides,** not the argument's: a parameter declared
+  `T` takes one value even where a call makes `T` a list, and a lambda,
+  written as a lambda in braces is, where it makes `T` a function.
+- **One spelling.** The value is given in the braces whatever it is, a
+  name, a call or a literal, and never in the parentheses, where it is
+  refused, with a fix that writes it in the braces (E0508); so the call
+  does not change when `self.menu` becomes `self.menu()`.
+- **Exactly one value.** Two values, none, a `for`, an `if` without an
+  `else` and a block that yields, which give none or many, are refused
+  (E0514); `{}` too, whether the parameter has a default, taken by
+  leaving the braces out, or has none.
+- **An `Option`** takes the value as its `.Some`; leaving the braces out
+  takes the default.
+- **For what the call is about.** The form suits a parameter that is the
+  call's content; an ordinary argument, a message to log or a count, reads
+  better in the parentheses, where its name says what it is.
+
+```wip,error=E0514
+struct Node {
+    name: i64
+}
+
+fn floating(attachTo: i64)(child: Node): i64 = attachTo
+
+fn main() = {
+    val names = [1, 2]
+    val n = floating(attachTo: 1) {
+        for name in names do
+            yield Node(name:)
+    }
+}
+```
 
 ## Methods
 
@@ -774,8 +1085,9 @@ as it was, in its statement, its `val`'s block or its loop
 ([page 10](10-library.md)). A closure that must outlive the block it is
 written in — one a struct owns, or another thread runs — is written `own`
 where it captures something, since what it captured is moved to the heap:
-`Future::run(own () => compute(input))`. One that captures nothing is an
-owned closure as it is written, `Future::run(() => 6 * 7)`, and has no
+`Future::run { own () => compute(input) }`. One that captures nothing is
+an owned closure as it is written, `Future::run { () => 6 * 7 }`, and has
+no
 environment to allocate; `own` before it is a warning, whose fix takes it
 away (E0489). A named function goes where either kind of closure is
 expected, a module's or a type's, generic or not, since it captures
@@ -952,6 +1264,21 @@ fn main() = {
     val base = 41
     val answer: own<() => i64> = own () => base + 1
     val code = copied(answer)
+}
+```
+
+The same holds where the reference is the generic code's own: a walk that
+lends each element, `forwards()`, `backwards()` or `indexed()`, lends a
+`&T`, so a list of function values is not walked by it. A list of them is
+walked by copy, `for f in fns`, or `for f in fns.copies()`:
+
+```wip,error=E0450
+fn double(x: i64): i64 = x * 2
+
+fn main() = {
+    val fns: Vec<(x: i64) => i64> = [double]
+    for (i, f) in fns.indexed() do
+        assert(f(i) == 0)
 }
 ```
 

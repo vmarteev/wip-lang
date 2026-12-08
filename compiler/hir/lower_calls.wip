@@ -139,7 +139,26 @@ extend Lowerer {
 			}
 			_ => {}
 		}
+		// `pool.each(items)(check)`: a second pair after a call, which the
+		// function called claims where it declares a second list that the
+		// call gives nothing.
+		val before = self.state.secondPair
+		if calleeExpr.kind is .Call(..) && !args.isEmpty() && bracesName(names).isNone() {
+			val arg: Option<Span> =
+				if args.len() == 1 && names[0].isNone() then file.exprs[args[0]].span else .None
+			self.state.secondPair = SecondPair(
+				call: calleeExpr.span,
+				pair: Span::new(lo: calleeExpr.span.hi, hi: span.hi),
+				arg:,
+			)
+		}
 		var c = self.infer(callee, .None)
+		val claimed =
+			self.state.secondPair is .Some(pair) && pair.call == calleeExpr.span && pair.claimed
+		self.state.secondPair = before
+		if claimed then
+			return self.giveUp(args, span)
+
 		var ty = self.tyOf(c)
 		// A step of a lambda's chain, `place(&s)?`, which the half that
 		// writes calls with the rest of the chain: a pair whose place may not
@@ -171,6 +190,12 @@ extend Lowerer {
 		// what it captured first.
 		if self.kind(ty) is .Ref(inner, ..) | .Own(inner) &&
 			self.kind(inner) is .Fn(params, ret, ..) {
+			// Braces it takes none of make its arguments what no list says,
+			// and the call is given up, its count not reported again.
+			if bracesName(names) is .Some(braces) {
+				self.bracesToValue(braces.span)
+				return self.giveUp(args, span)
+			}
 			if firstName(names) is .Some(name) then
 				self.report(
 					Diagnostic::error(
@@ -195,6 +220,12 @@ extend Lowerer {
 			return self.callClosure(c, params, ret, args, span)
 		}
 		if self.kind(ty) is .Fn(params, ret, ..) {
+			// Braces it takes none of make its arguments what no list says,
+			// and the call is given up, its count not reported again.
+			if bracesName(names) is .Some(braces) {
+				self.bracesToValue(braces.span)
+				return self.giveUp(args, span)
+			}
 			if firstName(names) is .Some(name) then
 				self.report(
 					Diagnostic::error(
@@ -486,7 +517,7 @@ extend Lowerer {
 				plain = false
 
 		for p in self.program.fns[callee].params do
-			if p.default.isSome() || p.implicit then
+			if p.default.isSome() || p.implicit || p.trailing then
 				plain = false
 
 		val explicit = self.callTypeArgs(callee, nameSym, generics, item)
@@ -708,6 +739,15 @@ extend Lowerer {
 			)
 			return
 		}
+		// A function value lent through a parameter of the type the function
+		// belongs to, `Forwards<T>`'s `next` answering `&T`, or through what
+		// an implementation decides, `I::Item`, is lent as one of its own is.
+		if declared.any((ty) => self.program.types.lendsFunctionValue(ty, tys)) then
+			self.report(
+				Diagnostic::error(FN_VALUE_REF, "a function value cannot be lent by generic code", span, "`\(name)` would lend a function value, behind a reference").withNote(
+					"a function value is code alone, and a reference to one would be read as a closure, an environment and its code",
+				).withHelp("take the function values by copy, as `copies()` walks them"),
+			)
 	}
 
 	/// `printf(format, name, count)`: the declared parameters are checked as
@@ -819,9 +859,20 @@ extend Lowerer {
 				span: all[i].span,
 				default: all[i].default.clone(),
 				implicit: all[i].implicit,
+				trailing: all[i].trailing,
+				emptyDefault: all[i].emptyDefault,
 			))
 
-		val matched = self.matchArguments(slots, args, names, "parameter", name)
+		// The lambda the braces hold, where they are given to a function.
+		val (given, refused) = self.bracedArguments(slots, args, names)
+		val args = &given
+		var matched = self.matchArguments(slots, args, names, "parameter", name)
+		if refused is .Some(arg) then
+			matched.refuse(arg)
+
+		self.trailingInParens(slots, matched, args, names, item.span)
+		self.emptyBraces(slots, args, names)
+		val claimed = self.claimSecondPair(callee, slots, matched, names, item.span, name)
 		for slot in matched.named do
 			self.state.body.namedArguments.push((callee, (taken + slot) as u32))
 
@@ -835,7 +886,7 @@ extend Lowerer {
 			if self.misreadComparison(a) then
 				misread = true
 
-		if !misread then
+		if !misread && !(claimed && self.missesOnlyBraced(slots, matched)) then
 			self.reportArgumentCount(name, slots, matched, names, sigSpan, item.span)
 
 		// The matched arguments, as written.
