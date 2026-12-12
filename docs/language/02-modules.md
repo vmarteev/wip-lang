@@ -449,6 +449,63 @@ package fn size(): i64 = 10
 - **A directory with no `package.wip`** builds as a program of its entry
   file's directory, depending on `std` alone.
 
+### Sources in a directory of their own
+
+A package's root module is the directory its `package.wip` is in, unless
+the package says where its sources are:
+
+```wip,run
+// file: src/main.wip
+import std::embed
+import board
+
+val TITLE: str = embed::text("../assets/title.txt")
+
+fn main() = {
+    assert(package::NAME == "game")
+    assert(board::cells() == 81)
+    assert(TITLE == "The Game\n")
+}
+
+// file: src/board/board.wip
+pub fn cells(): i64 = 81
+
+// file: package.wip
+@version("1.0.0")
+@sourceDir("src")
+package game
+
+// file: assets/title.txt
+The Game
+```
+
+- **`@sourceDir("src")`** makes `src/`, beside `package.wip`, the root
+  module: `src/main.wip` is the package's top level, and `src/board/` is
+  `board`. It is one directory, names joined by `/` that stay inside the
+  package, `"src"` or `"lib/wip"`; a whole path, a `..`, `"."` and a
+  directory that holds a `package.wip` of its own, which is another
+  package, are refused. A package that says nothing is laid out as one
+  always was.
+- **The package's root stays where `package.wip` is.** What names a file
+  of the package rather than a module is written from there: `@files`,
+  `@app`'s icon, a dependency's `path`, a repository's `dir` and
+  `package.lock`; a program built by naming its package is written there;
+  its tests run there, so a fixture a test reads while it runs is beside
+  `src/`, not in it; and a file embedded may be anywhere in the package,
+  as `../assets/title.txt` is above.
+- **What is beside the source directory is not the package's code.** A
+  `.wip` file beside `package.wip` is refused, since nothing would
+  compile it: it is the old layout, left behind. A directory beside
+  `src/`, `docs/` or `tools/`, is no part of the package, and a program in
+  it builds as one of its own directory; a program there that uses the
+  package is a package of its own that depends on it by `path`. An import
+  that finds no module, where a directory of its name is beside the
+  source directory, says so.
+- **A file in the source directory names its package,** as one beside
+  `package.wip` does: `wip run game/src/main.wip` builds `game`, as `wip
+  run game` does. The language server knows a file's package the same
+  way.
+
 ### A package from a repository
 
 A dependency may be a package in a git repository rather than a

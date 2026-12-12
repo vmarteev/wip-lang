@@ -1388,6 +1388,48 @@ fn main() = {
 }
 ```
 
+Among those, a lambda whose parameters' types name a type argument
+nothing has decided yet waits for the others, which may decide it: a
+lambda of no parameters says what it answers first. And a `.Variant`
+given where a function is expected is found in what that function
+answers, where that is known, its field then saying the type argument
+for what comes after it. So a function that hands on what its work
+answers reads the same whichever says the type, with the work in braces
+after the call:
+
+```wip,run
+enum Event {
+    Counted(n: i64)
+    Saved(result: Result<i64, String>)
+    Ignored
+}
+
+fn after<T>(done: &(value: T) => Event)(work: &() => T): Event = done(work())
+
+fn main() = {
+    // `() => 3` says that `T` is an `i64`, and then `(_)` is one.
+    assert(after((_) => .Ignored) { () => 3 } is .Ignored)
+    // `.Saved` says that `T` is a `Result<i64, String>`, so the work's
+    // `.Err` needs no type of its own, and its number no `.Ok`.
+    val written = 0
+    val saved = after(.Saved) { () =>
+        if written > 0 then written else .Err("nothing written")
+    }
+    assert(saved is .Saved(.Err(_)))
+}
+```
+
+Two lambdas that each wait for the other are told nothing, and the type
+is written at the call, `both<i64>(...)`:
+
+```wip,error=E0349
+fn both<T>(a: (x: T) => i64, b: (y: T) => i64): i64 = 0
+
+fn main() = {
+    val n = both((x) => 1, (y) => 2)
+}
+```
+
 What the call's value is expected to be says them too, as a `val`'s type
 does: `val numbers: Vec<i64> = json::decode(text)?`. The type expected
 passes through `?` to what the `Option` or the `Result` holds, and through

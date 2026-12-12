@@ -2,6 +2,38 @@
 
 Each version published, newest first.
 
+## 0.25.0 - 2026-12-11
+
+- **An argument waits for what decides its parameters' types:** among a
+  generic call's arguments, a lambda whose parameters' types name a type
+  argument nothing has decided yet is checked after the others, and a
+  `.Variant` given where a function is expected is found in what that
+  function answers, so `after((_) => .Ignored) { () => 3 }` and
+  `after(.Saved) { () => ... }` check where each was refused.
+- **A package's sources in a directory of their own:** `@sourceDir("src")`
+  in `package.wip` makes `src/` the package's root module, and a package
+  that says nothing is laid out as before. What `@files`, the app's icon,
+  embedded files, the built program and the tests' directory are written
+  from stays where `package.wip` is. A wrong `@sourceDir`, or a `.wip`
+  file beside `package.wip` where it is said, is refused with a message
+  of its own; a file in the sources finds its package as the nearest
+  `package.wip` above that names their directory, and the language
+  server takes a file outside them for a program of its own.
+- **A variant given where `never` is expected is refused:** `.Start` where
+  `never` was expected was passed over, and the compiler then panicked;
+  it is an error now, `never` having no values, and where an
+  implementation left out an interface's type whose default is `never`,
+  the note says so.
+- **`wip fmt` keeps a comment before a loop's, an arm's or a guard's one
+  statement:** a comment on its own line after `do`, `=>` or a guard's
+  `else` was moved into the statement or lost, and a loop so commented
+  was refused as formatting differently each time. Each comment now stays
+  above its statement, as after `then`.
+- **The gate passes on Windows again:** its check that a local package
+  wins over a remote one looked for the local package's path written
+  with `/`, and `wip package resolve` writes it as the system does,
+  `..\tui` on Windows, so CI's Windows runners failed it.
+
 ## 0.24.0 - 2026-12-07
 
 **What a call is about, in braces after it:** the parameter a function

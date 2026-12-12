@@ -1,7 +1,6 @@
 #!/bin/bash
 # Everything that must pass before a commit: the generated tables as their
-# scripts write them, the editors' grammar, nothing pointing at a private
-# document, the compiler built twice — by the `wip` it is given, then by
+# scripts write them, the editors' grammar, the compiler built twice — by the `wip` it is given, then by
 # itself — the two writing the same bitcode for it, the Wip that is ours to
 # lay out in `wip fmt`'s layout, and the gate's checks of `wip`,
 # `tests/gate`, on the second. Prints ALL OK when they all pass, and how
@@ -201,14 +200,16 @@ else
     say "editors' grammar" "skipped: no tree-sitter"
 fi
 
-# Nothing published points at a document that is not.
-step=$SECONDS
-if ! scripts/citations.sh >"$out/citations" 2>&1; then
-    say "citations" "FAILED" $((SECONDS - step))
-    cat "$out/citations"
-    failed=1
-else
-    say "citations" "ok" $((SECONDS - step))
+# A check the checkout keeps to itself, where it has it.
+if [ -f scripts/citations.sh ]; then
+    step=$SECONDS
+    if ! scripts/citations.sh >"$out/citations" 2>&1; then
+        say "citations" "FAILED" $((SECONDS - step))
+        cat "$out/citations"
+        failed=1
+    else
+        say "citations" "ok" $((SECONDS - step))
+    fi
 fi
 
 # The gate, on stage 2: every check, each saying how many items it ran,

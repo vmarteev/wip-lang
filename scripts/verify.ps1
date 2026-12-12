@@ -7,8 +7,8 @@
 # the powers of ten, where there is Python; and the gate's checks on stage
 # 2, every one, or those named, but iOS's, which needs a Mac, and the
 # debugger's.
-# The editors' grammar and the citations are bash's, and the same answer
-# everywhere: a Unix checks them. Prints ALL OK when they all pass.
+# The editors' grammar is bash's, and the same answer everywhere: a Unix
+# checks it. Prints ALL OK when they all pass.
 #
 #   powershell -File scripts\verify.ps1 [CHECK…]
 #
@@ -137,7 +137,6 @@ if (Ran $wip @('run', 'tools\unicode\main.wip', '--check') "$out\unicode") {
 	Say "Unicode's tables" 'FAILED' $step; Get-Content "$out\unicode"; $failed = $true
 }
 Say "editors' grammar" 'skipped: checked on a Unix' $null
-Say 'citations' 'skipped: checked on a Unix' $null
 
 if (Test-Path "$out\gate.exe") {
 	$step = Get-Date

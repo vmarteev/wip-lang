@@ -43,9 +43,10 @@ Apple target — are compiled and linked with it ([page 11](11-c.md)).
 A package — a directory with a `package.wip` — is built by naming it:
 `wip build game` compiles `game` and every package it depends on, from
 source, into one program named `game`, written in the package's root:
-`game/game`, which is `./game` when the command is typed there. A
-repository of several packages is built one package at a time, from its
-root:
+`game/game`, which is `./game` when the command is typed there. A file of
+the package names it too: one beside its `package.wip`, or in the
+directory its `@sourceDir` names ([page 2](02-modules.md)). A repository of
+several packages is built one package at a time, from its root:
 
 ```sh
 wip build game                   # writes game/game
@@ -561,8 +562,9 @@ test board::aFullBoardEndsTheGame ... ok
 
 A test outside the root module is named by its module. `wip test main.wip
 board` runs only the tests whose name holds `board`. A package's tests run
-in the package's root, so a path a test names — a fixture beside it — is
-the package's wherever the command is typed; a program without a
+in the package's root, where its `package.wip` is, so a path a test
+names — a fixture beside it — is the package's wherever the command is
+typed, and is beside the source directory where the package names one; a program without a
 `package.wip` runs them where the command is typed.
 
 Each test runs in a process of its own: the test program, run again with
