@@ -1,6 +1,6 @@
 # todo
 
-A to-do list on the command line, kept in a text file.
+A command-line to-do list, stored in a text file.
 
 ```sh
 wip build examples/todo/main.wip -o todo
@@ -12,18 +12,19 @@ wip build examples/todo/main.wip -o todo
 wip test examples/todo/main.wip
 ```
 
-The list is kept in `todo.txt` in the current directory, or in the file
-`-f` or `$TODO_FILE` names: one item to a line, `[x] ` before one that is
-done.
+The list is stored in `todo.txt` in the current directory, or in the file
+given by `-f` or by the `$TODO_FILE` environment variable. Each item is a
+line, and finished items start with `[x] `.
 
-What it shows:
+What it demonstrates:
 
 - **Subcommands with `std::args`:** the options before the command are
-  read, the command is a positional argument, and the same `Arguments`
-  then reads what that command takes — `list --all`, `done 2`, or, for
-  `add`, the rest of the words as they are.
-- **Structs and enums of the program's own,** an error type for each
-  part, and `From` so that `?` turns one into the other.
-- **A `match` on text,** for the command.
+  parsed first, the command itself is a positional argument, and the same
+  `Arguments` value then parses the command's own arguments: `list --all`,
+  `done 2`, or, for `add`, the remaining words exactly as given.
+- **Custom structs and enums,** an error type for each part of the
+  program, and `From` implementations so that `?` converts one error into
+  another.
+- **A `match` on strings** to pick the command.
 - **A module with no input or output,** `list.wip`, which the tests in
-  `list.test.wip` use directly.
+  `list.test.wip` call directly.

@@ -1,20 +1,28 @@
 # 1. Values and types
 
-Every value has a type, and every type is known where the value is written.
-Nothing that may change a value is converted on its own: an integer is
-taken as a wider integer type that holds every value of it, and any other
-conversion of a number is written `as`.
+This page describes Wip's types: numbers, `bool` and `char`, text,
+arrays and slices, tuples, structs, enums, aliases and generic types.
+
+Every value has a type, and the compiler knows every type at the point
+where the value is written. Wip never converts a value implicitly in a way
+that could change it. The one implicit conversion of a number is
+*widening*: an integer converts to a wider integer type that can hold all
+of its values. You write every other conversion of a number with `as`.
 
 ## Numbers
 
-The integers are `i8`, `i16`, `i32`, `i64`, `i128` and `isize`, and `u8`,
-`u16`, `u32`, `u64`, `u128` and `usize`. The floats are `f32` and `f64`.
-None of the names is a keyword.
+The signed integer types are `i8`, `i16`, `i32`, `i64`, `i128` and
+`isize`, and the unsigned ones are `u8`, `u16`, `u32`, `u64`, `u128` and
+`usize`. The floating-point types are `f32` and `f64`. None of these names
+is a keyword.
 
-Each integer type's smallest and largest values are constants of the
-type, `MIN` and `MAX`. A float type has `INFINITY` and `NAN`, `MAX`, its
-largest finite value, `MIN`, that value's negative, and `EPSILON`, how
-far 1 is from the next larger:
+Each integer type has the constants `MIN` and `MAX`, its smallest and
+largest values. Each float type has these constants:
+
+- `INFINITY` and `NAN`;
+- `MAX`, its largest finite value;
+- `MIN`, the negative of `MAX`;
+- `EPSILON`, the distance from 1 to the next larger value.
 
 ```wip,run
 assert(i64::MAX == 9223372036854775807 && u8::MAX == 255 && i8::MIN == -128)
@@ -23,9 +31,10 @@ assert(f64::INFINITY > f64::MAX && f32::NAN.isNaN())
 assert(1.0 + f64::EPSILON > 1.0 && 1.0 + f64::EPSILON / 2.0 == 1.0)
 ```
 
-A literal takes the type expected of it — the other operand's beside an
-operator, the other branch's in an `if` ([page 4](04-expressions.md)) —
-and `i64` where nothing expects anything:
+A literal takes the type expected of it, its *expected type*. Next to an
+operator, that is the type of the other operand. In an `if`, it is the type
+of the other branch ([page 4](04-expressions.md)). If nothing expects a
+particular type, an integer literal is an `i64`:
 
 ```wip,run
 val count = 3 // i64, since nothing says otherwise
@@ -36,15 +45,19 @@ assert(small == 3)
 assert(ratio > 0.0)
 ```
 
-An integer literal takes a float type expected of it as it takes an
-integer type, where the float holds its value exactly: every whole number
-up to 2²⁴ for an `f32` and up to 2⁵³ for an `f64`, and past that only
-those it holds without rounding. One it would round is an error; written
-as a float literal, `16777217.0`, it says it is rounded. Arithmetic of
-literals is of the type expected of it, so `1 / 3` of an `f32` is a third,
-as `1.0 / 3.0` is. Where literals take their type from each other — an
-`if`'s branches, a list's elements, the two operands — and a float is
-among them, the integers are floats too:
+An integer literal can take an expected float type in the same way, as
+long as the float type holds the literal's value exactly. An `f32` holds
+every whole number up to 2²⁴, and an `f64` every whole number up to 2⁵³.
+Past those limits, a float type holds only some whole numbers without
+rounding. An integer literal that would be rounded is an error. If you
+write it as a float literal instead, such as `16777217.0`, you state that
+rounding is acceptable.
+
+Arithmetic on literals is done in the expected type, so `1 / 3` as an
+`f32` is a third, just as `1.0 / 3.0` is. When literals take their type
+from each other (the branches of an `if`, the elements of a list, or the
+two operands of an operator) and one of them is a float, the integer
+literals become floats too:
 
 ```wip,run
 struct Color {
@@ -61,19 +74,20 @@ fn main() = {
 }
 ```
 
-Beside an operator, on either side, so does what takes its type as a
-literal does: a literal in parentheses, an `if`, a `match` or a block of
-literals. `(if c then 1.0 else -1.0) * x` is of `x`'s type, as `x * (if c
-then 1.0 else -1.0)` is.
+The same applies, on either side of an operator, to any expression that
+takes its type the way a literal does: a literal in parentheses, or an
+`if`, a `match` or a block made of literals. `(if c then 1.0 else -1.0) * x`
+has the type of `x`, and so does `x * (if c then 1.0 else -1.0)`.
 
-A variable whose value is such a literal is one until the first place
-after it that names it, and takes the type the literal would take there:
-beside an operand, an argument, a field, a `return`, a place lent, or a
-value assigned to it. So naming a number does not change what it is.
-Where that first place says nothing of a type — a method called on it, a
-shift's amount, a lambda, an integer that widens to the other operand's —
-it is `i64` or `f64`, and a later use that wants another is an error that
-says where the first use was:
+A variable initialized with such a literal stays untyped until its first
+use. It then takes the type the literal would take at that use: next to
+another operand, as an argument, as a field, in a `return`, as a place
+passed by reference, or with a value assigned to the variable. So giving a
+number a name does not change its type. If the first use implies no type,
+the variable is an `i64` or an `f64`. That is the case for a method called
+on it, a shift amount, a use in a lambda, and an integer that widens to
+the other operand's type. A later use that requires another type is then
+an error, and the message points to where the first use was:
 
 ```wip,run
 fn half(x: f32): f32 = x / 2
@@ -91,16 +105,20 @@ fn main() = {
 }
 ```
 
-An integer constant is as the literal it stands for: where an integer of
-another type is expected, or beside one in an operator, it is that type,
-if its value fits, and an error if it does not. A constant is a top-level
-`val`, or an expression of constants and literals with the arithmetic,
-bitwise and shift operators — not one `@comptime` code works out, and not
-an `as`, which says its type already. Its value cannot change, so nothing
-can be lost, and it says nothing a reader needs; where the program
-computes a value, `as` still says where it changes type. A constant
-where nothing is expected keeps its own type, and an integer constant
-is not a float where one is expected, as a literal is: `as` makes it one.
+An integer constant behaves like the literal it stands for. Where an
+integer of another type is expected, or the other operand of an operator
+is one, the constant takes that type if its value fits, and is an error
+if it does not. Here, a constant is a top-level `val`, or an expression of
+constants and literals using the arithmetic, bitwise and shift operators.
+A value computed by `@comptime` code does not count, and neither does an
+`as` expression, which already states its type.
+
+A constant's value cannot change, so the conversion cannot lose anything,
+and an `as` would tell the reader nothing they need. When the program
+computes a value, `as` still marks where the value changes type. A
+constant where no type is expected keeps its own type. Unlike a literal,
+an integer constant does not become a float where a float is expected:
+you convert it with `as`.
 
 ```wip,run
 val GRAPHICS: i32 = 1
@@ -115,18 +133,28 @@ fn main() = {
 }
 ```
 
-An integer the program computes is taken as a wider integer type where
-that type holds every value of it, with no `as`: an unsigned type as a
-wider unsigned or signed one, a signed type as a wider signed one. Where
-a type is expected — an argument, a field, an element, an assignment, a
-`return` — it widens to it; beside a wider operand of an operator it
-widens, and the operation is the wider type's; and the branches of an
-`if`, the arms of a `match` and the elements of an array are of the type
-that holds them all. Nothing widens from a signed type to an unsigned
-one, between two types of one width (`i64` and `u64`), from an integer to
-a float, or to a `usize` or an `isize` from more than 32 bits, the width
-an address may have; each of these is `as`, which marks a conversion that
-may lose something.
+An integer that the program computes converts to a wider integer type
+with no `as`, if that type holds all of its values. An unsigned type
+widens to a wider unsigned or signed type, and a signed type widens to a
+wider signed type. Widening happens in three situations:
+
+- Where a type is expected (an argument, a field, an element, an
+  assignment, a `return`), the integer widens to that type.
+- Next to a wider operand of an operator, the integer widens, and the
+  operation is done in the wider type.
+- The branches of an `if`, the arms of a `match` and the elements of an
+  array take the type that holds them all.
+
+Nothing widens in these cases:
+
+- from a signed type to an unsigned one;
+- between two types of the same width (`i64` and `u64`);
+- from an integer to a float;
+- to a `usize` or an `isize` from a type of more than 32 bits, the width
+  an address may have.
+
+Each of these needs `as`, which marks a conversion that may lose
+information.
 
 ```wip,run
 fn area(width: i64, height: i64): i64 = width * height
@@ -142,12 +170,12 @@ fn main() = {
 }
 ```
 
-An operation is done in its operands' type, and what is expected of its
-answer does not reach into it: `val total: i64 = count * 2` of a `u8`
-multiplies as `u8`s, and widens the product. Where an operator's answer is
-widened so, it is a warning (E0366), whose fix widens an operand, so the
-work is done in the wider type; a cast of the answer says the narrow work
-is meant.
+An operation is done in the type of its operands, whatever type is
+expected of its result. If `count` is a `u8`, `val total: i64 = count * 2`
+multiplies as `u8` values and then widens the product. The compiler warns
+when it widens an operator's result this way (E0366). The fix widens an
+operand instead, so that the operation is done in the wider type. If you
+do mean the narrow operation, cast the result to say so.
 
 ```wip,run
 val count: u8 = 200
@@ -160,9 +188,9 @@ val n: i64 = -1
 val size: u64 = n
 ```
 
-Arithmetic that cannot hold its answer panics. Where wrapping
-is what a program wants — a hash, a random number — it says so with `+%`,
-`-%` and `*%`:
+Arithmetic whose result does not fit in its type panics. If you want
+wrapping arithmetic, as for a hash or a random number, write `+%`, `-%`
+and `*%`:
 
 ```wip,run
 var state: u64 = 14695981039346656037
@@ -170,9 +198,10 @@ state = state *% 1099511628211
 assert(state != 0)
 ```
 
-A constant is worked out where it is written, to what the program would
-compute, so a constant whose arithmetic cannot hold its answer is refused
-there (E0310), as one that divides by zero is:
+The compiler computes a constant at compile time, where it is written,
+and gets the value the program would compute. So the compiler rejects a
+constant whose arithmetic overflows (E0310), just as it rejects one that
+divides by zero:
 
 ```wip,error=E0310
 val LAST: u8 = 250
@@ -181,12 +210,14 @@ val NEXT: u8 = LAST + 10
 fn main() = {}
 ```
 
-Where a program asks whether the answer fits, every integer type has
-`checkedAdd`, `checkedSub`, `checkedMul`, `checkedDiv`, `checkedRem`,
-`checkedNeg` and `checkedShl`, which answer nothing where the operator
-would panic — a division by zero too — and `saturatingAdd`,
-`saturatingSub` and `saturatingMul`, which answer the least or the
-greatest value there is instead:
+If a program needs to check whether a result fits, every integer type
+has two families of methods:
+
+- `checkedAdd`, `checkedSub`, `checkedMul`, `checkedDiv`, `checkedRem`,
+  `checkedNeg` and `checkedShl` return nothing (`.None`) where the
+  operator would panic, including on a division by zero.
+- `saturatingAdd`, `saturatingSub` and `saturatingMul` return the
+  smallest or the largest value of the type instead.
 
 ```wip,run
 val count: u8 = 200
@@ -195,13 +226,14 @@ assert(count.saturatingAdd(100) == 255 && (3 as u8).saturatingSub(5) == 0)
 assert((7 as i64).checkedDiv(0) == .None)
 ```
 
-`as` converts between number types. An integer made another integer
-type is the same number: where the type cannot hold it — a narrower type
-too small for it, or the other sign — the program panics with the value,
-as arithmetic that does not fit does, and a constant that does not fit is
-refused where it is written (E0310). A float rounds to the nearest the
-type holds, and a float made an integer drops its fraction and stops at
-the type's least or greatest value, `NaN` at 0:
+`as` converts between number types. Converting an integer to another
+integer type keeps the same number. If the target type cannot hold it,
+because the type is too narrow or has the other sign, the program panics
+and reports the value, as it does for arithmetic that does not fit. The
+compiler rejects a constant that does not fit where it is written
+(E0310). A conversion to a float rounds to the nearest value the type
+holds. A float converted to an integer drops its fraction and stops at the
+type's smallest or largest value, and `NaN` converts to 0:
 
 ```wip,run
 val n = 200
@@ -215,26 +247,36 @@ assert(1e20 as i64 == 9223372036854775807)
 val small = 300 as u8
 ```
 
-A cast to the type a value already has converts nothing, and is a warning
-whose fix takes it away (E0490). It is given where the value says its type
-itself, a variable, a field, a call or an operator on one, and not where
-the cast decides it: a literal or a constant cast takes its type from the
-cast, and would take another from what is beside it once the cast is gone.
-Nor where the type may be another on another target: a value of C's
-`long`, which is an `i64` on a Mac and an `i32` on Windows, of an alias
-of it or one each target declares for itself, or of a function each
-target declares for itself. A value is warned of only where what its type
-comes from is followed to where the type was written, so a call whose
-result names a type parameter, as an element taken from a `Vec`, a block
-or a branch keeps its cast.
+A cast to the type a value already has converts nothing. The compiler
+warns about it (E0490), and the fix removes the cast. The warning applies
+only where the value states its type itself: a variable, a field, a call,
+or an operator applied to one of these. It does not apply where the cast
+decides the type. A cast literal or constant takes its type from the cast,
+and without the cast it would take another type from its surroundings.
 
-`as%` makes an integer, or a character, another integer type by keeping
-its low bits and reading them in that type: the value modulo 2 to the
-type's width. It is for a cut that is meant — a byte taken out of a word,
-the same bits read with the other sign — and says so where it is written,
-as `+%` does for arithmetic. Where nothing can be cut — a type that holds
-every value, or a constant that fits — it is a warning (E0371), whose fix
-writes `as`; a float has no bits to cut, so `as%` of one is refused.
+The warning also does not apply where the type may differ on another
+target:
+
+- a value of C's `long`, which is an `i64` on a Mac and an `i32` on
+  Windows;
+- a value of an alias of `long`, or of an alias that each target declares
+  for itself;
+- the result of a function that each target declares for itself.
+
+The compiler warns about a value only if it can follow the value's type
+back to where the type was written. So the cast stays on a call whose
+return type names a type parameter (such as an element taken from a
+`Vec`), on a block, and on a branch.
+
+`as%` converts an integer, or a character, to another integer type by
+keeping its low bits and reading them in that type. The result is the
+value modulo 2 to the power of the type's width. Use it when you mean to
+truncate, as when you take a byte out of a word or read the same bits with
+the other sign. Like `+%` for arithmetic, it makes that intent visible
+where it is written. If nothing can be truncated, because the target type
+holds every value or the value is a constant that fits, the compiler warns
+(E0371), and the fix writes `as`. A float has no bits to truncate, so the
+compiler rejects `as%` on a float.
 
 ```wip,run
 val n = 300
@@ -246,11 +288,11 @@ val all: u64 = 0xFFFF_FFFF_FFFF_FFFF
 assert(all as% i64 == -1)
 ```
 
-A float's bits are an unsigned integer of its width, and back:
-`x.toBits()` and `f64::fromBits(bits)`, `f32`'s likewise. The float
-methods — `sqrt`, `floor`, `round`, `abs`, `min` and the rest — give the
-same bits on every machine, and in a `@comptime` constant as when the
-program runs:
+`x.toBits()` returns a float's bits as an unsigned integer of the same
+width, and `f64::fromBits(bits)` converts them back; `f32` has the same
+pair. The float methods, such as `sqrt`, `floor`, `round`, `abs` and
+`min`, produce the same bits on every machine, and the same bits in a
+`@comptime` constant as at run time:
 
 ```wip,run
 assert((1.0).toBits() == 0x3FF0000000000000)
@@ -258,28 +300,30 @@ assert(f64::fromBits(0x4000000000000000) == 2.0)
 assert((-2.5).round() == -3.0 && (2.0).sqrt() == 1.4142135623730951)
 ```
 
-`x.mulAdd(a, b)` is `x * a + b` rounded once, where the two operations
-would round twice: the processor's fused multiply-add.
-The compiler never makes one of the other, since the answers differ:
+`x.mulAdd(a, b)` computes `x * a + b` with a single rounding, where the
+two separate operations would round twice. It is the processor's fused
+multiply-add. Because the results differ, the compiler never replaces one
+form with the other:
 
 ```wip,run
 assert((0.1).mulAdd(10.0, -1.0) == 5.551115123125783e-17)
 assert(0.1 * 10.0 - 1.0 == 0.0)
 ```
 
-An integer's bits are counted, turned and reordered by methods every
-integer type has, each one instruction of the processor's:
+Every integer type has methods that count, rotate and reorder its bits.
+Each one compiles to a single processor instruction:
 
-| Method | Answers |
+| Method | Returns |
 |---|---|
 | `x.countOnes()` | how many of its bits are one |
-| `x.leadingZeros()`, `x.trailingZeros()` | how many zeros come before its highest one bit, and after its lowest; its width, for 0 |
-| `x.rotateLeft(n)`, `x.rotateRight(n)` | its bits turned by `n`, those that leave one end coming in at the other |
-| `x.swapBytes()`, `x.reverseBits()` | its bytes, and its bits, in the other order |
+| `x.leadingZeros()`, `x.trailingZeros()` | how many zero bits come before its highest one bit, and after its lowest; its width, for 0 |
+| `x.rotateLeft(n)`, `x.rotateRight(n)` | its bits rotated by `n`, with the bits that leave one end coming in at the other |
+| `x.swapBytes()`, `x.reverseBits()` | its bytes, and its bits, in reverse order |
 
-An answer is the type of the number, a count too, so that a count is a
-shift's amount as it is. A rotation takes its amount modulo the width, as
-a shift does, and a signed number's bits are its two's complement:
+Each method returns a value of the number's own type, even a count, so
+that you can use a count directly as a shift amount. A rotation takes its
+amount modulo the width, as a shift does. The bits of a signed number are
+its two's complement representation:
 
 ```wip,run
 val set: u64 = 0b1011_0000
@@ -296,8 +340,9 @@ assert(1 << (64 - (size - 1).leadingZeros()) == 1024)
 
 ## `bool` and `char`
 
-`bool` is `true` or `false`, and is what `if` and `while` take. A `char` is
-one Unicode scalar value, written in single quotes, and is 32 bits wide:
+A `bool` is `true` or `false`, and is the type of the condition that `if`
+and `while` take. A `char` is one Unicode scalar value, written in single
+quotes. It is 32 bits wide:
 
 ```wip,run
 val letter = 'A'
@@ -307,11 +352,12 @@ assert(letter as u32 == 65)
 assert(emoji as u32 == 128578)
 ```
 
-A text's bytes are `u8`s, and `b'x'` is the byte of an ASCII character,
-with the escapes a character has. It is a `u8`, and a
-character that is not ASCII, being more than one byte, is not one. A
-character literal made a byte, `'/' as u8`, is warned of with the fix
-that writes `b'/'`, which says it in one token and cannot fail:
+The bytes of text are `u8` values. `b'x'` is the byte of an ASCII
+character, and accepts the same escapes as a character literal. Its type
+is `u8`. A character outside ASCII takes more than one byte, so you cannot
+write it this way. If you convert a character literal to a byte, as in
+`'/' as u8`, the compiler warns, and the fix writes `b'/'`, which states the
+same in one token and cannot fail:
 
 ```wip,run
 val path = "usr/bin"
@@ -321,12 +367,13 @@ assert(path[0] - b'a' + b'A' == b'U')
 
 ## Text
 
-`str` is a view of bytes that belong to something else: a literal, or part
-of a `String`. It knows its length, it is not zero-terminated, and copying
-one copies the view rather than the bytes.
+Wip has two text types. `str` is a *view* (a value that borrows) of bytes
+that belong to something else: a literal, or part of a `String`. A `str`
+knows its length and is not zero-terminated. Copying a `str` copies the
+view, not the bytes.
 
-`String` owns its bytes and can grow. Text written between `\(` and `)` in a
-literal builds one:
+`String` owns its bytes and can grow. A literal with an expression written
+between `\(` and `)` (interpolation) builds a `String`:
 
 ```wip,run
 val name = "world"
@@ -339,16 +386,25 @@ val built = "\(greeting.len()) bytes"
 assert(built == "12 bytes")
 ```
 
-Text becomes a `String` where one is expected, copied: a literal, as a
-number takes the type expected of it, and any other `str` — a parameter, a
-piece of a line, what a call answers. That is a field, an argument, what a
-function answers, an element pushed, a variable declared or assigned as a
-`String`. Where nothing expects a `String`, text is a `str`, which costs
-nothing. So `String::of(text)` written where a `String` is expected says
-what the type already does, and is a warning, whose fix writes the text
-alone (E0483), and so is a literal's `toString()` there, or where an
-`Option<String>` is, whose fix writes the literal alone (E0491); where nothing else says it, `val name =
-String::of(line)`, the call is what makes the value a `String`, and stays.
+Text is copied into a new `String` where a `String` is expected. This
+applies to a literal, just as a number literal takes its expected type,
+and to any other `str`, such as a parameter, a piece of a line, or a
+call's return value. A `String` is expected in these positions:
+
+- a field;
+- an argument;
+- a function's return value;
+- an element pushed onto a collection;
+- a variable declared or assigned as a `String`.
+
+Where nothing expects a `String`, text is a `str`, which costs nothing. So
+`String::of(text)` where a `String` is expected repeats what the type
+already states. The compiler warns about it (E0483), and the fix writes
+the text alone. The compiler also warns about a literal's `toString()` in
+that position, or where an `Option<String>` is expected (E0491); that fix
+writes the literal alone. Where nothing else states the type, as in
+`val name = String::of(line)`, the call is what makes the value a
+`String`, so it stays.
 
 ```wip,run
 struct Dialog {
@@ -367,17 +423,19 @@ fn main() = {
 }
 ```
 
-The copy owns its bytes, so it outlives the text it was made from. Where
-the text is the whole of a `String` the function is done with, the
-`String` itself is given, and moved; copying it there is a warning.
+The copy owns its bytes, so it can outlive the text it was made from. If
+the text is an entire `String` that the function no longer needs, the
+`String` itself is moved instead, and the compiler warns about a copy
+there.
 
-Text of several lines is a **text block**: the lines between two `"""`s,
-the opening one ending its line and the closing one beginning its own.
-The closing `"""`'s indentation is taken off every line,
-so the text is indented with the code around it; quotes need no escape,
-and `\(…)` works as in a string. The line breaks after the opening and
-before the closing are not part of the text, and neither is space at the
-end of a line, unless an escape such as `\t` writes it:
+You write text that spans several lines as a **text block**: the lines
+between two `"""` delimiters. The opening `"""` ends its line, and the
+closing `"""` begins its own. The compiler removes the closing
+delimiter's indentation from every line, so you can indent the text along
+with the code around it. Quotes need no escape, and `\(…)` interpolates as
+in a string. The text does not include the line break after the opening
+delimiter or the one before the closing delimiter. Nor does it include
+space at the end of a line, unless an escape such as `\t` writes it:
 
 ```wip,run
 val name = "pacman"
@@ -389,16 +447,17 @@ val json = """
 assert(json == "{\n  \"name\": \"pacman\"\n}")
 ```
 
-A `str` compares, hashes and prints as its bytes, and a `String` compares
-with a `str` directly, as above. [Page 10](10-library.md) has what else they
-do; `cstring`, which C uses, is on [page 11](11-c.md).
+A `str` compares, hashes and prints as its bytes, and you can compare a
+`String` with a `str` directly, as above. [Page 10](10-library.md)
+describes what else they can do. `cstring`, the text type C uses, is on
+[page 11](11-c.md).
 
 ## Arrays and slices
 
-An array holds a fixed number of values, and its length is part of its type:
-`[i64; 3]`. A slice, `&[T]`, is a view of some of them, with its length
-carried beside the pointer. An array becomes a slice where
-one is expected.
+An array holds a fixed number of values, and its length is part of its
+type: `[i64; 3]`. A slice, `&[T]`, is a view of a run of elements, with
+its length stored beside the pointer. An array converts to a slice where a
+slice is expected.
 
 ```wip,run
 fn total(values: &[i64]): i64 = {
@@ -419,10 +478,10 @@ fn main() = {
 }
 ```
 
-An index is an integer of any type, and so are a range's bounds:
-what is checked is its value, against the length, so a
-`u8` read from one table indexes the next as it is. One too large for an
-`i64` is past every length, and is said so with what it was:
+An index can be an integer of any type, and so can the bounds of a range.
+The program checks the index's value against the length, so a `u8` read
+from one table can index the next table as it is. An index too large for
+an `i64` is past every length, and is reported as such, with its value:
 
 ```wip,run
 val SYMBOLS: [u16; 4] = [257, 258, 259, 260]
@@ -437,11 +496,11 @@ fn main() = {
 }
 ```
 
-An index outside the length panics, which is right where it is a
-mistake. Where being past the end is expected — a reader at the end of
-what it reads — `get(i)` asks instead: the element, by reference, or
-nothing where there is none. A negative position is nothing too, never
-counted from the end:
+An index outside the length panics, which is the right outcome when the
+index is a mistake. When going past the end is expected, as for a reader
+at the end of its input, use `get(i)` instead. It returns the element by
+reference, or nothing if there is none. A negative position also returns
+nothing; it never counts from the end:
 
 ```wip,run
 fn main() = {
@@ -457,11 +516,11 @@ fn main() = {
 }
 ```
 
-In a function that answers an `Option`, `x[i]?` is `x.get(i)?`: the
-element where there is one, and the function ends with nothing where there
-is none. Any container with a `get` is looked into so, a map by its key
-and an arena by its handle ([page 9](09-errors.md)). Where the element
-is itself an `Option`, a second `?` goes through it:
+In a function that returns an `Option`, `x[i]?` means `x.get(i)?`. It
+produces the element if there is one; if there is none, the function
+returns nothing. This works with any container that has a `get`, such as
+a map by its key or an arena by its handle ([page 9](09-errors.md)). If
+the element is itself an `Option`, a second `?` unwraps it too:
 
 ```wip,run
 fn third(numbers: &[i64]): Option<i64> = numbers[2]? + 1
@@ -481,15 +540,16 @@ fn main() = {
 }
 ```
 
-A slice is a reference: it is lent to a call, and may be kept in a local
-as a view is, while what it views does not change
-([page 7](07-references.md#a-reference-kept-as-a-view)).
+A slice is a reference. You pass it to a call by reference, and you can
+store it in a local variable, as you can a view, as long as what it views
+does not change ([page 7](07-references.md#a-reference-kept-as-a-view)).
 
-A container whose elements lie one after another — a `Vec`, a `String` as
-its bytes, anything that implements `Items` — is lent as them where a call
-expects a slice: `total(values)` is `total(values.items())`, and a `&var`
-parameter is lent them to be written. A generic `&[T]` finds its `T`
-there too:
+Some containers store their elements contiguously: a `Vec`, a `String`
+(as its bytes), and anything that implements `Items`. Where a call expects
+a slice, such a container passes its elements as one: `total(values)`
+means `total(values.items())`. A `&var` slice parameter receives the
+elements to write. A generic `&[T]` parameter infers its `T` from the
+container too:
 
 ```wip,run
 fn total(values: &[i64]): i64 = {
@@ -509,14 +569,15 @@ fn main() = {
 }
 ```
 
-Arrays and slices compare where their elements do: equal where they are
-as long and hold equal elements, and ordered as a dictionary orders words.
-An array, a slice, a buffer and a `Vec` of one element type
-compare with each other, either way round, as their elements, and a range
-of elements is an operand as it stands; nothing is built to compare with.
-A `Vec<String>` compares with a list of text, each `String` with the text
-beside it. They hash where their elements do
-too, so a `Vec` of arrays sorts and a `Set` of them can be kept.
+Arrays and slices can be compared if their elements can. Two are equal
+if they have the same length and equal elements, and they are ordered
+lexicographically, as a dictionary orders words. An array, a slice, a
+buffer and a `Vec` with the same element type compare with each other, in
+either order, element by element. A range of elements can be an operand
+as it is, and nothing is built for the comparison. A `Vec<String>`
+compares with a list of text, each `String` with the text in the same
+position. Arrays and slices can also be hashed if their elements can, so
+you can sort a `Vec` of arrays and store arrays in a `Set`.
 
 ```wip,run
 val a = [1, 2, 3]
@@ -531,11 +592,12 @@ val names: Vec<String> = ["ann", "bob"]
 assert(names == ["ann", "bob"])
 ```
 
-An array of one value repeated is `[value; count]`, the value copied
-into each element, so it is plain data. One whose elements differ, or
-own memory, is made by a function of each index, `madeBy((i) => …)`,
-called for each index in order, its length and element type those of the
-type expected:
+`[value; count]` creates an array of one value repeated. The value is
+copied into each element, so it is *plain data* (a value that owns no
+memory). To create an array whose elements differ, or own memory, pass a
+function of the index to `madeBy((i) => …)`. It calls the function for
+each index in order, and the array's length and element type come from
+the expected type:
 
 ```wip,run
 val squares: [i64; 4] = madeBy((i) => i * i)
@@ -545,13 +607,14 @@ lists[1].push("one")
 assert(lists[0].isEmpty() && lists[1].len() == 1)
 ```
 
-A value is at most 4 GiB, since its size is 32 bits: an array larger than
-that, or a struct whose fields add up past it, is refused where a value
-of it is (E0372), and an instance of a generic function that makes one
-says where it was made. What is larger is kept on the heap, as a `Vec`'s
-elements are. A length is an `i64`, as an index is, so one past the
-largest, 9223372036854775807, is refused where it is written (E0310),
-however little its elements take.
+A value can be at most 4 GiB, because its size is 32 bits. The compiler
+rejects an array larger than that, or a struct whose fields add up to
+more, wherever a value of that type appears (E0372). If an instance of a
+generic function creates such a value, the error reports where the
+instance was created. Store anything larger on the heap, as a `Vec`
+stores its elements. A length is an `i64`, like an index, so the compiler
+rejects a length larger than 9223372036854775807 where it is written
+(E0310), however small its elements are.
 
 ```wip,error=E0372
 fn main() = {
@@ -559,8 +622,8 @@ fn main() = {
 }
 ```
 
-A block of values whose size is known only when the program runs is written
-`own [value; count]`, and its type is `own<[T]>`:
+If the number of values is known only at run time, write
+`own [value; count]`. Its type is `own<[T]>`, a buffer on the heap:
 
 ```wip,run
 val count = 4
@@ -569,13 +632,14 @@ assert(zeros.len() == 4)
 assert(zeros[3] == 0)
 ```
 
-A list whose length is decided as it is built is written with statements
-among its elements that `yield`. `yield` hands a value to the list being
-built, and `if` and `for` are the statements they always are, adding what
-they yield; a branch that only yields is written after `then`, as one that
-only returns is. An array's length is part of its type, known where it is
-written, which such a list cannot have, so it is a `Vec<T>`, the growing
-list below:
+If a list's length is decided while it is built, write statements among
+its elements that `yield`. `yield` adds a value to the list being built.
+`if` and `for` are ordinary statements, and they add whatever they yield.
+You write a branch that only yields after `then`, just as you write a
+branch that only returns. An array's length is part of its type and must
+be known where the array is written, which is not possible for such a
+list. So a list that yields is a `Vec<T>`, the growable list described
+below:
 
 ```wip,run
 fn main() = {
@@ -600,9 +664,9 @@ fn main() = {
 }
 ```
 
-The elements are moved in. Written `own [ … ]`, or `own for`, the list of
-what one loop yields, it is an `own<[T]>` instead, a buffer that does not
-grow:
+The elements are moved into the list. If you write `own [ … ]`, or
+`own for` for the list of what one loop yields, the result is an
+`own<[T]>` instead: a buffer that does not grow:
 
 ```wip,run
 val evens = own for i in 0..10 do
@@ -611,9 +675,10 @@ val evens = own for i in 0..10 do
 assert(evens.len() == 5)
 ```
 
-A value beside a `yield`, as the other branch of an `if` or another arm of
-a `match`, is refused (E0477): the `if` is a statement, and the value
-would be dropped. `yield if c then a else b` yields either.
+The compiler rejects a value next to a `yield`, such as the other branch
+of an `if` or another arm of a `match` (E0477). The `if` is a statement,
+so the value would be discarded. To yield either value, write
+`yield if c then a else b`.
 
 ```wip,error=E0477
 fn main() = {
@@ -621,25 +686,33 @@ fn main() = {
 }
 ```
 
-`Vec<T>` is the growing one, and is the usual answer; it is on
-[page 10](10-library.md). A list literal takes the type expected of it,
-as text does: where a `Vec<T>` is expected — a field, an argument, what a
-function answers, a variable declared as one, the branches of an `if` —
-it is a vector, its values moved in, and where an `own<[T]>` is expected
-it is built on the heap. Each element is checked against the element
-type, so text in a `Vec<String>` is a `String`; `[]` is an empty vector,
-and a repeat and a list that yields are vectors too. Where another
-collection is expected, one that implements the prelude's `Collect<T>` —
-`Set`, `Map` of pairs, `Deque`, `PriorityQueue` of pairs, `String` of
-characters, or a type of a program's own — the list is that collection,
-made by its `collect` of the elements in the order they are written, so
-a `Set` keeps the first of equals and a `Map` the later value of a key
-([page 10](10-library.md#stdcollections)). Where nothing
-expects one, a list is an array, on the stack, and `Vec::of([1, 2, 3])`
-makes it a vector, since `of` expects a buffer; where a `Vec` is expected,
-the call says what the list already is, and is a warning, whose fix
-writes the list alone (E0484). `v.intoBuffer()` hands a
-vector's values back as an `own<[T]>`, neither moving a value.
+`Vec<T>` is the growable list, and the usual choice;
+[page 10](10-library.md) describes it. A list literal takes its expected
+type, as text does:
+
+- Where a `Vec<T>` is expected (a field, an argument, a function's return
+  value, a variable declared as a `Vec`, the branches of an `if`), the
+  list is a vector, and its values are moved in.
+- Where an `own<[T]>` is expected, the list is built on the heap.
+
+The compiler checks each element against the element type, so text in a
+`Vec<String>` becomes a `String`. `[]` is an empty vector, and a repeated
+value (`[value; count]`) and a list that yields are vectors too.
+
+Where another collection is expected, one that implements the prelude's
+`Collect<T>`, the list becomes that collection. Such collections include
+`Set`, `Map` (from pairs), `Deque`, `PriorityQueue` (from pairs), `String`
+(from characters), and types of your own. The collection is built by its
+`collect` from the elements in the order they are written, so a `Set`
+keeps the first of several equal elements, and a `Map` keeps the later
+value for a key ([page 10](10-library.md#stdcollections)).
+
+Where nothing expects a particular type, a list is an array, on the
+stack. `Vec::of([1, 2, 3])` turns it into a vector, because `of` expects a
+buffer. Where a `Vec` is expected, that call repeats what the list already
+is, so the compiler warns (E0484), and the fix writes the list alone.
+`v.intoBuffer()` returns a vector's values as an `own<[T]>`, without
+moving any of them.
 
 ```wip,run
 struct Call {
@@ -700,7 +773,7 @@ fn main() = {
 }
 ```
 
-A type that does not implement `Collect` is not made from a list:
+A list cannot become a type that does not implement `Collect`:
 
 ```wip,error=E0301
 import std::collections::{Arena}
@@ -712,8 +785,8 @@ fn main() = {
 
 ## Tuples
 
-Two to four values of any types, written `(a, b)`, are a tuple. Its elements
-are read by their number, and a tuple pattern takes it apart:
+A tuple groups two to four values of any types, written `(a, b)`. You
+read its elements by their number, and a tuple pattern takes it apart:
 
 ```wip,run
 val pair = (2, "two")
@@ -724,21 +797,23 @@ val (number, name) = pair
 assert(number == 2 && name == "two")
 ```
 
-A tuple is a struct the prelude declares — `Tuple2<A, B>` and its siblings —
-so anything true of a struct is true of it, but for one: a pattern takes a
-tuple apart by position, and a struct by its fields' names
-([page 5](05-patterns.md)).
+A tuple is a struct that the prelude declares (`Tuple2<A, B>` and its
+siblings), so everything true of a struct is true of a tuple, with one
+exception: a pattern takes a tuple apart by position, and a struct by its
+fields' names ([page 5](05-patterns.md)).
 
 ## Structs
 
-A struct is named fields, and is built as a variant is: its name, with the
-fields as a call's arguments, by a call's rules. Where there are two or
-more, each is named, a variable of a field's name too, which is written
-once, the name and its colon: `File(fileNo:, name: n)`, for `fileNo:
-fileNo` ([page 3](03-functions.md#arguments)). One field is given by
-position or by name. A field is private
-to the module unless it says `pub`, and may have a default, which a literal
-that leaves it out takes:
+A struct is a type made of named fields. You create a struct value the
+way you create an enum variant: write the struct's name, and pass the
+fields as arguments, following the rules for a call. If the struct has two
+or more fields, you name each one. If a variable has the same name as the
+field, you write the name once, followed by its colon:
+`File(fileNo:, name: n)` means `fileNo: fileNo`
+([page 3](03-functions.md#arguments)). A single field can be passed by
+position or by name. A field is private to its module unless it is marked
+`pub`. A field can have a default value, which a struct literal that
+leaves the field out uses:
 
 ```wip,run
 struct Ball {
@@ -760,11 +835,12 @@ fn main() = {
 }
 ```
 
-A field may be named by a keyword — `type`, `when`, `in` — as a format or
-a C header names it, since where a field's name stands nothing else can:
-declared, after `.`, and before the `:` of a literal's value or a
-pattern's. A keyword names nothing else, so a pattern binds such a field
-under a name of its own:
+A field can have a keyword as its name, such as `type`, `when` or `in`,
+to match the name a file format or a C header uses. This works because
+nothing else can appear where a field's name stands: in its declaration,
+after `.`, and before the `:` of a value in a literal or a pattern. A
+keyword cannot name anything else, so a pattern binds such a field under a
+name of its own:
 
 ```wip,run
 enum Kind {
@@ -785,15 +861,16 @@ fn main() = {
 }
 ```
 
-A field is changed through a `var` binding or a `&var`, as `age` is
-above, and by the module that declares the type: there, every field is
-read and written. `var` on a field says who else may write it. `pub var`
-lets any module write it, where `pub` alone lets them only read it
-([page 2](02-modules.md#what-pub-means)); `var` on a private field is
-refused (E0124), since nothing outside the module reaches it.
+You change a field through a `var` binding or a `&var` reference, as with
+`age` above. The module that declares the type can read and write every
+field. `var` on a field declares who else can write it: `pub var` lets any
+module write the field, while `pub` alone lets other modules only read it
+([page 2](02-modules.md#what-pub-means)). The compiler rejects `var` on a
+private field (E0124), since nothing outside the module can reach it.
 
-A default runs where the literal is, each time it leaves the field out,
-so it may be code — an empty list, a text — as well as a constant:
+A default is evaluated where the literal is, each time the literal leaves
+the field out. So a default can be code, such as an empty list or a piece
+of text, as well as a constant:
 
 ```wip,run
 struct Queue {
@@ -809,12 +886,13 @@ fn main() = {
 }
 ```
 
-`..base` takes each field the literal does not name from `base`, as the
-field written out would, `field: base.field`, before any default: plain
-data is copied, and a field that owns memory is moved out of `base`,
-whose fields the literal named stay its own. `base` may also be a value
-that is no place — a call, `..defaults()`, or a copy, `..m.clone()` —
-which the literal holds while it takes what it needs, and drops after:
+`..base` takes each field that the literal does not name from `base`, as
+if the field were written out as `field: base.field`, before any default
+applies. Plain data is copied, and a field that owns memory is moved out
+of `base`; the fields the literal names stay in `base`. `base` can also be
+a value that is not a *place* (a variable, field or element), such as a
+call, `..defaults()`, or a copy, `..m.clone()`. The literal holds that
+value while it takes the fields it needs, and drops it afterward:
 
 ```wip,run
 struct Job {
@@ -837,10 +915,11 @@ fn main() = {
 }
 ```
 
-Behind a reference, a field that owns memory cannot be moved out, as
-`name: base.name` cannot: the literal is built from a copy, `..base.clone()`,
-or from a value the function owns. And building a value writes every
-field, so `..` takes only the fields the literal's module may write.
+You cannot move a field that owns memory out from behind a reference,
+just as you cannot write `name: base.name` there. Build the literal from a
+copy, `..base.clone()`, or from a value the function owns instead. Also,
+building a value writes every field, so `..` takes only the fields that
+the literal's module can write.
 
 ```wip,error=E0405
 struct Job {
@@ -853,10 +932,10 @@ fn retried(job: &Job): Job = Job(done: false, ..job)
 fn main() = {}
 ```
 
-A struct with no fields is its name alone, as a variant with none is: the
-declaration ends at its line, and its value is built as any struct's is,
-`Csv()`. Such a type is one an interface is implemented for, for its own
-sake — a format, a strategy, a marker:
+A struct with no fields is declared as its name alone, as a variant with
+no fields is. The declaration ends at the end of its line, and you create
+its value as for any struct: `Csv()`. You use such a type to implement an
+interface for its own sake, as with a format, a strategy or a marker:
 
 ```wip,run
 interface Format {
@@ -879,19 +958,24 @@ fn main() = {
 }
 ```
 
-A `view struct` and an `extern struct` keep their braces: a struct with no
-fields borrows nothing, and C has no struct without members.
+A `view struct` and an `extern struct` keep their braces even when they
+have no fields: a struct with no fields borrows nothing, and C has no
+struct without members.
 
-A struct is laid out as C lays it out: its fields in the order written,
-each at a multiple of its own alignment, the struct as aligned as its most
-aligned field and its size a multiple of that. Two annotations say another
-layout, for what reads the bytes — a GPU, a file, a protocol — and change
-nothing a program computes from the fields. `@align(n)` on a field puts it
-at a multiple of `n`, and on a struct gives the struct alignment `n`; `n`
-is a power of two up to 4096, and wherever the value lives — a local, a
-field, an element of a `Vec`, an `own` — it lies at a multiple of it.
-`@packed` puts each field right after the one before, with no padding, and
-gives the struct alignment 1:
+A struct is laid out as C lays it out. Its fields come in the order
+written, each at a multiple of its own alignment. The struct is as aligned
+as its most aligned field, and its size is a multiple of that alignment.
+
+Two annotations request a different layout, for something that reads the
+bytes directly, such as a GPU, a file or a protocol. They change nothing
+that a program computes from the fields.
+
+- `@align(n)` on a field places the field at a multiple of `n`. On a
+  struct, it gives the struct alignment `n`. `n` is a power of two up to
+  4096. Wherever the value lives (a local, a field, an element of a `Vec`,
+  an `own`), it lies at a multiple of `n`.
+- `@packed` places each field directly after the previous one, with no
+  padding, and gives the struct alignment 1:
 
 ```wip,run
 import std::c
@@ -920,13 +1004,14 @@ fn main() = {
 }
 ```
 
-A field of a packed struct may lie at any address, and a reference is
-always aligned, so it is not lent to be written: `&var header.length` is
-refused, and the field is copied out, changed and written back. A shared
-`&header.length` lends a copy. A packed struct holds plain data — numbers,
-`bool`, `char`, pointers and structs of them — since what owns memory or
-borrows it is reached by reference. `@packed` and `@align` are not written
-on one struct.
+A field of a packed struct can lie at any address, but a reference is
+always aligned. So you cannot pass such a field as a mutable reference:
+the compiler rejects `&var header.length`. Instead, copy the field out,
+change it, and write it back. A shared `&header.length` passes a reference
+to a copy. A packed struct holds only plain data (numbers, `bool`, `char`,
+pointers, and structs of these), since a value that owns or borrows memory
+is reached by reference. You cannot write both `@packed` and `@align` on
+one struct.
 
 ```wip,error=E0453
 @packed
@@ -947,10 +1032,11 @@ fn main() = {
 
 ## Enums
 
-An enum is one of several variants, each of which may carry values. Where
-the type is known, a variant is written with a leading dot, as a type's
-function that makes one is called ([page 3](03-functions.md#methods));
-where none is, `.Some` and `.None` are the prelude's `Option`:
+An enum is a type whose value is one of several variants, each of which
+can carry values. Where the type is known, you write a variant with a
+leading dot, the same way you call a type's function that creates a value
+([page 3](03-functions.md#methods)). Where no type is known, `.Some` and
+`.None` are the variants of the prelude's `Option`:
 
 ```wip,run
 enum Shape {
@@ -975,21 +1061,23 @@ fn main() = {
 ```
 
 Where an `Option` or a `Result` is expected, a value of the type it holds
-is its `.Some` or its `.Ok`, and a variant the `Option` or the `Result` does
-not have is looked for in that type: `return .Array(items)` where a
-`Result<Json, E>` is expected is the `.Ok` of a `Json`. `.None` and
-`.Err(...)` are written, and are the wrapper's even where the type it holds
-has a `None` or an `Err` of its own, which is warned of
+becomes its `.Some` or its `.Ok`. A variant that the `Option` or the
+`Result` does not have is looked up in the held type:
+`return .Array(items)` where a `Result<Json, E>` is expected is the `.Ok`
+of a `Json`. You write `.None` and `.Err(...)` explicitly. They always
+mean the wrapper's variants, even if the held type has a `None` or an
+`Err` of its own, and the compiler warns about that case
 ([page 9](09-errors.md#a-value-where-one-is-expected)).
 
-A variant of one field, named by its path and not called, is the function
-from its field to its enum, as a type's function named by its path is a
-value ([page 3](03-functions.md#functions-as-values)): `HttpError::Io` is
-`(error: IoError) => HttpError`, its parameter named as the field is. It
-goes where a function or a closure is expected, and a generic enum's type
-arguments come from what is expected, `Option::Some` given to a map of
-numbers being `Option<i64>::Some`. One without fields is a value, and one
-of several is built naming each, so neither is a function:
+A variant with one field, named by its path and not called, is a function
+from its field to its enum, just as a type's function named by its path
+is a value ([page 3](03-functions.md#functions-as-values)). For example,
+`HttpError::Io` is `(error: IoError) => HttpError`, with its parameter
+named after the field. You can use it wherever a function or a closure is
+expected. A generic enum's type arguments come from the expected type:
+`Option::Some` passed to a map over numbers is `Option<i64>::Some`. A
+variant without fields is a value, and a variant with several fields is
+built by naming each one, so neither is a function:
 
 ```wip,run
 enum Failure {
@@ -1016,14 +1104,15 @@ fn main() = {
 }
 ```
 
-Where the function expected says the enum it answers, the variant is
-written with a dot, as where the enum is expected: `.Settings` where an
-`own<(action: SettingsAction) => TimerAction>` is expected is
-`TimerAction::Settings`. Where what the function answers is still being
-worked out, as `mapErr`'s is from the function given, the dot has no enum
-to name, and the variant is written by its path. A lambda that only wraps
-its parameter in such a variant, `(action) => .Settings(action:)`, is
-warned of, its fix the variant (E0478):
+If the expected function type declares the enum it returns, you can write
+the variant with a dot, as where the enum itself is expected: `.Settings`
+where an `own<(action: SettingsAction) => TimerAction>` is expected is
+`TimerAction::Settings`. If the function's return type is still being
+inferred, as `mapErr`'s is from the function passed to it, the dot has no
+enum to refer to, and you write the variant by its path. The compiler
+warns about a lambda that only wraps its parameter in such a variant, such
+as `(action) => .Settings(action:)`, and the fix replaces the lambda with
+the variant (E0478):
 
 ```wip,run
 enum Inner {
@@ -1055,9 +1144,9 @@ fn main() = {
 }
 ```
 
-A variant's field may have a default, which the variant takes where it is
-built without that field, as a struct's field and a parameter do.
-`()` takes every one:
+A variant's field can have a default, which the variant takes when it is
+built without that field, as a struct's field and a function's parameter
+do. `()` takes every default:
 
 ```wip,run
 enum Shape {
@@ -1077,11 +1166,11 @@ fn main() = {
 }
 ```
 
-A variant is built from another value the same way, `.Rect(width: 5,
-..shape)`, where `shape` is known to be that variant: in the arm of a
-`match` on it whose pattern is the variant, or in the block of an `is`
-test on it. Plain data is copied; where a field that owns memory is
-taken, the whole of `shape` is given up, as a `move fn`'s `self` is
+You can build a variant from another value the same way,
+`.Rect(width: 5, ..shape)`, when `shape` is known to be that variant: in
+the arm of a `match` on it whose pattern is the variant, or in the block
+of an `is` test on it. Plain data is copied. If a field that owns memory
+is taken, the whole of `shape` is moved, as a `move fn`'s `self` is
 here:
 
 ```wip,run
@@ -1105,7 +1194,8 @@ fn main() = {
 }
 ```
 
-Elsewhere the variant is not known, and `..` is refused (E0130):
+Elsewhere, the variant is not known, and the compiler rejects `..`
+(E0130):
 
 ```wip,error=E0130
 enum Thing {
@@ -1118,10 +1208,11 @@ fn turned(thing: Thing): Thing = .Lamp(turn: 90, ..thing)
 fn main() = {}
 ```
 
-An enum whose variants carry nothing is numbered in the order they are
-written. It compares and hashes by which variant it is without being told,
-since which name it is is all there is to compare, and it answers
-`count()`, `fromIndex(n)` and `all()`, every variant as an array:
+An enum whose variants carry no values is numbered in the order the
+variants are written. It can be compared and hashed by its variant without
+a `@derive`, since the variant is all there is to compare. It also has the
+methods `count()`, `fromIndex(n)` and `all()`, which returns every variant
+as an array:
 
 ```wip,run
 enum Colour {
@@ -1138,12 +1229,12 @@ fn main() = {
 }
 ```
 
-It is named as text too. `name()` is the name its variant is written with,
-a `str` the program keeps, so naming one allocates nothing; and
-`fromName(text)` is the variant whose name is `text`, exactly, or nothing.
-A spelling of the program's own is made from the name — a label in lower
-case is `name().toLowercase()` — and a derived `Text` still writes the
-literal, `.Green`:
+Such an enum also converts to and from text. `name()` returns the name the
+variant is written with, as a `str` stored in the program, so it allocates
+nothing. `fromName(text)` returns the variant whose name is exactly
+`text`, or nothing. For a spelling of your own, build it from the name: a
+lowercase label is `name().toLowercase()`. A derived `Text` still writes
+the literal form, `.Green`:
 
 ```wip,run
 enum Colour {
@@ -1161,21 +1252,28 @@ fn main() = {
 }
 ```
 
-A program that declares a method of one of these names keeps its own. An
-enum whose variants carry values has none of them, since a number or a
-name says only which variant a value is, not what it holds.
+If a program declares a method with one of these names, its own method
+is used. An enum whose variants carry values has none of these methods,
+since a number or a name identifies only the variant, not the values it
+holds.
 
-An enum is its tag and room for its largest variant. One where a single
-variant carries a value and the others carry none, as `Option` is, keeps
-the others in values that one cannot have, and needs no tag: a
-reference's, an `own`'s or a function's null, a `bool`'s bytes past 1, a
-`char`'s numbers past the last, the tags an enum does not use, and the
-field of a struct or a tuple that has the most of them. So an
-`Option<&T>` is one pointer, with `.None` its null, and an `Option<bool>`
-one byte. A value whose type ends by `Destroy`, or holds one that does —
-a `String`, a `Vec` — keeps its tag beside it, since a program that
-checks its moves ([page 12](12-tools.md)) writes over such a value where
-it was moved from:
+An enum is stored as its tag plus room for its largest variant. If a
+single variant carries a value and the others carry none, as with
+`Option`, the enum needs no tag: it stores the other variants in values
+that the carried type cannot have. These spare values are:
+
+- the null of a reference, an `own` or a function;
+- a `bool`'s byte values above 1;
+- a `char`'s numbers past the last scalar value;
+- the tags an enum does not use;
+- for a struct or a tuple, those of the field that has the most of them.
+
+So an `Option<&T>` is one pointer, with `.None` as its null, and an
+`Option<bool>` is one byte. A value whose type is dropped through
+`Destroy`, or that holds such a value (a `String`, a `Vec`), keeps its tag
+beside it. This is because a program that checks its moves
+([page 12](12-tools.md)) overwrites such a value where it was moved
+from:
 
 ```wip,run
 import std::c
@@ -1193,12 +1291,12 @@ fn main() = {
 }
 ```
 
-Taking an enum apart is [page 5](05-patterns.md).
+[Page 5](05-patterns.md) shows how to take an enum apart.
 
 ## Aliases
 
-`type` gives a name to a type, and may take parameters of its own. An alias
-is the type it names, not a new one:
+`type` gives a name to a type, and an alias can take type parameters of
+its own. An alias is the type it names, not a new type:
 
 ```wip,run
 type Id = i64
@@ -1214,9 +1312,9 @@ fn main() = {
 
 ## Generic types
 
-A struct, an enum or a function may take type parameters, written after its
-name. A parameter may be constrained by the interfaces its type must
-implement, and by `copy` for a type that is plain data:
+A struct, an enum or a function can take type parameters, written after
+its name. You can constrain a parameter by the interfaces its type must
+implement, and by `copy` to require a type that is plain data:
 
 ```wip,run
 struct Box<T> {
@@ -1243,15 +1341,14 @@ fn main() = {
 }
 ```
 
-A generic function is checked once, and compiled once for each set of type
-arguments it is called with. Interfaces and constraints are
-[page 8](08-interfaces.md).
+The compiler checks a generic function once, and compiles it once for
+each set of type arguments it is called with. [Page 8](08-interfaces.md)
+covers interfaces and constraints.
 
-A struct's or an enum's last type parameters may have defaults, which a use
-that leaves them out gets, and so may an interface's
-([page 8](08-interfaces.md)). A default may name the parameters before it,
-and where nothing decides a parameter, its default is what it is inferred
-to be:
+The last type parameters of a struct or an enum can have defaults, which
+a use that leaves them out receives. An interface's can too
+([page 8](08-interfaces.md)). A default can name the parameters before
+it. If nothing determines a parameter, it is inferred to be its default:
 
 ```wip,run
 struct Tag<T> {
@@ -1282,14 +1379,15 @@ fn main() = {
 }
 ```
 
-A function has no defaults: its type arguments are inferred where it is
-called. An `extend` block names every parameter, defaults too.
+A function's type parameters have no defaults: its type arguments are
+inferred where it is called. An `extend` block names every parameter,
+including those with defaults.
 
-A parameter may be a length instead of a type: `val N`, an `i64` known
-where the program compiles. It stands wherever an array's length may,
-`[T; N]`, and in the code it is a value, the number each use gives. A use
-gives it a number, a constant's name or a length parameter of its own, or
-leaves it to be inferred from an array, as a type parameter is:
+A parameter can be a length instead of a type: `val N`, an `i64` known at
+compile time. It can appear wherever an array's length can, as in
+`[T; N]`, and in code it is a value, the number each use supplies. A use
+supplies a number, a constant's name or a length parameter of its own, or
+leaves it to be inferred from an array, as with a type parameter:
 
 ```wip,run
 val SIDE = 3
@@ -1323,28 +1421,33 @@ fn main() = {
 }
 ```
 
-A length is the number it is given, and a generic is checked once, for
-every length: so a type does no arithmetic on one, `[T; N + 1]`, which
-would have to be shown equal to another type without its number. The code
-does, since there `N` is a value. A number is a length's argument in a
-type; among an expression's type arguments a length is given by a
-constant's name, since `f(a < 3, b > (c))` compares. An interface takes
-types alone. An array has methods of its own in the prelude, `extend [T;
-N]`, which may answer an array of the same length, and a module may
-implement its own interface for every array so:
+A length is exactly the number it is given, and the compiler checks a
+generic once, for every length. So a type cannot do arithmetic on a
+length, as in `[T; N + 1]`: the compiler would have to prove such a type
+equal to another without knowing the number. Code can do arithmetic on
+it, since there `N` is a value. In a type, a length's argument is a
+number. Among an expression's type arguments, you supply a length by a
+constant's name, since `f(a < 3, b > (c))` is read as comparisons. An
+interface takes only types. The prelude gives arrays methods of their own,
+in `extend [T; N]`, which can return an array of the same length, and a
+module can implement its own interface for every array the same way:
 
 ```wip,error=E0369
 fn widened<val N>(numbers: [i64; N]): [i64; N + 1] = [0; N + 1]
 ```
 
-An empty container, or a `.None`, says nothing of what it will hold. A
+An empty container, or a `.None`, does not show what it will hold. A
 `val` or a `var` whose value leaves type arguments open takes them from
-the first place after it that names it: a method called on it, whose
-arguments say them as a generic function's arguments say its own; the type
-expected there, of an argument, a field or a `return`; or a value assigned
-to it. A parameter that place leaves open takes its default. The type is
-then what it would be had it been written, and the language server shows
-it. A number literal's variable waits the same way, for its type
+its first later use:
+
+- a method called on it, whose arguments determine them, as a generic
+  function's arguments determine its own;
+- the type expected at that use, of an argument, a field or a `return`;
+- a value assigned to it.
+
+A type parameter that this use leaves open takes its default. The type is
+then what it would be had you written it, and the language server shows
+it. A variable that holds a number literal waits for its type the same way
 ([Numbers](#numbers)):
 
 ```wip,run
@@ -1372,10 +1475,11 @@ fn main() = {
 }
 ```
 
-The first place must say them. A test, a walk, or a method whose arguments
-say nothing of them — `len()`, `isEmpty()` — is an error there, and the type
-is written where the variable is declared, which is also where a reader
-looks for it when the next line does not say it:
+That first use must determine the type arguments. A test, a loop over the
+variable, or a method whose arguments say nothing about them, such as
+`len()` or `isEmpty()`, is an error there. In that case, write the type
+where the variable is declared, which is also where a reader looks for it
+when the next line does not show it:
 
 ```wip,error=E0315
 fn main() = {
@@ -1388,10 +1492,10 @@ fn main() = {
 
 ## `own<T>` and views
 
-`own<T>` is a value on the heap that this value owns, and that ends when it
-does. A `view struct` is a struct that may hold a `str` or a
-reference, and a `view enum` an enum whose variants may; each is kept only
-as long as what it borrows:
+`own<T>`, a *box*, owns a value of type `T` on the heap, which is dropped
+when the box is. A `view struct` is a struct that can hold a `str` or a
+reference, and a `view enum` is an enum whose variants can. You can keep
+either only as long as what it borrows:
 
 ```wip
 view struct Words {
@@ -1400,13 +1504,14 @@ view struct Words {
 }
 ```
 
-Both belong to [page 6](06-ownership.md) and [page 7](07-references.md),
-which say what may be done with them.
+[Page 6](06-ownership.md) and [page 7](07-references.md) describe what
+you can do with them.
 
 ## Nothing
 
-A function that answers nothing answers `void`, which is written `{}` as a
-value. It is what a block with no value has, and what `main` may answer:
+A function that returns nothing returns `void`, whose value is written
+`{}`. `void` is also the type of a block with no value, and a return type
+`main` can have:
 
 ```wip,run
 fn shout(text: str): void = {
@@ -1422,11 +1527,12 @@ fn main() = {
 }
 ```
 
-`void` has one value, so every `void` is equal to every other, comes before
-none, and is written `{}`. What holds one compares where the rest of it
-does, and a function that can fail and answers nothing is tested as any
-other. `.Ok({})` is written where nothing says it; in a function that
-answers a `Result<void, E>`, `return` alone and the end of its body say it
+`void` has exactly one value, written `{}`. So every `void` is equal to
+every other, and none comes before another. A value that holds a `void`
+can be compared if the rest of it can, so you can test a function that can
+fail and returns nothing like any other. You write `.Ok({})` where nothing
+else implies it. In a function that returns a `Result<void, E>`, `return`
+alone and the end of the body both mean `.Ok({})`
 ([page 9](09-errors.md#a-value-where-one-is-expected)):
 
 ```wip,run

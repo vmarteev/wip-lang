@@ -1,12 +1,18 @@
 # 3. Functions
 
-## Declaring one
+This page covers functions: how you declare and call them, implicit
+parameters, lists passed in braces after a call, methods, generators,
+functions and closures as values, generic functions, and the annotations
+and the `become` keyword that control how calls are compiled.
 
-A function is `fn name(parameters): Result = body`. The body is one
-expression, which is usually a block, and `return` gives the answer, at
-the block's end or before it. A block's last expression is its value as
-well ([page 4](04-expressions.md)), so `return` may be left off the last
-line; the examples here write it.
+## Declaring a function
+
+You declare a function with `fn name(parameters): Result = body`. The
+body is a single expression, usually a block. `return` gives the
+function's return value, either at the end of the block or earlier. A
+block's last expression is also its value ([page 4](04-expressions.md)),
+so you can leave `return` off the last line; the examples on this page
+write it.
 
 ```wip,run
 fn double(n: i64): i64 = n * 2
@@ -25,15 +31,17 @@ fn main() = {
 }
 ```
 
-A function that answers nothing leaves the result out, and a function that
-never answers at all says `never` ([page 9](09-errors.md)).
+A function that returns nothing omits the result type. A function that
+never returns at all declares `never` as its result type
+([page 9](09-errors.md)).
 
 ## Arguments
 
-Arguments are given by position, by name, or left to a default. A
-parameter that has one may be left out, and its default runs at each call
-that leaves it out — a constant, or code: `Vec()`. An argument given
-by name may stand in any order after the positional ones:
+You can pass an argument by position or by name, or leave it to its
+default value. If a parameter has a default, a call can omit it, and the
+default is evaluated at each call that omits it. A default can be a
+constant or code, such as `Vec()`. Named arguments can appear in any
+order after the positional ones:
 
 ```wip,run
 fn line(length: i64, character: str = "-", indent: i64 = 0): i64 =
@@ -47,18 +55,24 @@ fn main() = {
 }
 ```
 
-A name at the call is checked against the parameter's, so a call that names
-the wrong one is refused rather than passed along.
+The compiler checks each name in a call against the parameter's name, so
+it rejects a call that uses the wrong name instead of passing the
+argument along.
 
-A named argument whose value is the variable of its name is written once,
-the name and its colon before a `,` or the `)`: `area(width:, height:)` is
-`area(width: width, height: height)`. The value is the name as an
-expression, a local, a parameter, a captured variable or a constant, and
-the argument is named in every other way: in any order after the
-positional ones, checked against the parameter's name and type, and moved
-where it is the variable's last use. The colon is what names it, so a bare
-variable stays an argument by position. Nothing is added: a reference is
-still lent with its `&`, `values: &values`, written out.
+If a named argument's value is a variable with the same name, you can
+write the name once, followed by its colon, before a `,` or the `)`:
+`area(width:, height:)` means `area(width: width, height: height)`. The
+value is the name used as an expression: a local, a parameter, a captured
+variable or a constant. In every other way the argument is an ordinary
+named argument:
+
+- it can appear in any order after the positional ones;
+- the compiler checks it against the parameter's name and type;
+- it is moved if this is the variable's last use.
+
+The colon is what makes the argument named, so a bare variable is still a
+positional argument. The shorthand adds nothing else: to pass a
+reference, you still write the `&`, as in `values: &values`.
 
 ```wip,run
 val LIMIT = 8
@@ -84,13 +98,16 @@ fn main() = {
 }
 ```
 
-A reference parameter has no default, since a value is not a place to
-lend from (E0330), but for a closure lent for the call, `&(…) => R` or
-`&var (…) => R`, whose default may be a lambda that captures nothing or a
-function's name: what a call leaves out is that function, lent with
-nothing behind it, as an argument naming it would be. A builder's
-children, where most elements have none, say so once. In a generic
-function, the default is a function's name:
+A reference parameter cannot have a default, since a value is not a
+*place* to borrow from (E0330). A place is something you can name, borrow
+and write: a variable, a field, an element, or what a reference points
+to. The exception is a closure lent for the call (passed by reference for
+the duration of the call), `&(…) => R` or `&var (…) => R`. Its default can
+be a lambda that captures nothing, or a function's name. A call that
+omits the argument passes that function, lent with nothing captured, as
+an argument naming the function would. This lets a builder declare once
+that an element's children are optional, when most elements have none.
+In a generic function, the default is a function's name:
 
 ```wip,run
 struct Page {
@@ -115,12 +132,12 @@ fn main() = {
 }
 ```
 
-An argument by position goes where its position says, whatever it is
-called. So `draw(height, width)`, for `draw(width: i64, height: i64)`, puts
-the height in `width`, and nothing on the line says so: it is a warning
-(E0361), wherever two arguments or more are the parameters' own names in
-each other's places. Where that is meant, the arguments are named, and
-the warning goes:
+A positional argument goes to the parameter at its position, whatever
+the argument is called. For `draw(width: i64, height: i64)`, the call
+`draw(height, width)` puts the height in `width`, and nothing on the line
+shows it. The compiler warns about this (E0361) whenever two or more
+arguments are variables named like the parameters but in each other's
+positions. If you mean it, name the arguments, and the warning goes away:
 
 ```wip,run
 fn draw(width: i64, height: i64): i64 = width * 10 + height
@@ -132,21 +149,25 @@ fn main() = {
 }
 ```
 
-A variable named as another parameter, where that parameter is given
-something else, is not a swap, and is not reported: `binary(.Mul, rhs,
-size)`, for `binary(kind, lhs, rhs)`, puts `rhs` in `lhs` and a size in
-`rhs`.
+A variable named like a different parameter is not a swap if that
+parameter receives something else, and the compiler does not report it.
+For `binary(kind, lhs, rhs)`, the call `binary(.Mul, rhs, size)` puts
+`rhs` in `lhs` and a size in `rhs`, with no warning.
 
 ## Implicit parameters
 
-A parameter marked `implicit` is filled, where a call leaves it out, from
-the caller's implicit of the same name: one of the caller's own implicit
-parameters, or an `implicit val` or `implicit var` in scope. What a
-function needs is still said in its signature; what is not written again
-is the same name at every call that only passes it on. An implicit
-`&var` is lent as an argument is, and a shared one shared, so the borrow
-rules see the call as if it were written; it may always be passed by
-name:
+Implicit parameters let a function receive context without every caller
+passing it along by hand. If a call omits a parameter marked `implicit`,
+the compiler fills it from the caller's implicit of the same name. That
+is either one of the caller's own implicit parameters, or an
+`implicit val` or `implicit var` in scope.
+
+The function's signature still declares what it needs. What you no
+longer write is the same name at every call that only passes it on. An
+implicit `&var` is lent as a mutable reference, as an explicit argument
+would be, and an implicit `&` is lent as a shared reference, so the
+borrow rules see the call as if the argument were written. You can always
+pass an implicit argument by name:
 
 ```wip,run
 struct Dice {
@@ -173,42 +194,48 @@ fn main() = {
 }
 ```
 
-- **By name and type.** An implicit is found by its name, and must then
-  be of the type the parameter takes. Two implicits of one type do not
-  collide, and a reader looking for where `dice` comes from looks for
-  `dice`.
-- **Only implicits fill implicits.** An ordinary variable of the name is
-  not used, so that declaring one never changes what an unrelated call
-  receives. Where nothing implicit has the name, the call is refused
-  (E0455), with the two ways to declare one; but a `Location`, below, is
-  filled with the place of the call.
-- **Implicit parameters come after the others,** and are a reference, `&`
-  or `&var`, or plain data, copied; a value that owns memory would be
-  moved out of the caller at every call, and so a type parameter taken by
-  value is one that is `copy`. They have no default (E0454).
-- **In generic code, filled as if written.** An implicit's type may name
-  type parameters, the function's and those of the type a method extends.
-  A call fills it after the arguments that say their own type, so the
-  call's type arguments are inferred from the implicit found as from any
-  argument; where the receiver or another argument decides them already,
-  the implicit must be of the type they say. An argument told its type,
-  as a number literal is, is told it by the implicit too.
-- **A lambda sees the implicits where it is written,** as it captures
-  anything around it, and declares none of its own. A function with
-  implicit parameters is not a value (E0456): it would be called somewhere
-  else and filled from there, where a lambda that calls it, `(x) =>
-  f(x)`, is filled where it is written.
-- **An interface's method says its implicits,** and a call through the
-  interface, a constraint, a `&dyn` or the type fills what it says. An
-  implementation declares those it uses, by the interface's name and type,
-  and may leave out the rest; what it leaves out, its body cannot name, so
-  its signature still says what it reads.
-- **`implicit` is a word only there,** before a parameter and before
-  `val` or `var`. Elsewhere it is a name.
+- **By name and type.** The compiler finds an implicit by its name, and
+  then requires it to have the parameter's type. Two implicits of the same
+  type do not collide, and a reader looking for where `dice` comes from
+  searches for `dice`.
+- **Only implicits fill implicit parameters.** An ordinary variable with
+  the same name is not used, so declaring one never changes what an
+  unrelated call receives. If nothing implicit has the name, the compiler
+  rejects the call (E0455) and shows the two ways to declare one. The
+  exception is a `Location` parameter, described below, which is filled
+  with the location of the call.
+- **Implicit parameters come after the others.** Each is a reference
+  (`&` or `&var`) or plain data, which is copied. Plain data is a value
+  that owns no memory, such as a number or a struct of numbers. A value
+  that owns memory would be moved out of the caller at every call, so a
+  type parameter taken by value must be `copy`. Implicit parameters
+  cannot have a default (E0454).
+- **In generic code, an implicit is filled as if it were written.** An
+  implicit's type can name type parameters: the function's own, and those
+  of the type a method extends. A call fills the implicit after the
+  arguments whose types are known on their own, so the call's type
+  arguments are inferred from the implicit it finds, as from any argument.
+  If the receiver or another argument already decides them, the implicit
+  must have the type they specify. An argument whose type comes from
+  context, such as a number literal, also takes its type from the
+  implicit.
+- **A lambda sees the implicits in scope where it is written,** as it
+  captures anything around it, and it declares none of its own. A
+  function with implicit parameters cannot be used as a value (E0456): it
+  would be called somewhere else and filled from there. A lambda that
+  calls it, `(x) => f(x)`, is filled where the lambda is written.
+- **An interface method declares its implicit parameters,** and a call
+  through the interface (through a constraint, a `&dyn` or the type)
+  fills the ones the interface declares. An implementation declares the
+  implicits it uses, with the interface's names and types, and can omit
+  the rest. Its body cannot name an implicit it omits, so its signature
+  still shows what it reads.
+- **`implicit` is a keyword only in those positions:** before a
+  parameter, and before `val` or `var`. Elsewhere it is an ordinary name.
 
-A view that never starts a timer leaves out the context its interface
-passes, and one that does declares it and hands it on with nothing
-written:
+In the next example, a `View` that never starts a timer omits the context
+its interface passes. A `View` that does start one declares the context
+and passes it on without writing anything:
 
 ```wip,run
 struct Timers {
@@ -250,6 +277,9 @@ fn main() = {
 }
 ```
 
+Implicits work the same way in generic code, where they can decide a
+type argument:
+
 ```wip,run
 struct Draw<G> {
     width: i64
@@ -284,6 +314,8 @@ fn main() = {
 }
 ```
 
+An ordinary variable never fills an implicit parameter:
+
 ```wip,error=E0455
 struct Log {
     lines: i64
@@ -299,19 +331,25 @@ fn main() = {
 
 ### The caller's place
 
-The prelude's `Location` is a place in a program: its `line` and
-`column`, its `file()`, as a panic names it, and the `function()` it is
-in, named as a panic's trace names it. Its text is `file:line:column`.
-Its file and function are numbers into a table of names the program
-holds, so a `Location` means something only in the program that made
-it: written to a file and read by another, it names nothing.
-An implicit parameter of type `Location`
-is found by its name first, as any implicit is; where nothing of its name
-is, it is filled with the place of the call, where the call's name is
-written. So a function that takes one knows where it was called from, and
-one that calls another hands its own on, so that the place is the first
-call into the chain. `panic(message, at: place)` reports the place given
-rather than its own:
+An implicit parameter of type `Location` gives a function the place in
+the source it was called from, which is useful in assertions and error
+reports.
+
+The prelude's `Location` is a position in a program: its `line` and
+`column`, its `file()` as a panic names it, and the `function()` it is
+in, named as a panic's stack trace names it. Its text form is
+`file:line:column`. Its file and function are indexes into a table of
+names that the program holds, so a `Location` is meaningful only in the
+program that created it. Written to a file and read by another program,
+it names nothing.
+
+The compiler looks up an implicit `Location` parameter by name first, as
+it does any implicit. If nothing of that name is in scope, it fills the
+parameter with the place of the call, where the call's name is written.
+So a function that takes a `Location` knows where it was called from. A
+function that takes one and calls another passes its own on, so the
+place is that of the first call into the chain. `panic(message, at: place)`
+reports the given place instead of its own:
 
 ```wip,run
 fn expectEqual(actual: i64, expected: i64, implicit at: Location) = {
@@ -333,13 +371,14 @@ fn main() = {
 }
 ```
 
-A `Location` is plain data, kept wherever a number is: in a struct, a
-`Vec` or a map's key, copied, and compared and hashed by the place it
-names. What its file and its function answer is the program's own text,
-which lasts as long as the program and holds nothing of the `Location`,
-so it outlives it. Only the compiler makes one; its file and its
-function are numbers into the program's table of names, which a program
-cannot write:
+A `Location` is plain data, so you can store it wherever you can store a
+number: in a struct, in a `Vec` or as a map's key. It is copied, and it
+is compared and hashed by the place it names. The text that its file and
+function return is the program's own text, which lasts as long as the
+program and does not depend on the `Location`, so it outlives the
+`Location`. Only the compiler creates a `Location`: its file and function
+are indexes into the program's table of names, which a program cannot
+write:
 
 ```wip,run
 import std::collections::{Map}
@@ -367,18 +406,19 @@ fn main() = {
 ```
 
 A failed `expectZero` would panic at the line in `main` that called it,
-not at the `panic`. Only `Location` is filled so: the place of the call is
-the one value a reader always knows, since it is where the reader is
-looking. A function that takes one, as any function with implicit
-parameters, is not a value (E0456).
+not at the `panic`. Only `Location` is filled this way, because the place
+of the call is the one value a reader always knows: it is where the
+reader is looking. Like any function with implicit parameters, a function
+that takes a `Location` cannot be used as a value (E0456).
 
 ## A list in braces after the call
 
-A function may declare a second list of parameters, after the first, that
-holds one parameter: a call gives it a list in braces after the call's
-parentheses, one element a line, as a tree of views or a menu's items is
-written. The declaration is written as the call is, the parameter after
-the others:
+Code that builds a tree, such as a tree of user-interface views or a
+menu's items, reads best with one child per line. For this, a function
+can declare a second parameter list, after the first, that holds a single
+parameter. A call passes that parameter as a list in braces after the
+call's parentheses, one element per line. The declaration looks like the
+call, with the parameter after the others:
 
 ```wip,run
 struct Node {
@@ -413,53 +453,67 @@ fn main() = {
 }
 ```
 
-- **The elements are a list literal's:** values, a `for` or an `if` that
-  yields, and a block that yields, `{ val n = count(); yield text("\(n)")
-  }`. They are separated by line breaks, or by `,` where two share a
-  line.
-- **A `val` line names a value for the lines below it,** worked out in
-  its place among the elements, `val count = items.len()`, then
-  `text("\(count) items")`. An element follows it; any other statement
-  among them, a `var` or an assignment among them, is refused (E0506),
-  and goes before the call. A line that begins with `-` is an
-  element of its own; one that begins with `.` continues the element
-  above it, so variants are written on one line, `{ .Light, .Dark }`.
-- **After the parentheses, or after the name alone.** The braces stand on
-  the line of the call's `)`, or after a function's name or path where it
-  is given nothing else, `row { … }`, and with type arguments,
-  `listOf<i64> { 1, 2 }`. A method keeps its parentheses, `menu.add() {
-  … }`. A chain may follow the `}`: `row { a }.children.len()`.
-- **One form.** A list literal given to the second list's parameter in the
-  parentheses is refused, with a fix that writes it in braces (E0508); a
-  list that is not a literal is given there, by name or by position,
-  `column(gap: 8, children: built)`. Where the parameter's default is the
-  empty list, a call that gives it none leaves the braces out, and `row
-  {}` is refused, with a fix that writes `row()` (E0510); where it has no
-  default, `{}` is the empty list.
-- **In a condition, in parentheses.** A condition's `{` begins its block,
-  so a call given braces is put in parentheses there, `if (row { a
-  }).isEmpty() {`, or stands inside a call's, `if isEmpty(row { a }) {`.
-  Braces followed on their line by `.`, `if row { a }.isEmpty() {`, are
-  refused with a fix that adds the parentheses (E0511).
-- **The second list holds one parameter,** not an implicit and not `...`,
-  of any type, and its type as declared says what the braces hold: a
-  list's elements for a `Vec`, an `own<[T]>` or an array, one lambda for
-  a function, and one value for anything else (below), an `Option` held
-  as what it holds; a C function has none (E0509). A function that declares none takes no
-  braces, nor does a value of a function type, whose type has one list
-  (E0507); a struct is built with a call, and braces after its name are
-  refused as a struct written with braces is (E0133).
-- **One function, one call.** The second list is not a second call: the
-  parameter's place is after the first list's others and before its
-  implicits, so a function taken as a value is called with every argument
-  in its parentheses, `f(8, rows)`. A second pair of parentheses after a
-  call that gives the parameter nothing, `column(gap: 8)(rows)`, is
-  refused, with a fix that names it in the first, `column(gap: 8,
-  children: rows)` (E0513); where the call answers a function, the pair
-  calls it, as any call's answer is called.
-- **An interface's method says it,** and its implementations declare the
-  same parameter in their second list (E0341), so a call through the
-  interface, a constraint or a `&dyn` is written as the interface says.
+- **The elements are those of a list literal:** values, a `for` or an
+  `if` that yields, and a block that yields,
+  `{ val n = count(); yield text("\(n)") }`. Line breaks separate them, or
+  a `,` where two share a line.
+- **A `val` line names a value for the lines below it.** It is evaluated
+  at its position among the elements: `val count = items.len()`, then
+  `text("\(count) items")`. An element must follow it. The compiler
+  rejects any other statement among the elements, such as a `var` or an
+  assignment (E0506); move it before the call. A line that begins with
+  `-` is an element of its own. A line that begins with `.` continues the
+  element above it, so you write variants on one line, `{ .Light, .Dark }`.
+- **The braces follow the parentheses, or the name alone.** They go on
+  the line of the call's `)`, or directly after a function's name or path
+  when the call passes nothing else, `row { … }`, also with type
+  arguments, `listOf<i64> { 1, 2 }`. A method call keeps its parentheses:
+  `menu.add() { … }`. A chain can follow the `}`:
+  `row { a }.children.len()`.
+- **There is one form.** The compiler rejects a list literal passed to
+  the second list's parameter inside the parentheses, and offers a fix
+  that writes it in braces (E0508). A list that is not a literal goes in
+  the parentheses, by name or by position:
+  `column(gap: 8, children: built)`. If the parameter's default is the
+  empty list, a call that passes no elements leaves the braces out: the
+  compiler rejects `row {}` and offers a fix that writes `row()` (E0510).
+  If the parameter has no default, `{}` is the empty list.
+- **In a condition, the call goes in parentheses.** A condition's `{`
+  begins its block, so a call with braces goes in parentheses there,
+  `if (row { a }).isEmpty() {`, or inside another call's parentheses,
+  `if isEmpty(row { a }) {`. The compiler rejects braces followed on
+  their line by `.`, as in `if row { a }.isEmpty() {`, and offers a fix
+  that adds the parentheses (E0511).
+- **The second list holds one parameter.** It cannot be an implicit
+  parameter or `...`, but it can have any type. Its declared type
+  determines what the braces hold:
+  - a list's elements, for a `Vec`, an `own<[T]>` or an array;
+  - one lambda, for a function;
+  - one value, for anything else (see below);
+  - for an `Option`, what the `Option` holds.
+
+  A C function cannot have a second list (E0509). A function that
+  declares no second list takes no braces, and neither does a value of a
+  function type, whose type has one list (E0507). You create a struct with
+  a call, and the compiler rejects braces after a struct's name, as it
+  rejects a struct written with braces (E0133).
+- **One function, one call.** The second list is not a second call. The
+  parameter's position is after the first list's other parameters and
+  before its implicit ones, so when you call the function as a value, you
+  pass every argument in its parentheses: `f(8, rows)`. The compiler
+  rejects a second pair of parentheses after a call that passes the
+  parameter nothing, `column(gap: 8)(rows)`, and offers a fix that names
+  the argument in the first pair, `column(gap: 8, children: rows)`
+  (E0513). If the call returns a function, the second pair calls it, as it
+  would call any call's return value.
+- **An interface method declares the second list,** and its
+  implementations must declare the same parameter in theirs (E0341). A
+  call through the interface, a constraint or a `&dyn` is then written as
+  the interface declares.
+
+The compiler rejects a statement other than `val` among the elements
+(E0506), a list literal in the parentheses (E0508), and a second pair of
+parentheses (E0513):
 
 ```wip,error=E0506
 fn sum()(xs: Vec<i64>): i64 = xs.len()
@@ -491,11 +545,11 @@ fn main() = {
 
 ### A lambda in braces
 
-Where the second list's parameter is a function, the braces hold the
-lambda: its head ends the brace's line, and the rest of the braces is its
-body, a block's statements without braces of their own. A scope a
-function opens, work it runs elsewhere and a handler read as the blocks
-they are:
+If the second list's parameter is a function, the braces hold a lambda.
+The lambda's head ends the line of the opening brace, and the rest of the
+braces is its body: a block's statements, without braces of their own.
+This way, a scope that a function opens, work that it runs elsewhere, and
+a handler all read as the blocks they are:
 
 ```wip,run
 struct Counter {
@@ -533,27 +587,29 @@ fn main() = {
 }
 ```
 
-- **The head says a function begins,** `(value) =>`, or `own () =>`, or
-  with its result's type, `(x): i64 =>`, a comment allowed after it; a
-  lambda of no parameters keeps it, `() =>`. The parser reads it by the
-  line, with no types.
+- **The head shows that a function begins:** `(value) =>`, `own () =>`,
+  or with a result type, `(x): i64 =>`. A comment may follow it. A lambda
+  with no parameters keeps its head, `() =>`. The parser recognizes the
+  head by its line, without types.
 - **`return` and `?` leave the lambda,** not the function around the
-  call, as they do in a lambda written in the parentheses; `break` and
-  `continue` reach no loop outside it.
-- **On one line,** `{ (n) => n * 2 }` is a list of one lambda,
-  which a function takes as the lambda; `wip fmt` writes it so where its
-  body is one expression that fits, and breaks after the head where it
-  does not.
-- **One form.** The lambda has no braces of its own, `{ (x) => {`, which
-  is refused with a fix that takes them away; a named function, empty
-  braces or two lambdas are refused too (E0514), and a named function is
-  given in the parentheses, `each(items, work: show)`. A lambda written
-  in the parentheses is refused, with a fix that moves it into the braces
-  (E0508). A head that ends the brace's line where the parameter is a
-  list makes the braces a body, and is refused (E0514): an element that
-  is a lambda stands on the line after the `{`.
-- **An `Option` of a function** takes the lambda as its `.Some`; leaving
-  the braces out takes the default, `.None`.
+  call, as they do in a lambda written in the parentheses. `break` and
+  `continue` cannot reach a loop outside it.
+- **On one line,** `{ (n) => n * 2 }` is a list of one lambda, which a
+  function receives as the lambda. `wip fmt` writes it this way when its
+  body is one expression that fits, and breaks the line after the head
+  when it does not.
+- **There is one form.** The compiler rejects a lambda with braces of its
+  own, `{ (x) => {`, and offers a fix that removes them. It also rejects
+  a named function, empty braces and two lambdas (E0514); pass a named
+  function in the parentheses instead, `each(items, work: show)`. It
+  rejects a lambda written in the parentheses, and offers a fix that moves
+  it into the braces (E0508). If the parameter is a list, a head that ends
+  the brace's line would make the braces a body, so the compiler rejects
+  it (E0514): put an element that is a lambda on the line after the `{`.
+- **An `Option` of a function** takes the lambda as its `.Some`. Leaving
+  the braces out passes the default, `.None`.
+
+Here the lambda has braces of its own, which the compiler rejects:
 
 ```wip,error=E0514
 fn each(items: &[i64])(work: &var (item: i64) => void) = {
@@ -569,9 +625,10 @@ fn main() = {
 
 ### One value in braces
 
-Where the second list's parameter is of any other type, a child, a layer,
-the content a call wraps, the braces hold its one value: `val` lines, and
-then one expression, an `if` with an `else` or a `match`.
+If the second list's parameter has any other type, such as a child, a
+layer, or the content that a call wraps, the braces hold its single
+value: any `val` lines, then one expression, which can be an `if` with an
+`else` or a `match`.
 
 ```wip,run
 struct Node {
@@ -604,22 +661,24 @@ fn main() = {
 }
 ```
 
-- **The declared type decides,** not the argument's: a parameter declared
-  `T` takes one value even where a call makes `T` a list, and a lambda,
-  written as a lambda in braces is, where it makes `T` a function.
-- **One spelling.** The value is given in the braces whatever it is, a
-  name, a call or a literal, and never in the parentheses, where it is
-  refused, with a fix that writes it in the braces (E0508); so the call
-  does not change when `self.menu` becomes `self.menu()`.
-- **Exactly one value.** Two values, none, a `for`, an `if` without an
-  `else` and a block that yields, which give none or many, are refused
-  (E0514); `{}` too, whether the parameter has a default, taken by
-  leaving the braces out, or has none.
-- **An `Option`** takes the value as its `.Some`; leaving the braces out
-  takes the default.
-- **For what the call is about.** The form suits a parameter that is the
-  call's content; an ordinary argument, a message to log or a count, reads
-  better in the parentheses, where its name says what it is.
+- **The declared type decides,** not the argument's type. A parameter
+  declared `T` takes one value even when a call makes `T` a list. When a
+  call makes `T` a function, the parameter takes a lambda, written as in a
+  lambda in braces.
+- **One spelling.** The value always goes in the braces, whether it is a
+  name, a call or a literal, and never in the parentheses: the compiler
+  rejects it there and offers a fix that moves it into the braces (E0508).
+  So the call does not change when `self.menu` becomes `self.menu()`.
+- **Exactly one value.** The compiler rejects two values, no value, a
+  `for`, an `if` without an `else`, and a block that yields, since these
+  give none or many (E0514). It also rejects `{}`, whether the parameter
+  has a default (which you get by leaving the braces out) or has none.
+- **An `Option`** takes the value as its `.Some`. Leaving the braces out
+  passes the default.
+- **Use it for what the call is about.** The form suits a parameter that
+  is the call's content. An ordinary argument, such as a message to log
+  or a count, reads better in the parentheses, where its name says what
+  it is.
 
 ```wip,error=E0514
 struct Node {
@@ -639,17 +698,22 @@ fn main() = {
 
 ## Methods
 
-Methods are declared in the type's own body or in an `extend` block for it;
-both may stand anywhere in the module that declares the type. The word
-before `fn` says what the method does with `self`:
+Methods are functions that belong to a type. You declare them in the
+type's own body or in an `extend` block for it, and either can appear
+anywhere in the module that declares the type. The keyword before `fn`
+declares what the method does with `self`:
 
 | Written | `self` is | For |
 |---|---|---|
 | `fn` | `&Self` | reading |
 | `var fn` | `&var Self` | changing what it holds |
 | `move fn` | `Self` | taking the value apart |
-| `static fn` | nothing | making one, or anything that needs no value |
-| `lend fn` | both, in turn | lending a place inside it ([page 7](07-references.md)) |
+| `static fn` | nothing | creating a value, or anything that needs no value |
+| `lend fn` | both, in turn | lending out a place inside it ([page 7](07-references.md)) |
+
+A `lend fn` defines a lending pair: two methods of one name, one that
+returns a `&` to a place inside the value and one that returns a `&var`,
+and the call decides which one runs.
 
 ```wip,run
 struct Counter {
@@ -678,19 +742,21 @@ fn main() = {
 }
 ```
 
-A method is called with a dot; a `static fn` is called through the type,
-`Counter::by(3)`. A method may be `pub`, which exports it from the module
-as any other name is exported.
+You call a method with a dot, and a `static fn` through the type:
+`Counter::by(3)`. A method can be `pub`, which exports it from the module
+like any other name.
 
-Where the type is expected, as it is of a field, an argument or a `val`
-with its type said, a `static fn` that answers the type is called with a
-leading dot, the type's name left out, as a variant is written
-([page 1](01-types.md#enums)): `.by(3)` is `Counter::by(3)` where a
-`Counter` is expected. A generic type's arguments are the type expected's,
-and of several functions of a name, as an interface's implementations
-give, the arguments choose, as they do for `Type::name(…)`. A method, a
-function that answers another type, and a name the type does not have are
-refused; so is the function without its call, which `Counter::by` names:
+If the type is expected, as it is for a field, an argument or a `val`
+with a declared type, you can call a `static fn` that returns the type
+with a leading dot and without the type's name, as you write an enum
+variant ([page 1](01-types.md#enums)). Where a `Counter` is expected,
+`.by(3)` means `Counter::by(3)`. A generic type's type arguments come
+from the expected type. If the type has several functions of the name, as
+implementations of different interfaces can provide, the arguments choose
+among them, as they do for `Type::name(…)`. The compiler rejects a
+method, a function that returns another type, and a name the type does
+not have. It also rejects the function without its call (the function
+itself is named `Counter::by`):
 
 ```wip,run
 struct Counter {
@@ -713,15 +779,17 @@ fn main() = {
 }
 ```
 
-A field and a method may share a name, as `count` does here: `counter.count`
-reads the field, and `counter.count()` calls the method. A field that holds
-a function is called as a method is, so it may not share a method's name.
+A field and a method can share a name, as `count` does here:
+`counter.count` reads the field, and `counter.count()` calls the method.
+A field that holds a function is called like a method, so it cannot share
+a method's name.
 
-A `var fn` changes the place it is called on, which must be one that can be
-written: a `var`, or one behind a `&var`. It may also be called on a value
-made where it is called, such as what a call answers. That value is lent
-`&var` for the call and ends with its statement, so what the method changed
-goes with it, and what it answers is what is wanted:
+A `var fn` changes the place it is called on, so that place must be
+writable: a `var`, or a place behind a `&var`. You can also call a
+`var fn` on a temporary value created at the call, such as a call's
+return value. That value is lent as `&var` for the call and is dropped at
+the end of its statement, so the changes the method made are dropped
+with it, and the method's return value is what you want:
 
 ```wip,run
 fn main() = {
@@ -734,18 +802,21 @@ fn main() = {
 
 ## Functions that yield
 
-A function that answers `Iterator<T>` and hands its values over with
-`yield` is a generator: calling it runs nothing, and each value is made
-as it is asked for. [Page 4](04-expressions.md#generators)
-has how it works.
+A function that returns `Iterator<T>` and produces its values with
+`yield` is a generator. Calling it runs nothing, and it produces each
+value when the iterator is asked for it.
+[Page 4](04-expressions.md#generators) explains how generators work.
 
-Its type has no name, so it is walked or handed on where it is made. A
-function of a module may name it, `as Name` after the result, and the
-name is then a type as a struct's is: a field, a result or an argument
-may be one, and another module imports it. Its type parameters are the
-function's, in order; it is made only by calling the function, and is a
-view where what it holds borrows, a `str` or a reference, so a struct
-that keeps one is a `view struct` (E0466 where a name names nothing):
+A generator's type has no name, so you normally iterate over a generator,
+or pass it on, where it is created. A function of a module can name the
+type with `as Name` after the result type. The name is then a type, like a
+struct's name: a field, a result or an argument can have that type, and
+another module can import it. Its type parameters are the function's, in
+order. Only a call to the function creates a value of the type. The type
+is a view (a value that borrows) if what the generator holds borrows,
+such as a `str` or a reference, so a struct that stores one must be a
+`view struct`. The compiler rejects an `as Name` that names no generator
+(E0466):
 
 ```wip,run
 fn pieces(text: str, separator: str): Iterator<str> as Pieces = {
@@ -782,8 +853,8 @@ fn main() = {
 
 ## Functions as values
 
-There are five ways to hand code to a function, and they differ in what the
-code may carry with it:
+There are five ways to pass code to a function, and they differ in what
+the code can carry with it:
 
 | Written | Is | May capture |
 |---|---|---|
@@ -793,8 +864,9 @@ code may carry with it:
 | `own<(x: i64) => i64>` | a closure that owns what it captured | its own copies, to read, and outlives the call |
 | `own<var (x: i64) => i64>` | a closure that owns what it captured | its own copies, to read and change, from one call to the next |
 
-A lambda is written `(x) => body`, and its parameter types come from what is
-expected of it:
+A closure *lent* for the call is passed by reference and exists only for
+the duration of the call. You write a lambda as `(x) => body`, and its
+parameter types come from the type expected for it:
 
 ```wip,run
 fn applied(value: i64, f: (x: i64) => i64): i64 = f(value)
@@ -813,11 +885,12 @@ fn main() = {
 }
 ```
 
-A type's function is a value too, written through the type, `Type::name`,
-as a function of a module is by its name. A `static fn` is the function it
-is; a method takes its receiver as its first parameter — `&Self`, `&var
-Self` or `Self`, as it declares — so the value is called as the method is
-called through its type:
+A type's function is also a value, written through the type as
+`Type::name`, as a module's function is written by its name. A
+`static fn` is the function itself. A method takes its receiver as its
+first parameter (`&Self`, `&var Self` or `Self`, as the method
+declares), so you call the value as you would call the method through its
+type:
 
 ```wip,run
 struct Shape {
@@ -836,24 +909,33 @@ fn main() = {
 }
 ```
 
-So is a variant of one field, the function from its field to its enum,
-`mapErr(HttpError::Io)` ([page 1](01-types.md#enums)); and so is a
-projection that takes one reference, of a function type that lends a
-place, `(s: &var Settings) => &var bool`, whose call is the place it
-lends; a lambda whose body lends, `(s) => lend s.darkMode`; and a field's
-path, `.darkMode`, which is that lambda written short
-([page 7](07-references.md#a-function-value-that-lends-a-place)).
+These are function values too:
 
-A lambda that only calls a function with its parameters, in their order,
-each as it is or with the `&` that lends what it refers to, says no more
-than the function's name, and is a warning whose fix writes the name in
-its place (E0478, which `wip fix` applies). The fix is offered where the
-name is a value of the lambda's type, and so takes its type arguments as
-the call did: not where a parameter is of another type than the
-function's, nor for a function that is not a value, nor where the lambda
-writes its types. A method of the parameter, `(o) => o.isNone()`, is left
-as it is: the lambda says what is asked of the value, where
-`Option::isNone` would name a type it did not need to:
+- an enum variant with one field, which is a function from its field to
+  its enum: `mapErr(HttpError::Io)` ([page 1](01-types.md#enums));
+- a projection that takes one reference. A projection is a function that
+  returns a reference into one of its own reference parameters. Its type
+  is a function type that lends a place, `(s: &var Settings) => &var bool`,
+  and its call is the place it lends;
+- a lambda whose body lends, `(s) => lend s.darkMode`;
+- a field's path, `.darkMode`, which is a short way to write that lambda
+  ([page 7](07-references.md#a-function-value-that-lends-a-place)).
+
+A lambda that only calls a function with its own parameters, in order,
+each passed as it is or with the `&` that lends what it refers to, adds
+nothing to the function's name. The compiler warns about it (E0478), with a
+fix that writes the function's name in its place, which `wip fix`
+applies. The fix is offered only when the name is a value of the lambda's
+type, so that it takes its type arguments as the call did. It is not
+offered:
+
+- when a parameter's type differs from the function's;
+- for a function that cannot be a value;
+- when the lambda writes its parameter types.
+
+A lambda that calls a method of its parameter, `(o) => o.isNone()`, is
+left as it is: the lambda states what it asks of the value, while
+`Option::isNone` would name a type it does not need to:
 
 ```wip,run
 struct Shape {
@@ -873,13 +955,17 @@ fn main() = {
 }
 ```
 
-A generic type's arguments come from the type expected, as a generic
-function's do, and where a type has one function of the name for each of
-two interfaces, `Meters::from`, the type expected says which. `x.name` is
-not a value, since it would hold `x`; and a projection, an `@inline`
-function, and one the compiler writes where it is called, as `str::len`,
-are not values either. Where one is wanted, a lambda that calls it stands
-in for it:
+A generic type's type arguments come from the expected type, as a generic
+function's do. If a type has one function of a name for each of two
+interfaces, such as `Meters::from`, the expected type decides which one
+you mean. Some functions cannot be values:
+
+- `x.name`, since it would hold `x`;
+- a projection;
+- an `@inline` function;
+- a function the compiler writes where it is called, such as `str::len`.
+
+Where you need one of them as a value, use a lambda that calls it:
 
 ```wip,error=E0337
 struct Grid {
@@ -894,11 +980,11 @@ fn main() = {
 }
 ```
 
-A parameter that is not used is written `_`, in a lambda, a function or a
-function type, as many times as there are such parameters; it is passed,
-and nothing can name it. One that is named and never read is a warning
-whose fix is the `_`, where nothing calls it by its name ([page
-12](12-tools.md#what-is-never-used)):
+Write a parameter you do not use as `_`, in a lambda, a function or a
+function type, as many times as there are such parameters. The argument
+is still passed, but nothing can name it. A named parameter that is never
+read gets a warning whose fix renames it to `_`, unless a call passes it
+by its name ([page 12](12-tools.md#what-is-never-used)):
 
 ```wip,run
 fn first(a: i64, _: i64): i64 = a
@@ -910,10 +996,11 @@ fn main() = {
 }
 ```
 
-What a lambda answers is what is expected of it, where something is; where
-nothing is — the `R` of a generic function — it is what the lambda first
-`return`s, or else its body's value, and a `?` before that is checked once
-it is said ([page 9](09-errors.md)):
+A lambda's return type is the type expected of it, if something is
+expected. If nothing is, as with the `R` of a generic function, the
+return type is the type of the lambda's first `return`, or otherwise of
+its body's value. A `?` before that point is checked once the type is
+known ([page 9](09-errors.md)):
 
 ```wip,run
 fn apply<R>(f: &() => R): R = f()
@@ -927,13 +1014,14 @@ fn main() = {
 }
 ```
 
-A closure written in a closure captures what the one around it captured,
-and one written in a method captures `self` as any other name.
+A closure written inside a closure captures what the outer closure
+captured, and a closure written in a method captures `self` like any
+other name.
 
 A closure lent as `&var (…) => R` holds a `&var` to what it writes, and a
-`&` to what it only reads. What it captures is checked as the call's
-arguments are, so two closures lent to one call may both read a variable,
-and only one may write it:
+`&` to what it only reads. The compiler checks its captures as it checks
+a call's arguments, so two closures lent to the same call can both read a
+variable, but only one can write it:
 
 ```wip,run
 fn both(first: &var () => i64, second: &var () => i64): i64 = first() + second()
@@ -956,14 +1044,15 @@ fn main() = {
 }
 ```
 
-A lent closure, and one kept in a `val`, captures of a variable the parts
-its body reaches, where it reaches the variable only through fields:
-`self.handlers[row].rules` captures `self.handlers`, and nothing else of
-`self`. So a callback in a method may read one field of `self` while
-another is lent `&var` beside it, and two closures lent to one call may
-each write a field of one struct. Of a part and a part inside it, the
-outer is captured; a variable the body names whole, passing it or calling
-its method, is captured whole, and so is what an owned closure captures:
+A closure that is lent, or stored in a `val`, captures only the parts of
+a variable that its body reaches, if it reaches the variable only through
+fields. `self.handlers[row].rules` captures `self.handlers`, and nothing
+else of `self`. So a callback in a method can read one field of `self`
+while another field is lent as `&var` beside it, and two closures lent to
+the same call can each write a field of one struct. If the body reaches a
+part and a part inside it, the closure captures the outer part. A
+variable that the body names whole, by passing it or calling its method,
+is captured whole, and so is everything an owned closure captures:
 
 ```wip,run
 struct Field {
@@ -987,6 +1076,8 @@ fn main() = {
 }
 ```
 
+Two closures that write the same field are still rejected:
+
 ```wip,error=E0413
 struct Counts {
     lines: i64 = 0
@@ -1006,13 +1097,14 @@ fn main() = {
 }
 ```
 
-What calls a closure one call at a time, in order — a slice's `map`,
-`filter`, `fold`, `find` and `any`, an `Option`'s `map`, an iterator's
-`fold` and `find` — takes `&var (…) => R`, so the closure may change what it
-captures, `self` in a `var fn` among them. What shares one closure among
-threads, `future::map`, takes `&(…) => R`, and a closure that writes is
-refused there. A closure that reads goes where one that writes is taken,
-since it writes nothing; not the other way round:
+A function that calls a closure one call at a time, in order, takes
+`&var (…) => R`, so the closure can change what it captures, including
+`self` in a `var fn`. These functions include a slice's `map`, `filter`,
+`fold`, `find` and `any`, an `Option`'s `map`, and an iterator's `fold`
+and `find`. A function that shares one closure among threads, such as
+`future::map`, takes `&(…) => R`, and the compiler rejects a closure that
+writes there. A closure that only reads can go where one that writes is
+accepted, since it writes nothing, but not the other way round:
 
 ```wip,run
 struct Interner {
@@ -1034,13 +1126,13 @@ fn main() = {
 }
 ```
 
-A lambda that is a `val`'s whole value is kept there, and may be called
-and passed on for as long as the block goes on. What it only reads, it
-reads where it is, as a view reads what it borrows, so that must not
-change while the closure is still used. What it writes, it holds as a
-`&var` is held, from the `val` to the closure's last use: nothing else
-reads or changes it until then (E0414), and the closure is `&var (…) =>
-R`, written so where its type is said:
+A lambda that is a `val`'s whole value is stored there, and you can call
+it and pass it on until the end of the block. It reads what it only reads
+in place, as a view reads what it borrows, so that value must not change
+while the closure is still in use. It holds what it writes as a `&var` is
+held, from the `val` to the closure's last use: nothing else can read or
+change that value until then (E0414). Its type is `&var (…) => R`, which
+is what you write if you declare its type:
 
 ```wip,run
 fn twice(f: &var (x: i64) => void) = {
@@ -1073,28 +1165,33 @@ fn main() = {
 }
 ```
 
-It is the one `&var` a variable holds: a `var` holds no closure, since it
-could be pointed at another while the first still held what it
-captured.
+This is the one `&var` that a variable can hold. A `var` cannot hold a
+closure, since it could be reassigned to another closure while the first
+still held what it captured.
 
-A lambda that captures where a plain function value is expected is refused,
-and says which name it captured. An iterator's adapter keeps the closure
-it is lent, and is a view of what the closure captured: `words.filter((w)
-=> w.startsWith(prefix))` borrows `prefix`, and is used while that stays
-as it was, in its statement, its `val`'s block or its loop
-([page 10](10-library.md)). A closure that must outlive the block it is
-written in — one a struct owns, or another thread runs — is written `own`
-where it captures something, since what it captured is moved to the heap:
-`Future::run { own () => compute(input) }`. One that captures nothing is
-an owned closure as it is written, `Future::run { () => 6 * 7 }`, and has
-no
-environment to allocate; `own` before it is a warning, whose fix takes it
-away (E0489). A named function goes where either kind of closure is
-expected, a module's or a type's, generic or not, since it captures
-nothing: it is lent for a call, or owned with nothing to own. A
-generic one takes its type arguments from the closure's type, as a lambda
-takes its parameters' types, so `map(wrap)` for a generic `wrap` learns
-what it wraps from what is mapped:
+The compiler rejects a lambda that captures something where a plain
+function value is expected, and the error names what it captured.
+
+An iterator adapter stores the closure it is lent, and is a view of what
+the closure captured. `words.filter((w) => w.startsWith(prefix))`
+borrows `prefix`, and you can use it while `prefix` stays unchanged: in
+its statement, in its `val`'s block or in its loop
+([page 10](10-library.md)).
+
+A closure that must outlive the block it is written in, such as one that
+a struct owns or one that another thread runs, is written with `own` if it
+captures something, since what it captured moves to the heap:
+`Future::run { own () => compute(input) }`. A closure that captures
+nothing is an owned closure as written, `Future::run { () => 6 * 7 }`,
+and has no environment to allocate. The compiler warns about an `own`
+before it, with a fix that removes it (E0489).
+
+A named function can go wherever either kind of closure is expected,
+whether it is a module's or a type's, generic or not, since it captures
+nothing: it is lent for a call, or owned with nothing to own. A generic
+function takes its type arguments from the closure's type, as a lambda
+takes its parameter types, so in `map(wrap)` a generic `wrap` learns what
+it wraps from what is being mapped:
 
 ```wip,run
 fn double(x: i64): i64 = x * 2
@@ -1114,12 +1211,13 @@ fn main() = {
 ```
 
 An owned closure holds no reference, since it may outlive the call that
-lent one. Plain data it names through a reference, a `for` binding, a
-`match` or `is` binding, or a `&` parameter, it copies where it is made,
-as it copies a local: a number, a handle, an enum or a struct of them.
-What owns memory or holds a view, a `String` or a slice, is refused there,
-and cloned into a local where a copy is meant. The copy is not the place,
-so the closure may not change it:
+lent it one. If it names plain data through a reference (a `for` binding,
+a `match` or `is` binding, or a `&` parameter), it copies that data when
+it is created, as it copies a local. Such plain data is a number, a
+handle, an enum or a struct of them. The compiler rejects this for a value
+that owns memory or holds a view, such as a `String` or a slice; if you
+want a copy, clone the value into a local. The copy is not the original
+place, so the closure cannot change it:
 
 ```wip,run
 enum Pick {
@@ -1142,18 +1240,20 @@ fn main() = {
 }
 ```
 
-An owned closure that changes what it captured is an `own<var (...) => R>`.
-What it captured is its own copy, kept from one call to the next: a
-count, a list moved into it, the state of the work a thread runs. Each
-call changes it, so it is called only through a place that may be
-written (a `var`, or a field or an element of one), as a `var fn` is,
-and lent only as a `&var (...) => R`. What owns memory is moved into it,
-its variable gone, and is the closure's to change; plain data is copied,
-and a copy it changes is of a variable declared `var`, since that
-variable is still there and a `val` never changes. An
-owned closure that only reads goes where one that writes is expected, and
-so does a named function, since neither changes anything; not the other
-way round:
+An owned closure that changes what it captured has the type
+`own<var (...) => R>`. What it captured is its own copy, kept from one
+call to the next: a count, a list moved into it, or the state of the work
+that a thread runs. Each call changes that state, so you can call the
+closure only through a writable place (a `var`, or a field or an element
+of one), as with a `var fn`, and lend it only as a `&var (...) => R`.
+
+A captured value that owns memory is moved into the closure, its variable
+can no longer be used, and the closure may change the value. Plain data
+is copied, and the closure may change its copy only if the variable was
+declared `var`, since that variable still exists and a `val` never
+changes. An owned closure that only reads can go where one that writes is
+expected, and so can a named function, since neither changes anything,
+but not the other way round:
 
 ```wip,run
 fn counter(): own<var () => i64> = {
@@ -1185,6 +1285,8 @@ fn main() = {
 }
 ```
 
+Calling such a closure through a `val` is rejected:
+
 ```wip,error=E0412
 fn counter(): own<var () => i64> = {
     var count = 0
@@ -1200,13 +1302,14 @@ fn main() = {
 }
 ```
 
-An `own<(...) => R>` reads what it captured: assigning it is refused
-(E0304), and the message names the writing kind. What runs a closure it
-owns, `Future::run` and `Lazy::of`, takes the writing kind, so either is
-given.
+An `own<(...) => R>` only reads what it captured: the compiler rejects an
+assignment in it (E0304), and the message names the writing kind. The
+functions that run a closure they own, `Future::run` and `Lazy::of`, take
+the writing kind, so you can pass either kind.
 
-A variable that holds a function value is captured as any variable is: a
-closure reads it where it is, and one that writes may assign it.
+A variable that holds a function value is captured like any other
+variable: a closure reads it in place, and a closure that writes can
+assign it.
 
 ```wip,run
 fn each(n: i64, visit: &var (x: i64) => void) = {
@@ -1222,12 +1325,14 @@ fn main() = {
 }
 ```
 
-A function value is passed as it is where a function value is taken, and
-is no closure: given where a closure is lent it is refused, and so is `&` or
-`own` of one (E0450), which would have a closure's type, `&(…) => R` or
-`own<(…) => R>`, since a closure is an environment and its code where a
-function value is code alone. Where a closure is expected, a function's name
-goes as it is, and a lambda that calls a value held in a variable is one:
+A function value is passed as it is where a function value is accepted,
+and it is not a closure. The compiler rejects a function value passed
+where a closure is lent. It also rejects `&` or `own` applied to a
+function value (E0450), which would have a closure's type, `&(…) => R` or
+`own<(…) => R>`: a closure is an environment plus its code, while a
+function value is code alone. Where a closure is expected, you can pass a
+function's name as it is, and a lambda that calls a function value held
+in a variable is a closure:
 
 ```wip,error=E0301
 fn apply(f: &(x: i64) => i64, x: i64): i64 = f(x)
@@ -1246,16 +1351,17 @@ fn main() = {
 }
 ```
 
-The other way round, a closure is not handed to generic code as a
+In the other direction, you cannot pass a closure to generic code as a
 reference to a value. Where a generic function takes `&T` or `&var T`,
 `T` is never a function type: a closure lives only as long as what it
-captured, and the generic code may copy what it is lent, as `clone` does.
-Behind `own<T>` it is an owned closure, which generic code may hold and
-pass on, and it is refused only where the code could be taken out of it:
-where `T` may be copied, or is taken or answered as a value, as `unbox`
-answers it; and generic code that unboxes one inside is refused where it
-unboxes, in the instance made for the closure. A closure goes where a
-closure parameter is declared, and a function value goes as `T` itself:
+captured, and the generic code might copy what it is lent, as `clone`
+does. Behind `own<T>`, `T` can be an owned closure, which generic code
+can hold and pass on. The compiler rejects it only where the code could
+be taken out of it: where `T` may be copied, or is taken or returned by
+value, as `unbox` returns it. Generic code that unboxes one internally is
+rejected where it unboxes, in the instance created for the closure. Pass
+a closure where a closure parameter is declared, and a function value as
+`T` itself:
 
 ```wip,error=E0450
 fn copied<T: Clone>(value: &T): T = value.clone()
@@ -1267,10 +1373,11 @@ fn main() = {
 }
 ```
 
-The same holds where the reference is the generic code's own: a walk that
-lends each element, `forwards()`, `backwards()` or `indexed()`, lends a
-`&T`, so a list of function values is not walked by it. A list of them is
-walked by copy, `for f in fns`, or `for f in fns.copies()`:
+The same holds where the reference is the generic code's own. An
+iteration that lends each element, `forwards()`, `backwards()` or
+`indexed()`, lends a `&T`, so it cannot iterate over a list of function
+values. Iterate over such a list by copy instead, with `for f in fns` or
+`for f in fns.copies()`:
 
 ```wip,error=E0450
 fn double(x: i64): i64 = x * 2
@@ -1284,9 +1391,9 @@ fn main() = {
 
 ## Generic functions
 
-A function may take type parameters, constrained by the interfaces its
-arguments must implement. It is checked once, on
-its own terms, and compiled once for each set of type arguments:
+A function can take type parameters, constrained by the interfaces its
+arguments must implement. The compiler checks a generic function once, on
+its own terms, and compiles it once for each set of type arguments:
 
 ```wip,run
 fn firstEqual<T: Eq>(values: &[T], wanted: &T): Option<i64> = {
@@ -1308,21 +1415,28 @@ fn main() = {
 }
 ```
 
-Type arguments are inferred from the arguments, from what the
-arguments hold — a `T` from a `ptr<T>` or a `&[T]` — and from what an
-argument's type implements: with `I: Iterator<(K, V)>`, an iterator that
-hands out `(str, i64)` says `K` and `V`, as `Map::collect` is called with
-no type written. A variable's are also inferred from the first place that
+The compiler infers type arguments from:
+
+- the arguments;
+- what the arguments hold: a `T` from a `ptr<T>` or a `&[T]`;
+- what an argument's type implements: with `I: Iterator<(K, V)>`, an
+  iterator that produces `(str, i64)` determines `K` and `V`, which is why
+  you can call `Map::collect` with no types written.
+
+A variable's type arguments are also inferred from the first place that
 names it ([page 1](01-types.md#generic-types)): `var counts = Map()`, then
 `counts.put(word, 1)`. A length parameter, `val N`, is inferred from the
-length of an array given where `[T; N]` is taken: `total([1, 2, 3])` is
-`total<3>`, which a call writes with a constant's name, `total<SIDE>(…)`.
-Where they cannot be, they are written at the call: `firstEqual<i64>(…)`.
-A generic type's static function is called through the type, and the
-type's arguments are written after its name, `Pair<i64>::zero()`. The
-function's own are inferred, or written after the function's name,
-`Pair::of<char>(...)`, as after a method's; the type's are then inferred.
-A path has one list of them, so one of the two is inferred.
+length of an array passed where `[T; N]` is taken: `total([1, 2, 3])` is
+`total<3>`. A call can also write it with a constant's name,
+`total<SIDE>(…)`.
+
+When type arguments cannot be inferred, you write them at the call:
+`firstEqual<i64>(…)`. You call a generic type's static function through
+the type, and write the type's arguments after its name:
+`Pair<i64>::zero()`. The function's own type arguments are inferred, or
+written after the function's name, `Pair::of<char>(...)`, as after a
+method's name; the type's arguments are then inferred. A path has only
+one list of type arguments, so one of the two is always inferred.
 
 ```wip,run
 interface Unit {
@@ -1361,11 +1475,11 @@ fn main() = {
 }
 ```
 
-An argument whose type is said by what is expected of it — a number
-literal, a `.Variant`, a generic struct built without its type arguments
-— is checked after the arguments that say their own, and is told the type
-they decide. `Writer(scale: 10)` says nothing of its `G`; the draw beside
-it does:
+Some arguments get their type from what is expected of them: a number
+literal, a `.Variant`, or a generic struct created without its type
+arguments. The compiler checks these after the arguments whose types are
+known on their own, and gives them the types those arguments decide.
+`Writer(scale: 10)` does not determine its `G`; the draw beside it does:
 
 ```wip,run
 struct Metal {
@@ -1388,14 +1502,14 @@ fn main() = {
 }
 ```
 
-Among those, a lambda whose parameters' types name a type argument
-nothing has decided yet waits for the others, which may decide it: a
-lambda of no parameters says what it answers first. And a `.Variant`
-given where a function is expected is found in what that function
-answers, where that is known, its field then saying the type argument
-for what comes after it. So a function that hands on what its work
-answers reads the same whichever says the type, with the work in braces
-after the call:
+Among these, a lambda whose parameter types name a type argument that
+nothing has decided yet waits for the other arguments, which may decide
+it. A lambda with no parameters determines its return type first. A
+`.Variant` passed where a function is expected is looked up in that
+function's return type, if that is known, and its field then determines
+the type argument for the arguments after it. So a function that passes
+on what its work returns reads the same whichever argument determines the
+type, with the work in braces after the call:
 
 ```wip,run
 enum Event {
@@ -1419,8 +1533,8 @@ fn main() = {
 }
 ```
 
-Two lambdas that each wait for the other are told nothing, and the type
-is written at the call, `both<i64>(...)`:
+Two lambdas that each wait for the other learn nothing, and you must
+write the type at the call, `both<i64>(...)`:
 
 ```wip,error=E0349
 fn both<T>(a: (x: T) => i64, b: (y: T) => i64): i64 = 0
@@ -1430,13 +1544,18 @@ fn main() = {
 }
 ```
 
-What the call's value is expected to be says them too, as a `val`'s type
-does: `val numbers: Vec<i64> = json::decode(text)?`. The type expected
-passes through `?` to what the `Option` or the `Result` holds, and through
-a method called on the value to what that method answers, read in the
-type the value is — `.unwrap()` answers a `Result<T, E>`'s `T` — where
-the call's own arguments do not say. A method's own type arguments are
-written after its name, `answer.read<Vec<i64>>()`:
+The type expected of the call's value also determines type arguments, as
+a `val`'s declared type does: `val numbers: Vec<i64> = json::decode(text)?`.
+This applies when the call's own arguments do not determine them:
+
+- the expected type passes through `?` to what the `Option` or the
+  `Result` holds;
+- it passes through a method called on the value to what that method
+  returns, read in the value's type: `.unwrap()` returns a
+  `Result<T, E>`'s `T`.
+
+A method's own type arguments are written after its name:
+`answer.read<Vec<i64>>()`:
 
 ```wip,run
 import std::json
@@ -1465,12 +1584,13 @@ fn main() = {
 }
 ```
 
-A method that answers its receiver's type — `Self`, or the type with its
-own parameters, as a builder's `move fn` that changes a field and hands
-the value on — passes what is expected of it to its receiver whole, before
-the receiver is checked, so it reaches the receiver's arguments as it
-would without the method: the calls in a list, a variant said with a dot.
-It does so through as many such methods as a chain has:
+Some methods return their receiver's type: `Self`, or the type with its
+own parameters, such as a builder's `move fn` that changes a field and
+passes the value on. Such a method passes the type expected of it to its
+receiver whole, before the receiver is checked. The expected type
+therefore reaches the receiver's arguments as it would without the
+method: the calls in a list, or a variant written with a leading dot. This
+works through any number of such methods in a chain:
 
 ```wip,run
 enum Act {
@@ -1505,19 +1625,23 @@ fn main() = {
 }
 ```
 
-A generic function's signature may end with `assert(…)`: a fact about its
-type and length parameters that its calls must meet, such as that a type
-fits the room a buffer has for it. The fact reads what is known while the
-program compiles — the type and length parameters, the function's and its
-type's, constants, `c::sizeOf` and what else runs then — and never a
-value parameter, which is known only when the call runs. It is checked
-while the program compiles, once for each set of type arguments a call
-gives, and a fact that does not hold is an error at that call (E0445),
-naming the type arguments; through another generic, the error is at the
-call that made its instance, and the generic's call is shown as the way
-there. The body is still checked once, and assumes nothing of the fact.
+A generic function's signature can end with `assert(…)`: a fact about its
+type and length parameters that every call must satisfy, such as that a
+type fits the space a buffer has for it.
+
+- The fact can read only what is known at compile time: the type and
+  length parameters (the function's and its type's), constants,
+  `c::sizeOf`, and anything else that runs at compile time. It never reads
+  a value parameter, which is known only when the call runs.
+- The compiler checks the fact at compile time, once for each set of type
+  arguments a call gives. A fact that does not hold is an error at that
+  call (E0445), which names the type arguments. If the call comes through
+  another generic function, the error is at the call that created that
+  instance, and the generic function's call is shown as the way there.
+- The body is still checked only once, and assumes nothing from the fact.
+
 An `assert` in a body is checked when it runs, and one at the top level
-once ([page 9](09-errors.md#assert)):
+is checked once ([page 9](09-errors.md#assert)):
 
 ```wip,run
 import std::c
@@ -1556,13 +1680,14 @@ fn main() = {
 
 ## `@tailrec` and `@inline`
 
-Two annotations say how a function is compiled:
+Two annotations control how a function is compiled:
 
-- **`@tailrec`** — every call it makes to itself is a tail call, and each is
-  compiled as a jump back to the top. A call that is not in tail position is
-  an error, so a function that says it recurses in constant space does.
-- **`@inline`** — every call to it is spliced into its caller, or the
-  program does not compile.
+- **`@tailrec`**: every call the function makes to itself must be a tail
+  call, and each is compiled as a jump back to the start of the function.
+  A call that is not in tail position is an error, so a function marked
+  `@tailrec` is guaranteed to recurse in constant space.
+- **`@inline`**: every call to the function is inlined into its caller,
+  or the program does not compile.
 
 ```wip,run
 @tailrec
@@ -1580,11 +1705,11 @@ fn main() = {
 
 ## `become`
 
-`become f(args)` leaves the function and calls `f` in its place: the
-function's frame is gone before `f` runs, and what `f` answers is answered
-to the function's own caller. It stands where `return` may, followed by a
-call, so two functions that call each other at the end use one frame
-however deep they go:
+`become f(args)` leaves the current function and calls `f` in its place.
+The function's frame is gone before `f` runs, and `f`'s return value goes
+to the function's own caller. You can write `become` wherever `return` is
+allowed, followed by a call. As a result, two functions that call each
+other at the end use one frame however deep the recursion goes:
 
 ```wip,run
 fn isEven(n: u64): bool = {
@@ -1606,27 +1731,32 @@ fn main() = {
 }
 ```
 
-The call takes the frame, so it must fit in it:
+The call reuses the frame, so it must fit in it:
 
-- **The callee is a function called by its name** — a function, a method or
-  a static function, not a closure, a function value, a `dyn` method, a C
-  function or an `@inline` one — and `become` is not written in a lambda, a
-  projection or a generator.
-- **It takes what the function was given and answers what it answers:** its
-  parameters, a method's receiver first, have the function's parameter
-  types in their order, and its result is the function's.
-- **Nothing of the frame is left:** no local still owns memory (E0422), no
-  `defer` is waiting (E0422), and no argument refers into the frame — `&` of
-  a local, or a closure lent for the call (E0421).
-- **A struct, an enum, an array, a `str` or a slice is a parameter passed
-  on.** Such a value is passed by the address of its place, and a place of
-  the frame is gone before the call reads it (E0461); a parameter the
-  function was given is in its caller's frame. An aggregate result is
-  fine: it is written where the function's caller asked for its own.
+- **The callee is a function called by its name:** a function, a method
+  or a static function. It cannot be a closure, a function value, a `dyn`
+  method, a C function or an `@inline` function. You cannot write
+  `become` in a lambda, a projection or a generator.
+- **The callee takes what the function was given and returns what it
+  returns:** its parameters, with a method's receiver first, have the
+  function's parameter types in the same order, and its result type is
+  the function's.
+- **Nothing of the frame remains:** no local still owns memory (E0422),
+  no `defer` is pending (E0422), and no argument refers into the frame,
+  such as a `&` of a local or a closure lent for the call (E0421).
+- **A struct, an enum, an array, a `str` or a slice must be a parameter
+  passed on.** Such a value is passed by the address of its place, and a
+  place in the frame is gone before the call reads it (E0461). A
+  parameter the function was given is in its caller's frame. A result of
+  such an aggregate type is fine: it is written where the function's
+  caller asked for its own result.
 
-A panic's calls, and a debugger's, show `isOdd` called from where `isEven`
-was. `@tailrec` stays for a function's calls to itself, which it makes a
-jump to its own top, with no rule on its signature.
+A panic's stack trace, and a debugger, show `isOdd` called from where
+`isEven` was called. `@tailrec` remains for a function's calls to itself,
+which it turns into a jump to the function's own start, with no
+requirement on its signature.
+
+A callee whose parameters differ from the function's is rejected:
 
 ```wip,error=E0460
 fn add(n: i64, m: i64): i64 = n + m

@@ -1,19 +1,26 @@
 # 10.1. Threads
 
-Part of [the standard library](10-library.md): work run on another
-thread, and work that borrows what the calling thread holds, with what
-several threads may change at once.
+This page is part of [the standard library](10-library.md). It covers
+running work on another thread, running work that borrows what the
+calling thread holds, and the types that several threads can change at
+once.
 
 ## Work on another thread: `std::future`
 
-`Future::run` runs an owned closure on a thread of its own, and hands
-back a `Future<T>` of what it answers: `get()` waits for it, `poll()`
-takes it if it is there without waiting, `pollWithin(duration)` waits for
-it that long at most, and `isDone()` says whether the work has finished.
-A channel moves values between threads; its receiver is an `Iterator`,
-which a loop reads until every sender is gone. `tryReceive()` answers a
-`Received` — a `Value`, `Empty` or `Closed` — without waiting, and
-`receiveWithin(duration)` the same once a value comes or the time is up:
+Use `Future::run` when you want work to run on a thread of its own. It
+takes an owned closure and returns a `Future<T>` for the closure's return
+value:
+
+- `get()` waits for the value.
+- `poll()` takes the value if it is ready, without waiting.
+- `pollWithin(duration)` waits for the value for at most `duration`.
+- `isDone()` tells you whether the work has finished.
+
+A channel moves values between threads. Its receiver is an `Iterator`, so
+a loop can read from it until every sender is gone. `tryReceive()` returns
+a `Received` (a `Value`, `Empty` or `Closed`) without waiting.
+`receiveWithin(duration)` returns the same, once a value arrives or the
+time is up:
 
 ```wip,run
 import std::future::{Future, channel}
@@ -42,35 +49,52 @@ fn main() = {
 }
 ```
 
-What the closure captured is moved into it, and is the thread's alone: an
-owned closure cannot hold a reference or a view, so nothing two threads
-could both reach is ever shared, and nothing needs a lock. `Future::run`
-takes an `own<var () => T>`, so the work may change what it moved in as
-it runs: a queue made before the thread, where what goes wrong making it
-is said at once, and waited on in the thread's loop
+The closure's captured values are moved into it and belong to its thread
+alone. An owned closure cannot hold a reference or a view (a value that
+borrows, such as a `str` or a stored `&`). As a result, nothing that two
+threads could both reach is ever shared, and nothing needs a lock.
+
+`Future::run` takes an `own<var () => T>`, so the work may change the
+values it moved in as it runs. For example, you can create a queue before
+the thread starts, so that any error in creating it is reported at once,
+and then wait on the queue in the thread's loop
 ([page 3](03-functions.md#functions-as-values)). A closure that only reads
-is taken as well. A future that is
-dropped waits for its thread, so work never outlives what started it.
+is accepted as well.
+
+Dropping a future waits for its thread, so work never outlives the code
+that started it.
 
 ## Work that borrows: `both`, `each`, `map` and `std::sync`
 
-Work may also borrow what is around it, where the call that runs it waits
-for it. `future::both(first, second)` runs `first` on a thread of its own
-and `second` on this one, and answers both results once both are done;
-`future::each(items) { (item) => ... }` and `future::map(items) { (item) =>
-... }` split a slice
-among the processors, as many as `future::cores()` says are working. The
-closures are lent for the call, so what they capture is checked as the
-call's arguments are: what one writes, no other touches, and several may
-read one place. `each` and `map` call one closure from every thread at
-once, so it reads, `&(…) => R`, and one that writes is refused there.
+Work can also borrow values from its surroundings, as long as the call
+that runs it waits for it to finish. The library provides three such
+calls:
 
-Two types change through a `&`, safely from any number of threads:
-`std::sync::Atomic<T>` — `load`, `store`, `swap`, `add`, `subtract` and
-`replaceIf`, each one step no thread sees half of — for `bool`, the
-integers and floats, and C pointers, and `Mutex<T>`, whose `lock` lends
-what is inside as a `&var` for its call alone, and whose `lockWhen` waits
-until it is ready:
+- `future::both(first, second)` runs `first` on a thread of its own and
+  `second` on the current thread, and returns both results once both are
+  done.
+- `future::each(items) { (item) => ... }` and `future::map(items) { (item)
+  => ... }` split a slice among the processors, using as many as
+  `future::cores()` reports are available.
+
+These calls borrow their closures for the duration of the call, so the
+compiler checks what the closures capture as it checks any call's
+arguments: a value that one closure writes, no other closure may touch,
+and several closures may read the same place (a variable, field or
+element). `each` and `map` call a single closure from every thread at
+once, so that closure must only read (its type is `&(…) => R`); the
+compiler rejects a closure that writes there.
+
+Two types can be changed through a shared reference (`&`), safely from
+any number of threads:
+
+- `std::sync::Atomic<T>`, for `bool`, the integers, the floats and C
+  pointers. Its operations are `load`, `store`, `swap`, `add`, `subtract`
+  and `replaceIf`, and each is a single step that no thread can observe
+  half done.
+- `Mutex<T>`. Its `lock` passes the value inside as a `&var` for the
+  duration of its call only, and its `lockWhen` waits until the value is
+  ready.
 
 ```wip,run
 import std::future
@@ -110,17 +134,22 @@ fn main() = {
 }
 ```
 
-A wait may give up. `lockWhenWithin(ready, duration, body)` waits as
-`lockWhen` does, for that long at most, and answers what `body` answered,
-or nothing where it was not ready in time; a wait woken before its time,
-and still not ready, waits out the rest. The time is measured on the clock
-that only goes forward, so setting the time of day changes no wait.
-`tryLock(body)` runs `body` only where no other thread holds the lock, for
-a thread that has other work meanwhile. `sync::Lazy<T>` is a value made
-by the first thread that asks for it, by the closure it was made with,
-and lent to every thread after: a field of what the threads share, made
-only where one of them needs it. `get()` answers it, and `made()` answers
-it only where it is made already:
+A wait can have a time limit. `lockWhenWithin(ready, duration, body)`
+waits as `lockWhen` does, but for at most `duration`. It returns what
+`body` returned, or nothing if the value was not ready in time. If the
+wait is woken early and the value is still not ready, it waits for the
+rest of the time. The time is measured on the monotonic clock (the clock
+that only goes forward), so changing the time of day does not affect any
+wait.
+
+`tryLock(body)` runs `body` only if no other thread holds the lock. Use it
+in a thread that has other work to do in the meantime.
+
+`sync::Lazy<T>` is a value created by the first thread that asks for it,
+using the closure the `Lazy` was created with, and then shared by
+reference with every thread after that. Use it for a field of the threads' shared state that
+should be created only if one of them needs it. `get()` returns the value,
+and `made()` returns it only if it has already been created:
 
 ```wip,run
 import std::future
@@ -159,20 +188,29 @@ fn main() = {
 }
 ```
 
-An atomic operation is sequentially consistent unless it is given an
-order: every thread agrees on one order of every such operation, which is
-what a counter or a flag needs and the easiest to get right. Code written
-lock-free names the weaker order it relies on, which costs less where the
-processor orders less by itself — on x86-64 a sequentially consistent
-store is a locked exchange, and a release store a plain one. A load takes
-a `LoadOrder` — `.Relaxed`, `.Acquire` or `.SeqCst` — a store a
-`StoreOrder` — `.Relaxed`, `.Release` or `.SeqCst` — and the rest an
-`Order`, any of the five, `.AcqRel` among them; an order an operation
-cannot take is a type error. `sync::fence(order)` orders this thread's
-reads and writes against other threads' atomics with nothing read or
-written. An `Atomic` also holds `f32` and `f64`, added to and taken from
-as floats, and a C pointer, `ptr<T>`; `replaceIf` compares what it holds
-bit for bit, so a NaN is the NaN it was:
+An atomic operation is sequentially consistent unless you give it a
+memory order. Sequential consistency means every thread agrees on a single
+order of all such operations. It is what a counter or a flag needs, and it
+is the easiest to get right.
+
+Lock-free code names the weaker order it relies on. A weaker order costs
+less on processors that do less ordering by themselves: on x86-64, a
+sequentially consistent store is a locked exchange, while a release store
+is a plain store. The orders each operation accepts are:
+
+- a load takes a `LoadOrder`: `.Relaxed`, `.Acquire` or `.SeqCst`;
+- a store takes a `StoreOrder`: `.Relaxed`, `.Release` or `.SeqCst`;
+- every other operation takes an `Order`, which is any of the five,
+  including `.AcqRel`.
+
+Passing an order that an operation cannot take is a type error.
+`sync::fence(order)` orders this thread's reads and writes relative to
+other threads' atomic operations, without reading or writing anything
+itself.
+
+An `Atomic` can also hold an `f32` or an `f64`, which it adds to and
+subtracts from as a float, and a C pointer, `ptr<T>`. `replaceIf` compares
+the value it holds bit for bit, so a NaN matches the same NaN:
 
 ```wip,run
 import std::future
@@ -228,17 +266,21 @@ fn main() = {
 }
 ```
 
-A thread that must never wait — an audio callback, which a late answer
-makes a click — is handed its work through a ring,
-`sync::ring<T>(capacity)`: a fixed number of slots, allocated once, between
-one thread that fills it and one that drains it, answered as the two ends,
-a `Filler<T>` and a `Drainer<T>`. `push` puts a value in, or, where every
-slot is full, hands it back as `Err(value)`; `pop` takes the oldest, or
-answers nothing; and neither waits, locks or allocates, so a channel, which
-does all three, is for what may wait. Neither end is copied or shared, and
-both `push` and `pop` take their end `var`, so one thread at a time fills
-and one drains; the values still in the ring end with it, once both ends
-are gone:
+Some threads must never wait. An audio callback is one: if it responds
+late, you hear a click. Hand such a thread its work through a ring buffer,
+`sync::ring<T>(capacity)`. A ring has a fixed number of slots, allocated
+once, and sits between one thread that fills it and one that drains it.
+The call returns the two ends, a `Filler<T>` and a `Drainer<T>`:
+
+- `push` adds a value or, if every slot is full, hands it back as
+  `Err(value)`.
+- `pop` removes the oldest value, or returns nothing.
+
+Neither operation waits, locks or allocates. A channel does all three, so
+use a channel for work that can wait. Neither end can be copied or
+shared, and both `push` and `pop` take their end as `var`, so only one
+thread at a time fills the ring and only one drains it. The values still
+in the ring are dropped with it, once both ends are gone:
 
 ```wip,run
 import std::future
@@ -273,18 +315,23 @@ fn main() = {
 }
 ```
 
-A slice lends two parts of itself at once, which do not overlap, with
-`split(at, (first, second) => …)`: what `each` gives each thread.
+A slice can pass out two non-overlapping parts of itself at once with
+`split(at, (first, second) => …)`. This is how `each` gives each thread
+its part.
 
-`future::each` and `future::map` start a thread for each part of every
-call, some tens of microseconds a call, which a game that splits its work
-every frame pays every frame. A `future::Pool` starts its threads once and
-keeps them: its `each` and `map` take and answer what the functions do,
-under the same rules on what the closures borrow, and hand the parts to
-threads that are already waiting, spinning a while before they sleep. A
-call changes the pool, so one caller uses it at a time, and a part cannot
-call the pool it runs on. Its end tells its threads to stop, and waits for
-them:
+`future::each` and `future::map` start a thread for each part on every
+call, which costs some tens of microseconds per call. A game that splits
+its work every frame pays that cost every frame. A `future::Pool` starts
+its threads once and keeps them:
+
+- Its `each` and `map` take and return the same values as the functions
+  of the same name, under the same rules on what the closures borrow.
+- They hand the parts to threads that are already waiting, which spin for
+  a while before they sleep.
+- A call changes the pool, so only one caller can use it at a time, and a
+  part cannot call the pool it runs on.
+- When the pool is dropped, it tells its threads to stop and waits for
+  them.
 
 ```wip,run
 import std::future

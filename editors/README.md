@@ -1,26 +1,32 @@
 # Editors
 
-Highlighting, folding, indenting and an outline for `.wip` files in Zed and
-Neovim. Both are built on one grammar, [tree-sitter-wip](tree-sitter-wip),
-and read the same queries, so they colour a program the same way.
+Wip supports Zed and Neovim. Both provide syntax highlighting, folding,
+indentation and an outline for `.wip` files. They share one grammar,
+[tree-sitter-wip](tree-sitter-wip), and the same queries, so they color
+a program the same way.
 
-Both also start Wip's language server, `wip lsp`. It shows
-what `wip check` would as you type, in unsaved files too, offers a
-diagnostic's fix where it has one, formats, gives an outline, shows what a
-name is on hover, goes to its definition, completes fields, methods, a
-module's items and the names in scope, finds references, renames, and
-shows a call's signature as you type its arguments.
+Both editors also start Wip's language server, `wip lsp`, which gives
+you:
+
+- the errors and warnings `wip check` reports, as you type, including in
+  unsaved files, with a fix where the diagnostic has one;
+- formatting and an outline;
+- hover information about a name, and go to definition;
+- completion of fields, methods, a module's items and the names in scope;
+- find references and rename;
+- a call's signature while you type its arguments.
 
 ## The `wip` command
 
-Both editors start the server as `wip lsp`, so `wip` must be on the
-`PATH` your editor sees: install it as [the README's "Install"
-says](../README.md#install), and check with `wip --version`. Zed takes
-the `PATH` from your shell, and Neovim from the terminal it starts in, so
-set it in your shell's profile rather than in one terminal.
+Both editors start the language server by running `wip lsp`, so `wip`
+must be on the `PATH` that your editor sees. Install it as described in
+[the README's "Install" section](../README.md#install), and check it
+with `wip --version`. Zed takes its `PATH` from your shell, and Neovim
+from the terminal it starts in, so set `PATH` in your shell's profile
+rather than in a single terminal.
 
-After the compiler changes in a checkout, build it again, so the editors
-serve the new one:
+When the compiler changes in your checkout, rebuild it so that the
+editors use the new version:
 
 ```sh
 scripts/build.sh --release --out ~/wip
@@ -28,8 +34,8 @@ scripts/build.sh --release --out ~/wip
 
 ## Neovim
 
-This needs Neovim 0.10 or later, the `tree-sitter` command and a C
-compiler, for the grammar the plugin compiles.
+You need Neovim 0.10 or later, the `tree-sitter` command, and a C
+compiler, which the plugin uses to compile the grammar.
 
 ### With LazyVim, or lazy.nvim
 
@@ -51,12 +57,13 @@ to `editors/nvim/parser/wip.so`. After the grammar changes, run
 
 ### Without a plugin manager
 
-Compile the grammar, then put the plugin on the runtime path in
-`init.lua`:
+Compile the grammar:
 
 ```sh
 editors/nvim/build.sh
 ```
+
+Then add the plugin to the runtime path in `init.lua`:
 
 ```lua
 vim.opt.rtp:prepend("/path/to/wip-lang/editors/nvim")
@@ -64,32 +71,35 @@ vim.opt.rtp:prepend("/path/to/wip-lang/editors/nvim")
 
 ### What a `.wip` buffer gets
 
-- Highlighting and folding from the grammar, tabs four wide, and `// `
-  comments. With nvim-treesitter, which LazyVim includes, indentation from
-  the grammar too.
-- The language server, started for every Wip buffer. In LazyVim: hover
-  `K`, definition `gd`, references `gr`, rename `<leader>cr`, fixes
-  `<leader>ca`, and completion and signature help as you type.
-- Formatting on save through the server, where the configuration formats
-  through a language server, as LazyVim does; `vim.lsp.buf.format()`
-  formats at any time. `:WipFmt` formats with `wip fmt` itself, with or
-  without the server, and leaves a buffer that does not parse as it is.
+- **Highlighting and folding** from the grammar, tabs four columns wide,
+  and `// ` comments. With nvim-treesitter, which LazyVim includes, you
+  also get indentation from the grammar.
+- **The language server,** started for every Wip buffer. In LazyVim, the
+  keys are `K` for hover, `gd` for go to definition, `gr` for references,
+  `<leader>cr` for rename and `<leader>ca` for fixes. Completion and
+  signature help appear as you type.
+- **Formatting on save** through the language server, if your
+  configuration formats through a language server, as LazyVim does.
+  `vim.lsp.buf.format()` formats at any time. `:WipFmt` formats with
+  `wip fmt` directly, with or without the server, and leaves a buffer
+  that does not parse unchanged.
 
-`:LspInfo` lists the `wip` client when the server runs, and `:InspectTree`
-shows the grammar's tree.
+`:LspInfo` lists the `wip` client when the server is running, and
+`:InspectTree` shows the grammar's syntax tree.
 
 ## Zed
 
 In Zed, run **zed: install dev extension** from the command palette and
-choose `editors/zed` in a clone of this repository. Zed fetches the
-grammar from GitHub, at the commit `editors/zed/extension.toml` names,
-and builds it and the extension's Rust part itself, which needs Rust
-installed with `rustup`. It finds `wip` on your shell's `PATH`.
+choose `editors/zed` in a clone of this repository. Zed downloads the
+grammar from GitHub, at the commit named in `editors/zed/extension.toml`,
+and builds it together with the extension's Rust part. That requires
+Rust, installed with `rustup`. The extension finds `wip` on your shell's
+`PATH`.
 
-The extension sets up `wip fmt`'s layout: tabs, four columns wide, and a
-guide at 100 columns. **editor: format** lays a file out through the
-language server. Zed formats on save only for the languages it names in
-its own settings, so for Wip say so in `~/.config/zed/settings.json`:
+The extension sets up the layout that `wip fmt` uses: tabs, four columns
+wide, and a guide at 100 columns. **editor: format** formats a file
+through the language server. Zed formats on save only for the languages
+listed in its settings, so add Wip to `~/.config/zed/settings.json`:
 
 ```json
 "languages": {
@@ -100,26 +110,28 @@ its own settings, so for Wip say so in `~/.config/zed/settings.json`:
 }
 ```
 
-Zed does not format what it saves by itself when `autosave` is set to
-save after a delay.
+Zed does not format files on save when `autosave` is set to save after a
+delay.
 
-Where something goes wrong, **zed: open log** says what.
+If something goes wrong, **zed: open log** shows the details.
 
-While changing the grammar, `editors/zed/dev.sh` makes a copy of the
-extension that builds it from this checkout instead, at the last commit
-that changed it, in `target/zed-wip`: install that directory instead, and
-after committing a change to the grammar, run it again and reinstall.
+While you work on the grammar, `editors/zed/dev.sh` creates a copy of the
+extension in `target/zed-wip` that builds the grammar from this checkout,
+at the last commit that changed it. Install that directory instead.
+After you commit a change to the grammar, run the script again and
+reinstall.
 
 ## Changing the grammar
 
-Edit `tree-sitter-wip/grammar.js` or its queries, never the copies in
-`zed/` or `nvim/`, then run:
+Edit `tree-sitter-wip/grammar.js` or its queries. Never edit the copies
+in `zed/` or `nvim/`. Then run:
 
 ```sh
 scripts/tree-sitter.sh
 ```
 
-It regenerates the parser, runs the grammar's tests, parses every `.wip`
-file in the repository, and copies the queries to both editors. The gate,
-`scripts/verify.sh`, checks the same where `tree-sitter` is installed.
-Commit the result, then set `rev` in `zed/extension.toml` to that commit.
+The script regenerates the parser, runs the grammar's tests, parses every
+`.wip` file in the repository, and copies the queries to both editors.
+The gate, `scripts/verify.sh`, runs the same checks where `tree-sitter`
+is installed. Commit the result, then set `rev` in `zed/extension.toml`
+to that commit.

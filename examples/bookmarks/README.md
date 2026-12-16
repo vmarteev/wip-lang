@@ -1,7 +1,7 @@
 # bookmarks
 
-Writes a page of bookmarks, or an RSS feed of them, from a file of one a
-line: `title | link | tags | note`.
+Generates an HTML page of bookmarks, or an RSS feed of them, from a text
+file with one bookmark per line: `title | link | tags | note`.
 
 ```sh
 wip run examples/bookmarks/main.wip examples/bookmarks/bookmarks.txt
@@ -10,23 +10,28 @@ wip run examples/bookmarks/main.wip --rss https://example.com examples/bookmarks
 wip test examples/bookmarks/main.wip
 ```
 
-What it shows:
+What it demonstrates:
 
-- **A literal builds the type expected of it.** `page` and `item` answer
-  `Html`, so their literals are `Html`, and every value in a hole — a
-  title, a link, a tag, a note, all read from the file — is escaped as its
-  place in the page needs, with no call to say so. `bookmarks.txt` has a
-  title with `<` and `&` in it, which show on the page as written.
-- **A link from outside runs nothing.** One bookmark's link is
-  `javascript:alert(document.cookie)`. In an `href`, its `:` is written
-  `%3A`, so it is a relative path, not a script; `https:` and `mailto:`
-  links are kept.
-- **A page is built from pieces.** `item` is a function that answers
-  `Html`, and the page joins each one as it is, between tags; the tags are
-  links joined with `Html::joined(&tags, ", ")`. A note's backticks become
-  `<code>`, its text escaped around them.
-- **A local says what it is.** `val link: Html = "<a …>"` is HTML. With no
-  type written it would be a `String`, text, and joining it would escape
-  its tags, which shows on the page rather than letting text in as markup.
-- **`Xml` for the feed,** the same literals, escaped as XML is.
-- **Options and errors** with `std::args`, as `wordcount` has them.
+- **String literals take the type that is expected.** `page` and `item`
+  return `Html`, so the literals inside them are `Html` too. Every value
+  interpolated into them (a title, a link, a tag or a note, all read from
+  the file) is escaped correctly for its position in the page, without
+  any explicit escaping call. One title in `bookmarks.txt` contains `<`
+  and `&`, and the page shows them exactly as written.
+- **Links from untrusted input cannot run code.** One bookmark's link is
+  `javascript:alert(document.cookie)`. Inside an `href`, its `:` is
+  written as `%3A`, which turns it into a relative path instead of a
+  script. `https:` and `mailto:` links are left as they are.
+- **A page is assembled from pieces.** `item` is a function that returns
+  `Html`, and the page inserts each item between tags as it is. The tags
+  are links joined with `Html::joined(&tags, ", ")`. Backticks in a note
+  become `<code>` elements, and the text around them is escaped.
+- **A type annotation changes the meaning of a literal.** In
+  `val link: Html = "<a ...>"`, the literal is HTML. Without the
+  annotation it would be a `String`, plain text, and inserting it into
+  the page would escape its tags, so they would appear on the page as
+  text instead of being treated as markup.
+- **`Xml` for the feed,** using the same kind of literals, escaped by XML's
+  rules.
+- **Command-line options and errors** with `std::args`, in the same way as
+  in `wordcount`.

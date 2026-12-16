@@ -1,7 +1,7 @@
 # report-formats
 
-Writes a small table as plain text, CSV, Markdown or JSON lines, in the
-format an option names.
+Writes a small table as plain text, CSV, Markdown or JSON Lines, in the
+format chosen by a command-line option.
 
 ```sh
 wip run examples/report-formats/main.wip
@@ -10,20 +10,21 @@ wip run examples/report-formats/main.wip -f csv
 wip test examples/report-formats/main.wip
 ```
 
-What it shows:
+What it demonstrates:
 
-- **Dynamic dispatch with `&dyn`:** which format writes the table is
-  decided while the program runs, by a `match` on the option. `render`
-  takes a `&dyn Format`, so it is one function, compiled once, calling
-  each format's methods through a table of them.
-- **The same, generic:** `renderEach<F: Format>` is compiled once for each
-  format it is called with, and calls each directly. The answers are the
-  same; the cost is in code size and in the indirect call, and the choice
-  is the program's.
+- **Dynamic dispatch with `&dyn`:** the format is chosen at run time by a
+  `match` on the option. `render` takes a `&dyn Format`, so it is a single
+  function, compiled once, that calls each format's methods through a
+  table of function pointers.
+- **The same thing, written generically:** `renderEach<F: Format>` is
+  compiled separately for each format it is called with, and calls that
+  format's methods directly. Both versions produce the same output. The
+  trade-off is code size versus the cost of an indirect call, and the
+  choice is up to you.
 - **An interface with a default method:** `begin` writes nothing unless a
-  format says otherwise, and `JsonLines` keeps it.
-- **A `&dyn` is a reference,** so it is lent to a call and not kept: each
-  arm of the `match` lends `render` a value of another type, made where it
-  is written.
-- **Tables of text** as constants, and a struct with a default,
+  format overrides it. `JsonLines` keeps the default.
+- **A `&dyn` is a reference,** so it can be passed to a call but not
+  stored. Each arm of the `match` passes `render` a value of a different
+  type, created right where it is written.
+- **Text tables** stored as constants, and a struct with a default value,
   `Plain(width: 6)`.

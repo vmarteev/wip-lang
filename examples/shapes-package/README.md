@@ -1,26 +1,30 @@
 # shapes-package
 
-A program that is a package, depending on a library package, `geometry`,
-which lives in `libs/` beside it.
+A program that is a package and depends on a library package,
+`geometry`, which lives in the `libs/` directory next to it.
 
 ```sh
 wip run examples/shapes-package/main.wip
 wip test examples/shapes-package/libs/geometry   # the library's own tests
 ```
 
-What it shows:
+What it demonstrates:
 
-- **`package.wip`:** a name, a version, and `@depends("geometry", path =
-  "libs/geometry")`, which says where the dependency's root is. There is no
-  build file: the directories are the build. A package in a git repository
-  is named the same way with `git` and the least `version` it takes, and
-  `wip package resolve` fetches it and writes `package.lock`.
-- **A dependency's name begins a path,** as `std` does: `import
-  geometry::{Shape, largest}`.
-- **`package`:** `libs/geometry/measure`'s `PI` and `rounded` are
-  `geometry`'s own: its modules use them, and the program cannot.
-- **`package::NAME` and `package::VERSION`,** constants of the package
-  the code is written in, so `geometry::version()` answers `0.2.0`.
-- **`@derive(Eq, Text)`** on an enum, which compares and prints it field
-  by field, and a lending function, `largest`, that answers a shape in
-  the slice it was given.
+- **`package.wip`:** the package's name, its version, and
+  `@depends("geometry", path = "libs/geometry")`, which gives the location
+  of the dependency's root directory. There is no other build file: the
+  directories themselves describe the build. A dependency hosted in a git
+  repository is declared the same way, with `git` and the minimum
+  `version` it accepts, and `wip package resolve` downloads it and writes
+  `package.lock`.
+- **A dependency's name starts an import path,** just as `std` does:
+  `import geometry::{Shape, largest}`.
+- **`package` visibility:** `PI` and `rounded` in `libs/geometry/measure`
+  belong to the `geometry` package. Its own modules can use them, but the
+  program cannot.
+- **`package::NAME` and `package::VERSION`** are constants that hold the
+  name and version of the package the code belongs to, so
+  `geometry::version()` returns `0.2.0`.
+- **`@derive(Eq, Text)`** on an enum, which generates comparison and
+  printing field by field, and a lending function, `largest`, that returns
+  a reference to a shape inside the slice it was given.

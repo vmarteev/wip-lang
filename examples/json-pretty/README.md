@@ -1,7 +1,7 @@
 # json-pretty
 
-Reads a JSON document and writes it again, indented, with each object's
-keys in order where asked.
+Reads a JSON document and writes it back out indented, optionally with
+each object's keys sorted.
 
 ```sh
 echo '{"name": "wip", "tags": [1, 2.5, null]}' | wip run examples/json-pretty/main.wip
@@ -9,18 +9,19 @@ wip run examples/json-pretty/main.wip --sort-keys --indent=4 data.json
 wip test examples/json-pretty/main.wip
 ```
 
-What it shows:
+What it demonstrates:
 
-- **`std::json`:** a document parsed into a `Json`, an enum, and a parse
-  error that says where, by line and column.
-- **Recursion over an enum** with `match`, each case writing into a
-  `String` it is lent with `&var`.
-- **Implicit parameters:** the layout and the `String` written into are
-  handed down the recursion without being named at each call. `write` and
-  `indent` say `implicit` in their signatures, and `pretty` declares the
-  `String` an `implicit var`.
-- **A value's own `Text`:** a leaf, and a key, are written as `Json`
-  writes them compact, escapes and all.
-- **A struct with defaults,** `Layout()`, that options change field by
-  field.
-- **Text blocks** for the usage, and for what a test expects.
+- **`std::json`:** parsing a document into `Json`, an enum, and parse
+  errors that report the line and column of the problem.
+- **Recursion over an enum** with `match`, where each case writes into a
+  `String` passed in as a mutable reference, `&var`.
+- **Implicit parameters:** the layout settings and the output `String` are
+  passed down the recursion without being written out at each call.
+  `write` and `indent` declare them as `implicit` in their signatures, and
+  `pretty` declares the `String` as an `implicit var`.
+- **A type's own text form:** leaf values and keys are written the way
+  `Json` writes them in compact form, including escapes.
+- **A struct with default values,** `Layout()`, whose fields are then
+  changed one by one by the command-line options.
+- **Text blocks** for the usage message and for the expected output in
+  the tests.

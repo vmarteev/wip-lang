@@ -1,8 +1,8 @@
-# Wip — the language
+# The Wip language reference
 
-This is what the language is today, by topic. It is the place to look when
-the question is "what does Wip do here"; the other documents answer other
-questions:
+This reference describes the Wip language as it is today, organized by
+topic. Look here when you want to know what Wip does in a given situation.
+Other documents answer other questions:
 
 | Document | Answers |
 |---|---|
@@ -10,11 +10,14 @@ questions:
 | [`../grammar.md`](../grammar.md) | what the parser accepts, exactly |
 | [the README](../../README.md#status) | what it cannot do yet |
 
-Each page states the rule and shows it in an example. Only the rule that
-holds today is written down, not how it came to be. The
-[cheat sheet](cheat-sheet.md) is the language on one page, an example for
-each part, and the [glossary](glossary.md) says what the pages' own
-words mean: a value *answers*, a place is *lent*, a call *keeps*.
+Each page states a rule and shows it in an example. The pages describe
+only the rules that hold today, not how they came to be. The
+[cheat sheet](cheat-sheet.md) covers the whole language on one page, with
+an example for each part. The [glossary](glossary.md) defines the terms
+Wip uses in a sense of its own, such as a *place*, a *view* or a
+*projection*, and the older words you may still meet, such as a value that
+*answers* (returns), a place that is *lent* (borrowed) and a call that
+*keeps* (stores) a reference.
 
 ## The pages
 
@@ -36,38 +39,40 @@ words mean: a value *answers*, a place is *lent*, a call *keeps*.
 | [11. C](11-c.md) | `extern` blocks, `@link` and `@header`, C's types and `cstring`, C files in a module and their settings, C calling Wip |
 | [12. The tools](12-tools.md) | what is compiled, the commands, `wip fmt`, documentation, the editors, tests, exit codes, the cache, diagnostics and fixes |
 | [Cheat sheet](cheat-sheet.md) | the language on one page, an example for each part |
-| [Glossary](glossary.md) | the words these pages use in a sense of their own |
+| [Glossary](glossary.md) | the terms these pages use in a sense of their own |
 
 ## The examples are compiled
 
-Every Wip example on these pages — and in the repository's
-[README](../../README.md) — is a program the compiler is run against by the
-repository's gate, `tests/gate`, so an example cannot quietly stop being
-true. The fence says what is expected:
+Every Wip example on these pages, and in the repository's
+[README](../../README.md), is a program. The repository's gate,
+`tests/gate`, runs the compiler against each one, so an example cannot
+silently become wrong. The fence line states what is expected:
 
-- **`wip`** — it compiles. A block that declares no items is read as the
-  body of a `main`, so an example can be a few statements.
-- **`wip,run`** — it compiles and runs to a successful end. Such an example
-  says what it claims with `assert`, and running it is what checks the
-  claim.
-- **`wip,error=E0303`** — it is refused, with that code. This is how a page
-  shows what the language does not allow.
-- **`wip,ignore`** — a fragment that stands for something rather than a
-  program.
+- **`wip`**: the example compiles. A block that declares no items is
+  treated as the body of a `main` function, so an example can be a few
+  statements.
+- **`wip,run`**: the example compiles and runs to a successful end. It
+  states its claims with `assert`, and running it checks them.
+- **`wip,error=E0303`**: the compiler rejects the example with that error
+  code. This is how a page shows what the language does not allow.
+- **`wip,ignore`**: a fragment that illustrates something rather than a
+  complete program.
 
-`,unix` after the others, `wip,run,unix`, marks an example of what only a
-Unix has — its programs, its signals, its users: it is run on a Unix, and
-on Windows checked as Linux's. `,apple` marks one of what only Apple's
-systems have, run on them and checked elsewhere as a Mac's.
+You can add `,unix` after the others, as in `wip,run,unix`, to mark an
+example that uses something only Unix systems have, such as their
+programs, signals or users. It runs on a Unix system, and on Windows it is
+checked as if for Linux. `,apple` marks an example of something only
+Apple's systems have. It runs on them and is checked elsewhere as if for a
+Mac.
 
-Each example is also laid out as `wip fmt --spaces 4 --width 80` lays it
-out, so that it fits a page. `wip fmt` with its defaults indents with a
+Each example is laid out the way `wip fmt --spaces 4 --width 80` lays it
+out, so that it fits on a page. With its defaults, `wip fmt` indents with a
 tab and breaks lines at 100 columns
-([page 12](12-tools.md#formatting)), so an example copied and formatted
-changes only its indentation and where a long line breaks.
+([page 12](12-tools.md#formatting)). If you copy an example and format it,
+only its indentation and its line breaks change.
 
 ## Keeping it true
 
-A change to the language changes this reference in the same commit, and
-`../grammar.md` where its syntax changes. The reference is not a history:
-the page says what holds now.
+Any change to the language updates this reference in the same commit, and
+updates `../grammar.md` if it changes the syntax. The reference is not a
+history: each page describes what holds now.

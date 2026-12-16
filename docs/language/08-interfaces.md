@@ -1,10 +1,15 @@
 # 8. Interfaces
 
-An interface is a set of methods a type may implement. It is how generic
-code says what it needs of a type, and how a value of some unknown type is
-called through a reference.
+An interface is a set of methods that a type can implement, like a trait
+in Rust or a protocol in Swift. Generic code uses interfaces to state
+what it needs from a type, and a reference to an interface lets you call
+the methods of a value whose type is not known.
 
-## Declaring and implementing one
+## Declaring and implementing an interface
+
+You declare an interface with `interface`, and implement it for a type in
+an `extend Type: Interface` block. A method in an interface can have a
+default body:
 
 ```wip,run
 interface Shape {
@@ -41,19 +46,21 @@ fn main() = {
 }
 ```
 
-An `extend Type: Interface` block holds exactly the interface's methods:
-each is as visible as the interface, so none of them says `pub`. An
-`extend Type` block without an interface holds methods of the type's own
-([page 3](03-functions.md)).
+An `extend Type: Interface` block holds exactly the interface's methods.
+Each method is as visible as the interface, so none of them is marked
+`pub`. An `extend Type` block without an interface holds the type's own
+methods ([page 3](03-functions.md)).
 
-Each method is declared as the interface declares it, with `Self` read as
-the type: the same receiver, parameters and result, and the same type
-parameters, asking no more of them. An implicit parameter the interface's
-method declares may be left out where the implementation does not use it,
-and is then not in its scope
-([page 3](03-functions.md#implicit-parameters)). A call through the interface checks
-only what the interface asks, so an implementation's `fn show<T: Ord>`,
-where the interface's is `fn show<T>`, is refused (E0341):
+You declare each method as the interface declares it, with `Self` read as
+the implementing type. It has the same receiver, parameters and result,
+and the same type parameters, with no further constraints on them. If the
+implementation does not use an implicit parameter that the interface's
+method declares, it can leave the parameter out, and the parameter is
+then not in scope
+([page 3](03-functions.md#implicit-parameters)). A call through the
+interface checks only what the interface requires. So if the interface
+declares `fn show<T>`, the compiler rejects an implementation's `fn
+show<T: Ord>` (E0341):
 
 ```wip,error=E0341
 interface Show {
@@ -69,10 +76,10 @@ extend Plain: Show {
 fn main() = {}
 ```
 
-Two defaults may each be written with the other, so that a type writes
-whichever is natural for it. `@oneOf` on the interface names them, and a
-type that writes none of them is refused, rather than calling one from
-the other until the stack runs out:
+Two default methods can each be written in terms of the other, so that a
+type implements whichever one is natural for it. Name them with `@oneOf`
+on the interface. The compiler then rejects a type that implements none
+of them, instead of letting each call the other until the stack runs out:
 
 ```wip,run
 @oneOf(area, side)
@@ -109,15 +116,16 @@ fn main() = {
 }
 ```
 
-`@oneOf` names two of the interface's methods or more, each with a
-default; an interface may say it more than once, each a group of its own.
-`Text` is the prelude's: a type writes `toString` or `appendTo`
-([page 4](04-expressions.md)).
+`@oneOf` names two or more of the interface's methods, each with a
+default. An interface can use it more than once, each time for a separate
+group. The prelude's `Text` is an example: a type implements `toString`
+or `appendTo` ([page 4](04-expressions.md)).
 
 ## Constraints
 
-A type parameter says which interfaces its type must implement. The code
-inside may then call those methods, and nothing else:
+A constraint on a type parameter states which interfaces its type must
+implement, as a trait bound does in Rust. The code inside can then call
+those interfaces' methods, and nothing else:
 
 ```wip,run
 fn largest<T: Ord>(values: &[T]): &T = {
@@ -147,15 +155,17 @@ fn main() = {
 }
 ```
 
-An interface may take types of its own — `From<T>`, `Items<Item>`,
-`Iterator<Item>` — and a constraint names them: `C: Items<i64>` above.
-Several are joined with `+`: `<K: Hash + Eq>`.
+An interface can take type parameters of its own, as `From<T>`,
+`Items<Item>` and `Iterator<Item>` do, and a constraint supplies them:
+`C: Items<i64>` above. You join several constraints with `+`: `<K: Hash
++ Eq>`.
 
-A type may implement such an interface once for each set of its types,
-`From<ParseError>` beside `From<IoError>`, and never twice for one. Two
-implementations for a generic type whose types are the same for some
-choice of its parameters are refused where the second is declared
-(E0340), since both would be the one for that choice:
+A type can implement such an interface once for each set of type
+arguments, such as `From<ParseError>` alongside `From<IoError>`, but
+never twice for the same set. If two implementations for a generic type
+would have the same type arguments for some choice of the type's
+parameters, the compiler rejects the second where it is declared
+(E0340), since both would apply to that choice:
 
 ```wip,error=E0340
 interface Conv<T> {
@@ -178,21 +188,23 @@ extend Wrapper<T>: Conv<i64> {
 fn main() = {}
 ```
 
-The choice is one for both, since each block's `T` is the type's own:
-`Conv<T>` beside `Conv<Vec<T>>` is two implementations, as no
-`Wrapper<X>` makes `X` and `Vec<X>` the same.
+The choice of parameters is the same for both blocks, since each block's
+`T` is the type's own. So `Conv<T>` alongside `Conv<Vec<T>>` is two
+implementations, because no `Wrapper<X>` makes `X` and `Vec<X>` the same.
 
-The last of an interface's types may have defaults, which may name `Self`,
-the type that implements it, and the types before them: the operators'
-interfaces are declared `interface Add<Rhs = Self, Out = Self>`, so
-`extend Money: Add` is `Add<Money, Money>`, and so is the constraint
-`T: Add`, while `extend Vec2: Multiply<f32>` scales a vector.
+The last type parameters of an interface can have defaults. A default can
+name `Self`, the implementing type, and the parameters before it. The
+operator interfaces are declared as `interface Add<Rhs = Self, Out =
+Self>`, so `extend Money: Add` means `Add<Money, Money>`, and so does the
+constraint `T: Add`, while `extend Vec2: Multiply<f32>` scales a vector.
 
-Every built-in number implements the operators' interfaces, each answered
-by the operator itself and checked as it is, and `Zero` and `One`, what
-adding and multiplying start from. `a + b` between two numbers is still
-the machine's instruction; the implementations are what a type parameter
-reaches, so code generic over numbers is written once:
+Every built-in number type implements the operator interfaces, each one
+implemented by the operator itself and checked as the operator is. Each
+also implements `Zero` and `One`, the values that addition and
+multiplication start from. `a + b` between two numbers still compiles to
+the machine's instruction; the implementations are what code reaches
+through a type parameter. So you write code that is generic over numbers
+once:
 
 ```wip,run
 fn total<T: Add + Zero + copy>(items: &[T]): T = {
@@ -210,15 +222,18 @@ fn main() = {
 }
 ```
 
-`copy` is a constraint too, and holds for a type that is plain data:
-`fn pair<T: copy>(value: T): (T, T) = (value, value)`.
+`copy` is also a constraint. It holds for a type that is *plain data*,
+one that owns no memory and needs no cleanup: `fn pair<T: copy>(value:
+T): (T, T) = (value, value)`.
 
-## Types an implementation decides
+## Associated types: types an implementation decides
 
-Some of an interface's types are not for whoever names it to choose: a
-container has one kind of element, and its implementation says which. The
-interface marks such a type `type`, and each implementation decides it
-where it names the interface, as it names any other type:
+Some of an interface's type parameters are not for the code that uses the
+interface to choose. A container has one kind of element, and its
+implementation determines which. These play the role of associated types
+in Rust and Swift. The interface marks such a parameter with `type`, and
+each implementation decides it where it names the interface, as it names
+any other type argument:
 
 ```wip,run
 interface Shelf<type Book> {
@@ -249,38 +264,43 @@ fn main() = {
 }
 ```
 
-- **A constraint may leave it out.** `S: Shelf` asks for a shelf of
-  anything; `S: Shelf<i64>` pins what it holds, positionally. So decided
-  types come after the ones a constraint names (E0365).
-- **It may have a default,** which an implementation that leaves it out
-  decides: `interface Shows<type Action: Clone = never>`, and `extend
+- **A constraint can leave it out.** `S: Shelf` accepts a shelf of
+  anything; `S: Shelf<i64>` pins what it holds, by position. That is why
+  decided types must come after the parameters a constraint names
+  (E0365).
+- **It can have a default,** which an implementation that leaves it out
+  decides. Given `interface Shows<type Action: Clone = never>`, `extend
   Still: Shows` decides `never`. A constraint that leaves it out still
-  asks for any, so `S: Shows` is any `Shows`, and the default is checked
-  against the header's bound where the interface is declared. Its default
-  may name `Self` and the parameters before it, as an ordinary
-  parameter's may. A method written for another type than the default,
-  where the type was left out, is told that it took the default (E0341).
-- **It is read as `S::Book`,** wherever a type is written, by the name the
-  interface gives it; a concrete type's is what its implementation says:
-  `Range::Book` is `i64`, and `Chars::Item` is `char`. Where two interfaces
-  a parameter is constrained by each decide a `Book`, which one `S::Book`
-  means is in question, and it is refused (E0365).
-- **A type implements the interface once.** It is the same implementation
-  whatever it decides, so a second, deciding another type, is refused where
-  it is declared (E0340): which one applies is never in question.
-- **What every implementation has is said in the header.** A bound
-  written on a decided type, `type Book: Clone`, is checked where each
-  implementation decides the type, and is then known wherever the type is
-  read: `S::Book` of an `S: Shelf` meets it, and so does a parameter that
-  pins it, `B` of `S: Shelf<B>`, with nothing written beside `B`, since the
-  implementation chose it and was checked. Calling the interface's methods
-  through `S` asks nothing again. A bound is what a constraint on a
-  parameter may be: interfaces joined by `+`, with their arguments, and
-  `copy`.
-- **Anything more is said of a parameter.** A constraint is written on a
-  parameter, never on `S::Book`, so code that needs the element to be more
-  than the header promises names it, `fn largest<I: Iterator<T>, T:
-  Ord>(values: I)`, where code that only passes it on reads `I::Item`.
+  accepts any type, so `S: Shows` means any `Shows`. The compiler checks
+  the default against the header's bound where the interface is
+  declared. The default can name `Self` and the parameters before it, as
+  an ordinary parameter's default can. If an implementation leaves the
+  type out but writes a method for a type other than the default, the
+  compiler reports that the type took the default (E0341).
+- **You refer to it as `S::Book`,** wherever a type can be written, by the
+  name the interface gives it. For a concrete type, it is what the
+  implementation declares: `Range::Book` is `i64`, and `Chars::Item` is
+  `char`. If a parameter is constrained by two interfaces that each
+  decide a `Book`, `S::Book` is ambiguous, and the compiler rejects it
+  (E0365).
+- **A type implements the interface only once.** It is the same
+  implementation whatever it decides, so the compiler rejects a second
+  one that decides another type, where it is declared (E0340). Which
+  implementation applies is never in question.
+- **What every implementation guarantees is declared in the header.** A
+  bound on a decided type, such as `type Book: Clone`, is checked where
+  each implementation decides the type, and is then known wherever the
+  type is used. `S::Book` of an `S: Shelf` meets it. So does a parameter
+  that pins it, `B` in `S: Shelf<B>`, with nothing written beside `B`,
+  since the implementation chose it and was checked. Calling the
+  interface's methods through `S` requires nothing further. A bound can
+  be anything a constraint on a parameter can be: interfaces joined by
+  `+`, with their arguments, and `copy`.
+- **Any further requirement goes on a parameter.** You write a constraint
+  on a parameter, never on `S::Book`. So code that needs more of the
+  element than the header promises gives it a name, as in `fn largest<I:
+  Iterator<T>, T: Ord>(values: I)`, while code that only passes it on
+  uses `I::Item`.
 
 ```wip,run
 interface Shelf<type Book: Clone> {
@@ -315,8 +335,8 @@ fn main() = {
 }
 ```
 
-An implementation whose decided type does not meet the bound is refused
-where it decides it:
+The compiler rejects an implementation whose decided type does not meet
+the bound, at the point where it decides the type:
 
 ```wip,error=E0342
 interface Shelf<type Book: Clone> {
@@ -336,6 +356,9 @@ extend Box: Shelf<Owned> {
 fn main() = {}
 ```
 
+It also rejects a second implementation that decides another type
+(E0340):
+
 ```wip,error=E0340
 interface Shelf<type Book> {
     fn count(): i64
@@ -354,20 +377,22 @@ extend Library: Shelf<i64> {
 fn main() = {}
 ```
 
-The prelude's `Iterator`, `Items`, `Sequence`, `IntoIterator` and
-`Index` decide their element, so what an adapter holds names only the
-iterator it was made from: `it.map(f)` is a `Mapped<I, U>`, with `f`
-taking an `I::Item`. `IntoIterator<type Iter: Iterator>` says that what it
-answers is an iterator, so a type that answers something else is refused
-where it says so.
+In the prelude, `Iterator`, `Items`, `Sequence`, `IntoIterator` and
+`Index` each leave the element type for the implementation to decide. So
+an adapter's type names only the iterator it was made from: `it.map(f)`
+is a `Mapped<I, U>`, where `f` takes an `I::Item`. `IntoIterator<type
+Iter: Iterator>` declares that what it returns is an iterator, so the
+compiler rejects a type that returns something else, where the type
+declares it.
 
 ### A method no value can reach
 
-A method one of whose parameters has no values, once an implementation's
-types are put in, cannot be called, and the implementation leaves it out.
-A type with no values is `never`, or an enum with no variants, or a
-reference to either. A view of nothing to do decides its actions `never`,
-which the interface makes the default, and writes no `perform`:
+Suppose one of a method's parameters has a type with no values, once the
+implementation's types are filled in. Then the method can never be
+called, and the implementation leaves it out. A type with no values is
+`never`, an enum with no variants, or a reference to either. In the
+example below, a UI view with nothing to do decides its actions as
+`never`, which the interface makes the default, and writes no `perform`:
 
 ```wip,run
 interface Shows<type Action: Clone = never> {
@@ -388,8 +413,9 @@ fn main() = {
 }
 ```
 
-A view with actions names them, and a `perform` written for them where
-they were left out is told that they took the default:
+A UI view with actions names their type. If it leaves the type out but
+writes a `perform` for its actions, the compiler reports that the type
+took the default:
 
 ```wip,error=E0341
 interface Shows<type Action: Clone = never> {
@@ -412,26 +438,28 @@ extend Timer: Shows {
 fn main() = {}
 ```
 
-- **A method that can be reached is still asked for,** so one with actions
-  that leaves out `perform` is refused (E0341). What is reachable is
-  decided by the implementation's own types: `extend Wrapper<A: Clone>:
-  Shows<A>` writes `perform`, since an `A` may have values, though one of
-  its uses is `Wrapper<never>`.
-- **Left out, it is still the interface's.** A call through a constraint
-  reaches what the compiler gives in its place, which panics, since only
-  unchecked code makes a value of a type that has none.
-- **Written, a `never` is refused** (E0347), as a parameter of `never` is
-  anywhere, and so is an alias of it. A method that takes an enum with no
-  variants is warned of (E0512), and `wip fix` takes it away, so the
-  method has one spelling, left out.
+- **A method that can be reached is still required,** so the compiler
+  rejects an implementation with actions that leaves out `perform`
+  (E0341). The implementation's own types decide what is reachable:
+  `extend Wrapper<A: Clone>: Shows<A>` writes `perform`, since an `A` may
+  have values, even though one of its uses is `Wrapper<never>`.
+- **A method left out still belongs to the interface.** A call through a
+  constraint reaches a body the compiler supplies in its place, which
+  panics. Only unchecked code can make a value of a type that has none.
+- **If you write the method anyway, the compiler rejects a `never`
+  parameter** (E0347), as it rejects a parameter of type `never`
+  anywhere, and an alias of `never` too. For a method that takes an enum
+  with no variants, the compiler warns (E0512), and `wip fix` removes the
+  method. So such a method has one spelling: left out.
 
-**`never` implements an interface with no implementation written** where
-the interface has a method, and each of its methods with no default takes
-`self` or a `Self`: none can be called without a value of it, and it has
-none. It decides `never` for each decided type, which must meet its bound
-by the same rule; the interface's ordinary parameters may be anything. So
-generic code may be given `never`, and is checked and compiled for it,
-where it is never run:
+**`never` implements an interface without an implementation being
+written** if the interface has a method, and each of its methods without
+a default takes `self` or a `Self`. None of those methods can be called
+without a value of `never`, and there is none. `never` decides `never`
+for each decided type, which must meet its bound by the same rule; the
+interface's ordinary parameters can be anything. So generic code can be
+given `never`, and the compiler checks and compiles it for `never`,
+though it never runs:
 
 ```wip
 interface Seq<type Item> {
@@ -446,10 +474,11 @@ pub fn neverRuns(n: &var never) = {
 }
 ```
 
-An interface with a static method or a constant that has no default needs
-a value of the type to answer, and one with no methods promises something
-of the type's values, so `never` implements neither (E0342). A static
-method or a constant with a default is met by its default:
+An interface with a static method or a constant that has no default
+needs a value of the type to return, and an interface with no methods
+promises something about the type's values. So `never` implements
+neither (E0342). A static method or a constant with a default is
+satisfied by its default:
 
 ```wip,error=E0342
 interface Made {
@@ -465,11 +494,12 @@ fn main() = {
 
 ## `@derive`
 
-Seven interfaces are written by the compiler, field by field and variant by
-variant, where a type asks for them. What it writes is code of the module's
-own, checked as the program's is:
+The compiler can write the implementations of seven interfaces for you,
+field by field and variant by variant, when a type asks for them with
+`@derive`. The code it writes belongs to the type's module, and is
+checked like the rest of the program:
 
-| Derived | Gives |
+| Derived | Provides |
 |---|---|
 | `Eq` | `==` and `!=` |
 | `Ord` | `<`, `<=`, `>`, `>=`, and sorting |
@@ -494,8 +524,8 @@ fn main() = {
 }
 ```
 
-What `compare` answers is the prelude's `Ordering` — `.Less`, `.Same` or
-`.More` — which compares, hashes and prints as a derived enum does:
+`compare` returns the prelude's `Ordering`, which is `.Less`, `.Same` or
+`.More`. It compares, hashes and prints as a derived enum does:
 
 ```wip,run
 fn main() = {
@@ -504,15 +534,16 @@ fn main() = {
 }
 ```
 
-An enum whose variants carry nothing implements `Eq` and `Hash` without
-`@derive`: a variant equals only itself and hashes as its number, so it
-is compared with `==` and is a key of a map as it is declared. Order and
-text are still asked for, `@derive(Ord)` and `@derive(Text)`, since the
-order variants are written in is not always an order, and a type may want
-to print otherwise. An implementation written by hand takes the place of
-the one the compiler gives, and one whose equality is written by hand is
-not hashed without asking, since a hash of which name it is matches only
-the equality of which name it is:
+An enum whose variants carry no data implements `Eq` and `Hash` without
+`@derive`. A variant equals only itself and hashes as its number, so you
+can compare it with `==` and use it as a map key as soon as it is
+declared. You still ask for ordering and text, with `@derive(Ord)` and
+`@derive(Text)`, because the order in which variants are written is not
+always an order, and a type may want to print differently. An
+implementation you write by hand replaces the one the compiler provides.
+If you write equality by hand, the enum is no longer hashed unless you
+ask for it, since a hash of which variant it is matches only an equality
+of which variant it is:
 
 ```wip,run
 import std::collections::{Map}
@@ -531,20 +562,23 @@ fn main() = {
 }
 ```
 
-A field compares by whatever its type implements — a `Vec<String>`, an
-array — and two values of an enum are ordered by the order its variants
-are written in, and then by their fields.
+Each field compares by whatever its type implements, such as a
+`Vec<String>` or an array. Two values of an enum are ordered first by the
+order in which its variants are written, and then by their fields.
 
-What a derived implementation asks of a generic type's parameters is what
-its fields need of them, worked out through each field's type: a
-`Pair<T>` that derives `Eq` is equal where `T` is, since its fields are
-`T`s, and a `Vec<T>` field asks of `T` what `Vec` does. A parameter no
-field needs anything of is asked nothing, so an id of two numbers
-compares whatever it names. A use that does not meet what is asked is told
-which field asks it. A field whose type an implementation decides,
-`G::Texture`, needs nothing where the interface's header promises what it
-needs, `type Texture: Clone`, and otherwise needs what cannot be said of a
-parameter, and is reported where it is written:
+A derived implementation requires of a generic type's parameters what
+its fields need of them, determined through each field's type. A
+`Pair<T>` that derives `Eq` can be compared when `T` can, since its
+fields are `T`s, and a `Vec<T>` field requires of `T` what `Vec` does. A
+parameter that no field needs anything of has no requirement, so an id
+whose fields are numbers compares whatever type it names. If a use does not meet a
+requirement, the error says which field requires it.
+
+A field whose type an implementation decides, such as `G::Texture`,
+needs nothing if the interface's header promises what it needs, as in
+`type Texture: Clone`. Otherwise it needs something that cannot be
+stated as a constraint on a parameter, and the compiler reports it where
+the field is written:
 
 ```wip,run
 import std::collections::{Map}
@@ -574,24 +608,28 @@ fn main() = {
 }
 ```
 
-`Eq` is needed beside `Hash`, since a map is wrong the moment two equal
-values hash differently. A type whose equality is not its fields writes
-`extend …: Eq` itself instead.
+Deriving `Hash` needs `Eq` beside it, since a map goes wrong as soon as
+two equal values hash differently. A type whose equality is not that of
+its fields writes `extend …: Eq` itself instead.
 
-`clone()` answers a copy that owns what it holds: each field cloned in
-turn, a `String`'s bytes and a `Vec`'s elements copied, so that changing
-the copy leaves the original as it was. What owns no memory — a number,
-a `bool`, a `char`, a `str`, a plain struct, a tuple or an array of them —
-is its own clone without being told: its clone is a copy, and it is taken
-where `Clone` is asked for. `@derive(Clone)` on such a type says nothing,
-and is warned of with the fix that takes it away; a generic type keeps it
-where some argument it may take owns memory. A generic type clones where
-its fields do, so a `Vec<T>` field clones where `T` does. Each field is
-cloned as a value of its own type — `cloneOf(self.field)`, which the
-prelude has — so a view's field that is a `&T` is the reference copied,
-which asks nothing of `T`, and what the view owns is cloned. A field whose
-type does not clone — an `own<T>` of what does not, among them — is
-reported where it is written:
+`clone()` returns a copy that owns what it holds. Each field is cloned in
+turn, so a `String`'s bytes and a `Vec`'s elements are copied, and
+changing the copy leaves the original as it was.
+
+A value that owns no memory is its own clone without being declared so:
+a number, a `bool`, a `char`, a `str`, a plain struct, or a tuple or an
+array of them. Its clone is a copy, and it is accepted wherever `Clone`
+is required. `@derive(Clone)` on such a type does nothing, and the
+compiler warns about it, with a fix that removes it. A generic type keeps
+it if some type argument it may take owns memory.
+
+A generic type can be cloned when its fields can, so a `Vec<T>` field
+can be cloned when `T` can. Each field is cloned as a value of its own
+type, with the prelude's `cloneOf(self.field)`. So a view's field that
+is a `&T` is cloned by copying the reference, which requires nothing of
+`T`, and what the view owns is cloned. The compiler reports a field whose
+type cannot be cloned, including an `own<T>` of a type that cannot, where
+the field is written:
 
 ```wip,run
 @derive(Clone)
@@ -612,24 +650,33 @@ fn main() = {
 
 ### Values written to a format and read back
 
-`Encode` and `Decode`, which the prelude declares, are how a value becomes
-a format and comes back — JSON, a binary one, an editor's panel. A format
-is a type that implements `Encoder` and `Decoder`, and sees a value as a
-few shapes: a number, a `bool`, text, a sequence, a map, a record of named
-fields, and a variant of an enum. `@derive(Encode, Decode)` writes both
-from a type's fields: a struct is a record of its fields, in the order
-written; an enum's variant is its name, and a record of its fields where
-it has any. The prelude's types — the numbers, `bool`, `char`, `String`,
-`Vec`, `Option`, `own` and tuples — and `Map` and `Set` implement both
-where what they hold does.
+`Encode` and `Decode`, which the prelude declares, convert a value to a
+format and back. A format can be JSON, a binary format, or an editor's
+panel. A format is a type that implements `Encoder` and `Decoder`, and it
+sees a value as one of a few shapes:
 
-Decoding reads a record's fields by name, in any order: a field the type
-does not have is passed over, and one the input does not have takes its
-default, or is nothing where it is an `Option`, or else is the format's
-error. Nothing is left out or renamed: a type that needs that writes the
-two methods itself. A field whose type does not encode, or decode, is
-reported where it is written (E0457, E0458); a reference or a view encodes
-and does not decode, since what it borrows has nowhere to come from.
+- a number;
+- a `bool`;
+- text;
+- a sequence;
+- a map;
+- a record of named fields;
+- a variant of an enum.
+
+`@derive(Encode, Decode)` writes both from a type's fields. A struct is a
+record of its fields, in the order written. An enum's variant is its
+name, together with a record of its fields if it has any. The prelude's
+types (the numbers, `bool`, `char`, `String`, `Vec`, `Option`, `own` and
+tuples) and `Map` and `Set` implement both if what they hold does.
+
+Decoding reads a record's fields by name, in any order. A field in the
+input that the type does not have is skipped. A field that the input
+lacks takes its default, or is `.None` if it is an `Option`; otherwise
+it is the format's error. Derived implementations never skip or rename a
+field: a type that needs that writes the two methods itself. The
+compiler reports a field whose type cannot be encoded, or decoded, where
+the field is written (E0457, E0458). A reference or a view can be
+encoded but not decoded, since what it borrows has nowhere to come from.
 
 ```wip,run
 import std::collections::{Map}
@@ -665,10 +712,11 @@ fn main() = {
 }
 ```
 
-## Implementations that hold only sometimes
+## Conditional implementations
 
-An implementation may be written for a generic type under a condition on its
-arguments. `Option<T>` compares where `T` compares, and no further:
+You can write an implementation for a generic type that applies only
+when its type arguments meet a condition, like a conditional conformance
+in Swift. `Option<T>` can be compared when `T` can, and not otherwise:
 
 ```wip,ignore
 extend Option<T: Eq>: Eq {
@@ -676,9 +724,9 @@ extend Option<T: Eq>: Eq {
 }
 ```
 
-Where the condition does not hold, the type does not implement the
-interface, and the operator or the call that wanted it says which argument
-is in the way:
+When the condition does not hold, the type does not implement the
+interface, and the error at the operator or call that needed it names the
+type argument that is in the way:
 
 ```wip,error=E0303
 struct Wrong {
@@ -694,10 +742,11 @@ fn main() = {
 
 ## Methods for every implementer, where its types allow
 
-An interface that takes types may be extended under a condition on them:
-the block's methods are every implementer's whose types meet it, and no
-other's. The prelude gives an iterator `sum` where its element adds up and
-`max` where it is ordered this way:
+You can extend an interface that takes type parameters with methods that
+apply under a condition on those parameters. The block's methods belong
+to every implementer whose type arguments meet the condition, and to no
+other. The prelude uses this to give an iterator `sum` when its elements
+can be added, and `max` when they are ordered:
 
 ```wip,run
 interface Source<T> {
@@ -738,36 +787,41 @@ fn main() = {
 }
 ```
 
-The body is a default's, with the condition in scope: `self` is whatever
-implements the interface, and `T::zero()` and `+` are what `T: Add + Zero`
-promises. A call on a type whose types do not meet the condition says
-which lacks what, and so does one through a constraint that does not
-promise it.
+The body is written like a default method's, with the condition in
+scope: `self` is whatever implements the interface, and `T::zero()` and
+`+` are what `T: Add + Zero` promises. If you call the method on a type
+whose type arguments do not meet the condition, the error says which one
+lacks what. The same happens for a call through a constraint that does
+not promise it.
 
 - **It adds methods, and implements nothing.** No type comes to implement
-  an interface by it, so a constraint asks what it always asked.
+  an interface because of it, so a constraint requires what it always
+  required.
 - **It is written in the interface's module,** as an implementation is
-  written with its type or its interface: a method comes with its type or
+  written with its type or its interface. A method comes with its type or
   its interface, and is never imported on its own.
-- **It has a condition.** A method every implementer has is a default, and
-  is written in the interface.
-- **Its names are its own.** A method the interface or another of its
-  extensions has is refused, whatever the conditions, and an
-  implementation does not write one: it is the same for every implementer.
-- **A type's own method of the name is its own,** as it is over a default.
-  A name that two interfaces give a type, each a default or an extension,
-  is not chosen between: the call is refused, and says which (E0363).
+- **It has a condition.** A method that every implementer has is a
+  default, and is written in the interface.
+- **Its names are its own.** The compiler rejects a method that the
+  interface or another of its extensions already has, whatever the
+  conditions. An implementation does not write its own version of one:
+  it is the same for every implementer.
+- **A type's own method of the same name is the one called,** as it is
+  over a default. If two interfaces give a type the same name, each
+  through a default or an extension, the compiler does not choose between
+  them: it rejects the call and says which they are (E0363).
 
 ## What a reference implements
 
-A `&T` answers what `T` answers about itself: an interface whose methods
-read `Self` through `&` alone — `Eq`, `Ord`, `Hash`, `Text` — is `T`'s
-implementation, given what the reference points to. Two references to equal
-values are equal, wherever they point, and a `Vec<&Node>` sorts, searches
-and prints as its nodes do. A reference is also `Clone`, as all plain data
-is: its clone is the reference. An interface that takes a `Self` by value,
-changes it or answers one, as `Add` does, is not about the value alone, and
-a reference does not implement it.
+A `&T` behaves as `T` does wherever only the value matters. For an
+interface whose methods use `Self` only through `&`, such as `Eq`, `Ord`,
+`Hash` and `Text`, a `&T` uses `T`'s implementation, applied to what the
+reference points to. Two references to equal values are equal, wherever
+they point, and a `Vec<&Node>` sorts, searches and prints as its nodes
+do. A reference is also `Clone`, as all plain data is: its clone is the
+reference. An interface that takes a `Self` by value, changes it, or
+returns one, as `Add` does, is not about the value alone, and a
+reference does not implement it.
 
 ```wip,run
 fn same<T: Eq>(a: &T, b: &T): bool = a == b
@@ -785,9 +839,9 @@ fn main() = {
 
 ## `&dyn`
 
-`&dyn Interface` is a reference to a value of some type that implements it,
-whichever type that is. The call is made through a table of the type's
-methods, made once, at compile time:
+`&dyn Interface` is a reference to a value of any type that implements
+the interface, like `&dyn Trait` in Rust. A call through it goes through
+a table of the type's methods, built once, at compile time:
 
 ```wip,run
 interface Shape {
@@ -819,15 +873,16 @@ fn main() = {
 }
 ```
 
-`&dyn` is a reference like any other: lent to a call, or kept as a view
-is, in a local, a view's field or a type's arguments, while what it points
-at stays as it is ([page 7](07-references.md)). A generic parameter is the
-other way to write the same thing, and compiles to a direct call per type;
-`&dyn` compiles to one function for all of them.
+`&dyn` is a reference like any other. You can lend it to a call, or
+store it as you store a view: in a local, a view's field or a type
+argument, as long as what it points to does not change ([page
+7](07-references.md)). A generic type parameter is the other way to write
+the same thing, and compiles to a direct call for each type; `&dyn`
+compiles to one function for all of them.
 
-A `dyn` is only ever behind `&`, `&var` or `own`, wherever a type is
-written. A value of unknown type has no size of its own, so a `dyn Shape`
-alone cannot be stored:
+A `dyn` type can appear only behind `&`, `&var` or `own`, wherever a
+type is written. A value of unknown type has no size of its own, so a
+`dyn Shape` on its own cannot be stored:
 
 ```wip,error=E0344
 interface Shape {
@@ -841,11 +896,12 @@ struct Scene {
 
 ## An owned `dyn`
 
-`own<dyn Interface>` is a value on the heap, of some type that implements
-the interface, which it owns: a pointer to the value and the table of its
-type's methods, and that type's drop beside them. It is kept wherever an
-`own` is — a field, a vector, an `Option`, a map — so a program can keep
-things it knows only by what they do:
+`own<dyn Interface>` owns a value on the heap, of some type that
+implements the interface, like `Box<dyn Trait>` in Rust. It holds a
+pointer to the value and the table of its type's methods, with that
+type's drop alongside them. You can store it wherever an `own` can go,
+such as a field, a vector, an `Option` or a map, so a program can keep
+values it knows only by what they do:
 
 ```wip,run
 interface Output {
@@ -890,22 +946,22 @@ fn main() = {
 }
 ```
 
-- **It is made from an `own<T>`** where an `own<dyn Interface>` is
-  expected, as a `&T` becomes a `&dyn`: the box stays where it is, and the
-  table joins it.
-- **It is called as a `&dyn` is,** each method through the table, a `var
-  fn` where the owned `dyn` is in a place that may be written; and `&` or
-  `&var` of it is the `&dyn` or `&var dyn` a call takes.
-- **It ends as an `own` of its type does,** that type's `Destroy` run
-  through the table, wherever the owned `dyn` ends.
-- **It holds no view.** A type that borrows, or a type parameter, which an
-  instance may make one, is refused (E0505): the owned `dyn` is kept where
-  the type it was made of is no longer known, and nothing would say what
-  the view borrows.
-- **What can be called through it is what `&dyn` calls:** no `static fn`,
-  no `move fn`, no method with type parameters of its own or `Self` in its
-  signature (E0343). So it does not clone; comparing two of them is a
-  method of the interface's own.
+- **You make one from an `own<T>`** where an `own<dyn Interface>` is
+  expected, as a `&T` becomes a `&dyn`. The box (the heap value the `own`
+  holds) stays where it is, and the table joins it.
+- **You call it as you call a `&dyn`,** each method through the table,
+  and a `var fn` if the owned `dyn` is in a place that can be written.
+  Taking `&` or `&var` of it gives the `&dyn` or `&var dyn` a call takes.
+- **It is dropped as an `own` of its type is:** wherever the owned `dyn`
+  is dropped, that type's `Destroy` runs through the table.
+- **It holds no view.** The compiler rejects a type that borrows, and a
+  type parameter, which an instance may make one (E0505). An owned `dyn`
+  is stored where the type it was made from is no longer known, so
+  nothing would state what the view borrows.
+- **You can call through it what you can call through a `&dyn`:** no
+  `static fn`, no `move fn`, and no method with type parameters of its
+  own or with `Self` in its signature (E0343). So it cannot be cloned,
+  and comparing two of them needs a method of the interface's own.
 
 ```wip,error=E0505
 interface Shape {
@@ -926,20 +982,23 @@ fn main() = {
 }
 ```
 
-Which to write: an enum, where the kinds are known — a `match` over it is
-checked for the kinds it leaves out, and its calls are direct; a type
-parameter, where the caller chooses one kind; and an owned `dyn`, where
-the kinds are left open, for code not yet written to add to.
+Which to use:
+
+- **an enum,** when the kinds are known: a `match` over it is checked for
+  the kinds it leaves out, and its calls are direct;
+- **a type parameter,** when the caller chooses one kind;
+- **an owned `dyn`,** when the kinds are left open, for code not yet
+  written to add to.
 
 ## Another module's interface
 
-A `pub interface` is imported by name, and named by its path, as a type
-is: in a constraint, behind `dyn`, and as the interface an `extend` block
-implements. A type a program declares implements an interface in the
-type's own module, whichever module declares the interface, so that each
-type's methods are where the type is. Calling them takes no import, since a
-method comes with its type ([page 3](03-functions.md)); only naming the
-interface does:
+You import a `pub interface` by name, and refer to it by its path, as you
+do a type: in a constraint, behind `dyn`, and as the interface an
+`extend` block implements. A type implements an interface in the type's
+own module, whichever module declares the interface, so that each type's
+methods are found where the type is. Calling those methods needs no
+import, since a method comes with its type ([page 3](03-functions.md));
+only naming the interface does:
 
 ```wip,run
 import shapes
@@ -971,8 +1030,8 @@ pub interface Area {
 pub fn described(shape: &dyn Area): String = "\(shape.area())"
 ```
 
-An interface its module keeps to itself is refused as a private type is,
-by an import or by a path:
+The compiler rejects an interface that is private to its module, as it
+rejects a private type, whether you name it in an import or by a path:
 
 ```wip,error=E0210
 import shapes
@@ -989,22 +1048,24 @@ interface Measured {
 
 ## The interfaces the prelude declares
 
+Every file can use these interfaces without an import:
+
 | Interface | For |
 |---|---|
 | `Eq`, `Ord` | `==` and `<` and their siblings |
 | `Hash` | keys of `Map` and `Set` |
 | `Text` | `\(value)`, printing, and `toString()`: a type writes `toString` or `appendTo` |
 | `Clone` | `clone()`, a copy that owns what it holds |
-| `Destroy` | what to do when a value ends ([page 6](06-ownership.md)) |
-| `Items<type Item>` | a container walked as a slice: `for x in container` |
+| `Destroy` | what to do when a value is dropped ([page 6](06-ownership.md)) |
+| `Items<type Item>` | a container iterated over as a slice: `for x in container` |
 | `Iterator<type Item>` | values one at a time, with the adapters ([page 10](10-library.md)) |
-| `IntoIterator<type Iter: Iterator>` | a container that gives its elements up, as the iterator `Iter`: `for x in move container` ([page 4](04-expressions.md)) |
+| `IntoIterator<type Iter: Iterator>` | a container that gives up its elements, as the iterator `Iter`: `for x in move container` ([page 4](04-expressions.md)) |
 | `Sequence<type Item>` | `len()` and `at(i)`, both constant time: `x[i]` and `for` |
 | `Index<K, type V>` | a lookup whose key is not a position |
-| `Collect<T>` | a collection a list literal makes where one is expected ([page 1](01-types.md#arrays-and-slices)) |
-| `Template` | what an interpolated literal builds where one is expected ([page 4](04-expressions.md#what-a-literal-builds)) |
+| `Collect<T>` | a collection that a list literal builds where one is expected ([page 1](01-types.md#arrays-and-slices)) |
+| `Template` | what an interpolated literal builds where one is expected ([page 4](04-expressions.md#the-type-a-literal-produces)) |
 | `Encode`, `Decode` | a value written to a format and read back, through an `Encoder` and a `Decoder` (above) |
 | `From<T>` | a value made from another, which `?` uses ([page 9](09-errors.md)) |
-| `Add`, `Subtract`, `Multiply`, `Divide`, `Remainder` | `+`, `-`, `*`, `/` and `%`, with what is on the other side and what the answer is: every number has them, and a type of a program's own may |
-| `Negate`, `Not` | `-x` and `!x`: every signed number and float negates |
-| `Zero`, `One` | what adding and multiplying start from: every number has them, and `sum` and `product` ask for them |
+| `Add`, `Subtract`, `Multiply`, `Divide`, `Remainder` | `+`, `-`, `*`, `/` and `%`, with the type of the right-hand operand and of the result: every number implements them, and a type of your own can |
+| `Negate`, `Not` | `-x` and `!x`: every signed number and float implements `Negate` |
+| `Zero`, `One` | the values that addition and multiplication start from: every number implements them, and `sum` and `product` require them |

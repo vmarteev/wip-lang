@@ -1,16 +1,17 @@
 # 10.2. The system
 
-Part of [the standard library](10-library.md): what a program is given
-and what it reaches for on the machine it runs on — its arguments, its
-log, the clock, random numbers, other programs, files and directories.
+This page is part of [the standard library](10-library.md). It covers
+what a program receives from the machine it runs on and what it can reach
+there: its arguments, its log, the clock, random numbers, other programs,
+and files and directories.
 
 ## A program's arguments: `std::args`
 
-`main(args: &[cstring])` is given the program's arguments, and
-`Arguments::of(args)` reads them one at a time, from the one after the
-program's name: each is a short option, a long one, or a positional
-argument, and the program says what each means in a `match`, asking for an
-option's value where it takes one:
+`main(args: &[cstring])` receives the program's arguments.
+`Arguments::of(args)` reads them one at a time, starting after the
+program's name. Each argument is a short option, a long option or a
+positional argument. Your program decides what each one means in a
+`match`, and asks for an option's value if the option takes one:
 
 ```wip,run
 import std::args::{ArgumentError, Arguments}
@@ -46,47 +47,57 @@ fn main() = {
 }
 ```
 
-It reads them as `getopt_long` does: `-abc` is `-a`, `-b` and `-c`;
-`-ofile` and `-o file` are one option with its value, as are
-`--output=file` and `--output file`; `--` ends the options, and `-` alone
-is positional; options and positional arguments come in any order. A
-value is the next argument whatever it looks like, so `-o -` and `-n -5`
-are values.
+`Arguments` reads the arguments as `getopt_long` does:
 
-`value()` answers an option's value, and `int()` and `float()` read it as
-a number; `optionalValue()` takes only a value written onto its option,
-`--color=always`; `rest()` answers every argument not read yet, as it is,
-for a program that hands them on; `program()` is the name it was run by.
-An `ArgumentError` says what is wrong — "`-n` needs a value", "`--verbose`
-takes no value, and was given `yes`" — and `main` that answers one prints
-it after `error: ` and exits with 1. A subcommand is a positional argument,
-after which the same `Arguments` reads its own options. The usage message
-is the program's own, written as text and printed where it matches `-h`.
+- `-abc` is `-a`, `-b` and `-c`.
+- `-ofile` and `-o file` are both one option with its value, and so are
+  `--output=file` and `--output file`.
+- `--` ends the options, and `-` alone is a positional argument.
+- Options and positional arguments can come in any order.
+- An option's value is the next argument, whatever it looks like, so in
+  `-o -` and `-n -5` the `-` and `-5` are values.
+
+`value()` returns an option's value, and `int()` and `float()` parse it as
+a number. `optionalValue()` accepts only a value attached to its option,
+as in `--color=always`. `rest()` returns every argument not yet read,
+unchanged, for a program that passes them on. `program()` returns the name
+the program was run by.
+
+An `ArgumentError` describes what is wrong, for example "`-n` needs a
+value" or "`--verbose` takes no value, and was given `yes`". If `main`
+returns one, the program prints it after `error: ` and exits with status
+1. A subcommand is a positional argument; after it, the same `Arguments`
+reads the subcommand's own options. The usage message is up to your
+program: write it as text, and print it when the arguments match `-h`.
 
 ## Logs: `std::log`
 
-A `Log` is the least level a program keeps, `Level`'s `.Debug`, `.Info`,
-`.Warn` or `.Error`, and where what it keeps goes. A function that logs
-takes the program's log as an implicit parameter named `log`, `implicit
-log: &Log` ([page 3](03-functions.md)), and is given it by every call that
-has one, so its signature says that it logs, and a library and a program
-that both name it `log` meet with nothing to set up. There is no global
-log. A log is lent shared, so one serves every thread it is lent to.
+A `Log` records what a program reports as it runs. It has a minimum level
+(one of `Level`'s `.Debug`, `.Info`, `.Warn` or `.Error`), and a
+destination for the records it keeps.
 
-`debug`, `info`, `warn` and `error` each make a `Record`, its level, its
-text, the place of the call and the time, where the level is kept, and
-give it to where the log's records go:
+A function that logs takes the program's log as an implicit parameter
+named `log`, `implicit log: &Log` ([page 3](03-functions.md)). Every call
+that has a `log` in scope passes it along. As a result, a function's
+signature shows that it logs, and a library and a program that both name
+their log `log` work together with no setup. There is no global log. A log
+is passed by shared reference, so a single log serves every thread it is
+passed to.
 
-- **`Log::toStderr(least)`** writes each as a line on standard error, its
-  time in UTC, its level and its text, in one write, so two threads' lines
-  do not mix.
-- **`Log::toSystem(least)`** gives each to the system's log, under the
-  program's name: through `syslog` on a Unix, which Console shows on a
-  Mac and `journalctl` on Linux, and to the Event Log on Windows, which
-  the Event Viewer shows under Windows Logs, Application.
-- **`Log::to(least, write)`** gives each to `write`, a closure that may be
-  called from several threads at once: a line of the program's own, JSON,
-  or what a test keeps.
+`debug`, `info`, `warn` and `error` each create a `Record` if the log keeps
+that level. A record holds the level, the text, the location of the call
+and the time. The log then sends it to its destination:
+
+- **`Log::toStderr(least)`** writes each record as a line on standard
+  error, with its time in UTC, its level and its text. Each line is one
+  write, so lines from two threads do not mix.
+- **`Log::toSystem(least)`** sends each record to the system's log, under
+  the program's name. On Unix it uses `syslog`, which Console shows on a
+  Mac and `journalctl` shows on Linux. On Windows it uses the Event Log,
+  which the Event Viewer shows under Windows Logs, Application.
+- **`Log::to(least, write)`** passes each record to `write`, a closure that
+  may be called from several threads at once. Use it to write your own
+  line format or JSON, or to collect records in a test.
 - **`Log::none()`** keeps nothing, for a caller that needs no log.
 
 ```wip,run
@@ -104,19 +115,20 @@ fn main() = {
 }
 ```
 
-A message is made before the call, so `log.debug("\(tree)")` writes the
-tree's text even where `.Debug` is not kept. Where that costs, ask first:
-`if log.enabled(.Debug) then log.debug("\(tree)")`.
+A message is built before the call, so `log.debug("\(tree)")` formats the
+tree even if `.Debug` is not kept. If that is expensive, check the level
+first: `if log.enabled(.Debug) then log.debug("\(tree)")`.
 
-The library's own modules log nothing. They answer what went wrong, and
-what of it to log is the program's to decide.
+The library's own modules log nothing. They return what went wrong, and
+your program decides what to log.
 
 ## Time: `std::time`
 
-`std::time` measures and waits: a `Duration` is made in any unit and read
-back in any, adds and compares, and is written in the largest unit it
-fills; an `Instant` is a moment on a clock that only goes forward, which
-means nothing alone and something against another:
+`std::time` measures time and waits. A `Duration` is a length of time. You
+can create it in any unit and read it back in any unit, add and compare
+durations, and print one, which uses the largest unit it fills. An
+`Instant` is a moment on a monotonic clock (a clock that only goes
+forward). An instant means nothing on its own, only relative to another:
 
 ```wip,run
 import std::time::{Duration, Instant, sleep}
@@ -129,15 +141,21 @@ fn main() = {
 }
 ```
 
-A game updates its world at a steady rate, whatever rate it draws at, so
-that its physics is the same on a fast machine and a slow one. A
-`FixedStep` adds up real time with `advance()` once a frame; `due()`
-answers whether another update fits in what it has added up, and takes it;
-and `alpha()` is how far the frame is into the next update, from 0 to 1,
-which the drawing goes between the last two by. A frame adds at most a
-quarter of a second, so a stall — a breakpoint, a window dragged — runs
-no long catch-up after it. `advanceBy(duration)` adds a given time, as a
-test or a replay does:
+A game updates its world at a fixed rate, whatever rate it draws at, so
+that its physics behaves the same on a fast machine and a slow one. A
+`FixedStep` does the bookkeeping:
+
+- `advance()`, called once per frame, adds the real time that has passed.
+- `due()` returns whether another update fits in the accumulated time, and
+  if so, consumes it.
+- `alpha()` returns how far the frame is into the next update, from 0
+  to 1. The drawing code uses it to interpolate between the last two
+  updates.
+- `advanceBy(duration)` adds a given time, as a test or a replay does.
+
+A single frame adds at most a quarter of a second, so after a stall (a
+breakpoint, or a window being dragged) the game does not run a long
+catch-up:
 
 ```wip,run
 import std::time::{Duration, FixedStep}
@@ -161,15 +179,18 @@ fn main() = {
 }
 ```
 
-The date it is is another clock: `time::now()` answers the seconds since
-1970 as the system says, which may be set back, and a `Utc` is such a
-moment as a calendar has it — year, month, day, hour, minute, second and
-weekday, in UTC, with no time zone and no leap second. `Utc::of` makes
-one from its seconds, and `Utc::at` from its date and time of day, or
-answers nothing for a day the month does not have, the 30th of February,
-or an hour past 23. It is written as HTTP and as ISO 8601 write it, and
-both are read back: `parseIso` reads RFC 3339's form, the one `iso()`
-writes, with `Z` or any offset, and a fraction of a second left out:
+The current date comes from a different clock. `time::now()` returns the
+seconds since 1970 according to the system, and the system's clock can be
+set back. A `Utc` is such a moment as a calendar shows it: year, month,
+day, hour, minute, second and weekday, in UTC, with no time zone and no
+leap seconds.
+
+`Utc::of` creates a `Utc` from its seconds. `Utc::at` creates one from a
+date and a time of day, or returns nothing for a day the month does not
+have (such as February 30) or an hour past 23. A `Utc` can be written in
+the formats of HTTP and ISO 8601, and read back from both. `parseIso`
+reads the RFC 3339 form that `iso()` writes, with `Z` or any offset, and
+drops any fraction of a second:
 
 ```wip,run
 import std::time
@@ -195,11 +216,15 @@ fn main() = {
 }
 ```
 
-A `Utc` is moved and measured by a `Duration`, as an `Instant` is, with
-`after`, `before` and `since`, in whole seconds. A calendar's arithmetic
-is its own: `addDays` keeps the time of day, `addMonths` keeps the day
-of the month, or takes the month's last where it is shorter, and
-`daysSince` counts the dates between two moments, not their hours:
+Like an `Instant`, a `Utc` moves and is measured by a `Duration`, with
+`after`, `before` and `since`, in whole seconds. Calendar arithmetic
+follows its own rules:
+
+- `addDays` keeps the time of day.
+- `addMonths` keeps the day of the month, or uses the month's last day if
+  the month is shorter.
+- `daysSince` counts the calendar dates between two moments, not the
+  hours.
 
 ```wip,run
 import std::time::{Duration, Utc}
@@ -215,14 +240,20 @@ fn main() = {
 }
 ```
 
-A `Local` is a moment in the time zone the program runs in, as the
-system's database of zones says, `TZ` naming the zone where it is set: the
-moment, the zone's offset from UTC then, in seconds and negative west of
-Greenwich, and the zone's name then, `PDT` or `CET`, which says whether
-summer time is kept. It reads as a `Utc` does, what the zone's clocks read
-at that moment, and is written as ISO 8601 writes a moment with its offset,
-`2026-10-10T11:26:03-07:00`. A date as a person reads it is written with
-interpolation's widths:
+A `Local` is a moment in the time zone the program runs in, according to
+the system's time zone database; if `TZ` is set, it names the zone. A
+`Local` holds:
+
+- the moment;
+- the zone's offset from UTC at that moment, in seconds, negative west of
+  Greenwich;
+- the zone's name at that moment, such as `PDT` or `CET`, which shows
+  whether summer time is in effect.
+
+You read its fields as you read a `Utc`'s, and they give what the zone's
+clocks showed at that moment. It is written as ISO 8601 writes a moment
+with its offset, `2026-10-10T11:26:03-07:00`. To write a date for people
+to read, use interpolation's widths:
 
 ```wip,run
 import std::time
@@ -240,16 +271,21 @@ fn main() = {
 }
 ```
 
-`Timers<T>` keeps values, each with the `Instant` it is due at: a caret's
-blink, a tooltip after half a second, a request given up on. `add(at,
-value)` keeps one and answers its `Timer`, which `cancel` takes it out by
-before it is due; `due(now)` takes out every value due by `now`, in the
-order they are due, those due at one moment in the order they were added;
-and `untilNext(now)` is how long a loop may sleep before the next, none
-where nothing is kept, which is a wait's timeout. It reads no clock but the
-moments it is given and keeps no thread, so a loop uses it whatever it
-waits on. A timer that repeats is added again when it fires, from the
-moment it was due, so it does not drift:
+`Timers<T>` stores values, each with the `Instant` it is due at: a caret's
+blink, a tooltip after half a second, a request to give up on.
+
+- `add(at, value)` stores a value and returns its `Timer`, which you pass
+  to `cancel` to remove the value before it is due.
+- `due(now)` removes and returns every value due by `now`, in the order
+  they are due; values due at the same moment come in the order they were
+  added.
+- `untilNext(now)` returns how long a loop may sleep before the next value
+  is due, or nothing if no values are stored. Use it as a wait's timeout.
+
+`Timers` reads no clock other than the moments you give it, and runs no
+thread, so a loop can use it whatever it waits on. To make a timer repeat,
+add it again when it fires, from the moment it was due, so that it does
+not drift:
 
 ```wip,run
 import std::time::{Duration, Instant, Timers}
@@ -268,12 +304,12 @@ fn main() = {
 
 ## Random numbers: `std::random`
 
-`Random` is a generator of numbers for what is not cryptography — a game's
-dice, a test's input, a shuffled deck. What it answers next follows from
-what it has answered, so it is not fit to make a key or a password.
-`Random::seeded(seed)` answers the same numbers on every machine and every
-run, for a test or a game played again; `Random::fromEntropy()` is seeded
-by the system, and differs on every run:
+`Random` generates random numbers for purposes other than cryptography,
+such as a game's dice, a test's input or a shuffled deck. Each number it
+returns follows from the ones before, so it is not suitable for making a
+key or a password. `Random::seeded(seed)` returns the same numbers on every
+machine and every run, for a test or a game you want to replay.
+`Random::fromEntropy()` is seeded by the system and differs on every run:
 
 ```wip,run
 import std::random::{Random}
@@ -293,20 +329,26 @@ fn main() = {
 }
 ```
 
-`below(count)` is a number from 0 up to the count, and `inRange(low, high)`
-one from `low` up to `high`, leaving `high` out as a range does; each
-number is as likely as any other, and an empty range panics. `next()` is
-64 random bits, `float()` is from 0.0 up to 1.0, `bool()` is either, and
-`shuffle` puts a slice's elements in any order, each as likely. The
-generator is xoshiro256\*\*, with a seed spread through SplitMix64.
+`below(count)` returns a number from 0 up to, but not including, `count`.
+`inRange(low, high)` returns a number from `low` up to `high`, excluding
+`high` as a range does. Every number is equally likely, and an empty range
+panics. `next()` returns 64 random bits, `float()` a number from 0.0 up to
+1.0, and `bool()` either value. `shuffle` puts a slice's elements in a
+random order, each order equally likely. The generator is xoshiro256\*\*,
+with its seed expanded through SplitMix64.
 
-What a game draws is there too: `floatIn(low, high)`, `f32()` and
-`f32In(low, high)`, which panic where the range is empty or an end is
-infinite, and take ends far apart, `-1e308` to `1e308`, as any others; `onCircle()` and `inDisk()` as `std::math`'s `Vec2`,
-and `onSphere()` and `inSphere()` as its `Vec3`, each point as likely as
-any other; `pick(items)`, one of them, `.None` where there are none;
-`weighted(weights)`, an index chosen as often as its weight is of their
-sum; and `gaussian(mean, deviation)`, a number from the bell curve:
+`Random` also has the methods a game draws with:
+
+- `floatIn(low, high)`, `f32()` and `f32In(low, high)`. These panic if the
+  range is empty or an end is infinite, and accept ends far apart, such as
+  `-1e308` to `1e308`, like any others.
+- `onCircle()` and `inDisk()`, which return `std::math`'s `Vec2`, and
+  `onSphere()` and `inSphere()`, which return its `Vec3`. Every point is
+  equally likely.
+- `pick(items)`, one of the items, or `.None` if there are none.
+- `weighted(weights)`, an index chosen with a probability equal to its
+  weight's share of their sum.
+- `gaussian(mean, deviation)`, a number from the normal distribution.
 
 ```wip,run
 import std::random::{Random}
@@ -329,15 +371,22 @@ fn main() = {
 
 ## Other programs: `std::process`
 
-A `Command` names a program and its arguments, which no shell reads: each
-is one argument, whatever it holds. On Windows a batch file, `.bat` or
-`.cmd`, is run by `cmd.exe`, which reads them as a shell does: each is
-written so that it reaches the batch file as it was, a `&` or a `%` in it
-running and reading nothing, and one that cannot be, with a line break in
-it, is refused. `run()` gives it this program's
-terminal and waits for it, `output()` keeps what it printed, `start()`
-keeps it running as a `Child`, which is waited for where it is dropped,
-and `launch()` lets it go:
+A `Command` names a program and its arguments. No shell reads them: each
+argument reaches the program as one argument, whatever it contains.
+
+On Windows, a batch file (`.bat` or `.cmd`) is run by `cmd.exe`, which
+parses its arguments as a shell does. The library quotes each argument so
+that it reaches the batch file unchanged, and a `&` or a `%` in it neither
+runs a command nor expands a variable. An argument that cannot be quoted
+this way, because it contains a line break, is rejected.
+
+You start the program in one of four ways:
+
+- `run()` gives it this program's terminal and waits for it.
+- `output()` captures what it prints.
+- `start()` keeps it running as a `Child`, which is waited for when it is
+  dropped.
+- `launch()` starts it and lets it go.
 
 ```wip,run,unix
 import std::process::{Command}
@@ -358,19 +407,20 @@ fn main() = {
 }
 ```
 
-An app on iOS may not start another program: there, `Command` answers the
-error the system gives, as it answers any refusal; and iOS has none of the
-programs a shell has, `printf` and `false` among them, even in the
-simulator, which allows a start.
+An app on iOS may not start another program. There, `Command` returns the
+error the system reports, as it does for any refusal. iOS also has none of
+the programs a shell has, `printf` and `false` among them, even in the
+simulator, which does allow a program to start.
 
-A program that ends with a code other than 0 has answered, not failed:
-`exit.success()` asks. Failing to start is an `IoError`.
+A program that exits with a code other than 0 has still produced a
+result, not failed; check it with `exit.success()`. Failing to start the
+program is an `IoError`.
 
-It is given this program's environment and directory unless its command
-says otherwise: `env(name, value)` sets a variable, `unset(name)` leaves
-one out, each in the order written, and `directory(path)` is where it
-starts. It is given none of the files, sockets and pipes this program has
-open, only its standard streams:
+The program inherits this program's environment and working directory
+unless its command specifies otherwise. `env(name, value)` sets a
+variable and `unset(name)` removes one, each applied in the order written,
+and `directory(path)` sets where it starts. It inherits none of the files,
+sockets and pipes this program has open, only its standard streams:
 
 ```wip,run,unix
 import std::process::{Command}
@@ -386,16 +436,19 @@ fn main() = {
 }
 ```
 
-The program's own environment is `std::io`'s. `io::env(name)` reads one
-variable, copied, and `io::environment()` lists every one, as name and
-value. `io::setEnv(name, value)` and `io::unsetEnv(name)` change it for
-what reads it from then on: this program, the C it links, which is told
-some things only by a variable, `TZ` among them, and every program it
-starts. They panic where the process runs a second thread, since C's
-library does not make a change safe beside another thread's read, and a
-thread a C library started reads too. So the environment is changed
-before the first thread starts, and a program started is given a
-variable of its own by its `Command`, which changes nothing here:
+The program's own environment belongs to `std::io`. `io::env(name)` reads
+one variable, as a copy, and `io::environment()` lists all of them as
+name and value pairs. `io::setEnv(name, value)` and `io::unsetEnv(name)`
+change the environment for everything that reads it afterward: this
+program, the C code it links (some of which is configured only through a
+variable, `TZ` among them), and every program it starts.
+
+Both functions panic if the process is running a second thread, since
+C's library does not make a change safe alongside another thread's read,
+and threads that a C library started read the environment too. So change
+the environment before the first thread starts. To give a program you
+start a variable of its own, set it on its `Command`, which changes
+nothing in this program:
 
 ```wip,run
 import std::io
@@ -414,19 +467,27 @@ fn main() = {
 }
 ```
 
-`connect()` starts it to be talked to as it runs: what this program writes
-with `writeText`, it reads on its standard input, and what it writes this
-program reads through `output()`, an `io::Reader`, by lines, by length or
-to the end. Its standard error is this program's. `closeInput()` ends its
-input, which is how many programs know to finish, and `wait()` closes it,
-reads what is left of its output and drops it, and waits; dropped, its
-input and its output are closed and it is waited for, so that one with
-output left unread is not left waiting for a reader. Writing to a program
-that has stopped reading answers `.BrokenPipe`. A `Reader` — this one, a
-file's or standard input — may be told how long a read waits for
-something to come, `setTimeout(.Some(Duration::seconds(5)))`, after which
-it answers `.WouldBlock`; what it had read is appended where it was asked
-for, so that asking again with the same `String` goes on from there:
+`connect()` starts the program so that you can talk to it while it runs.
+What this program writes with `writeText`, the other program reads on its
+standard input. What the other program writes, this program reads through
+`output()`, an `io::Reader`, by lines, by length or to the end. Its
+standard error is this program's.
+
+- `closeInput()` closes its input, which is how many programs know to
+  finish.
+- `wait()` closes its input, reads and discards what is left of its
+  output, and waits for it to exit.
+- When the connection is dropped, its input and output are closed and the
+  program is waited for, so a program with unread output is not left
+  waiting for a reader.
+
+Writing to a program that has stopped reading returns `.BrokenPipe`.
+
+You can set how long a read on a `Reader` (this one, a file's or standard
+input) waits for data, with `setTimeout(.Some(Duration::seconds(5)))`.
+After that time the read returns `.WouldBlock`. Whatever it had already
+read is appended to the buffer you passed, so reading again with the same
+`String` continues from there:
 
 ```wip,run,unix
 import std::io
@@ -449,10 +510,10 @@ fn main() = {
 }
 ```
 
-`input(text)` gives it text to read on its standard input, which
-`output()` writes while it reads what the program prints and `run()`
-writes before it waits. A program that stops reading ends the writing,
-and the rest is dropped:
+`input(text)` gives the program text to read on its standard input.
+`output()` writes that text while it reads what the program prints, and
+`run()` writes it before it waits. If the program stops reading, the
+writing stops and the rest of the text is discarded:
 
 ```wip,run,unix
 import std::process::{Command}
@@ -466,21 +527,31 @@ fn main() = {
 }
 ```
 
-A program catches signals with `Signals::catch`: Ctrl-C at its terminal,
-`.Interrupt`; a request to end, `.Terminate`, as `kill` sends; its
-terminal gone, `.Hangup`; Ctrl-\\, `.Quit`; and a program it started
-ending, `.Child`. A signal caught ends nothing: the system keeps it, and
-`received()` answers what came since it was last asked, without waiting,
-as a program in a terminal asks each turn of its loop, to save before it
-quits, and `wait()` waits for the next. `number()` is what the system
-numbers one, which `libc::kill` sends to pass it on. `descriptor()` is
-ready while one waits, for an event queue. No handler runs at a moment
-of the system's choosing, so what a program does about a signal is
-ordinary code. Where the `Signals` ends, each is as it was; two that
-catch one signal may end in either order, and it is put back where the
-last ends. A program started meanwhile handles them as it would have. On Linux a signal is
-held back in the thread that catches it and those it starts after, so a
-program catches what it wants as it begins:
+A program catches signals with `Signals::catch`. The signals are:
+
+- `.Interrupt`, Ctrl-C at its terminal;
+- `.Terminate`, a request to exit, as `kill` sends;
+- `.Hangup`, its terminal has gone away;
+- `.Quit`, Ctrl-\\;
+- `.Child`, a program it started has exited.
+
+Catching a signal stops it from ending the program. The system holds the
+signal until you ask for it. `received()` returns the signals that arrived
+since you last asked, without waiting; a terminal program typically asks
+on each turn of its loop, so that it can save before it quits. `wait()`
+waits for the next signal. `number()` returns the system's number for a
+signal, which you pass to `libc::kill` to forward it. `descriptor()` is
+ready while a signal is waiting, for use with an event queue.
+
+No handler runs at a moment the system chooses, so the code that responds
+to a signal is ordinary code. When a `Signals` is dropped, each of its
+signals goes back to how it was handled before. Two `Signals` that catch
+the same signal may be dropped in either order; the signal's previous
+handling is restored when the last one is dropped. A program started
+while a signal is caught handles that signal as it would have otherwise.
+On Linux, a caught signal is blocked in the thread that catches it and in
+the threads that thread starts afterward, so catch the signals you want
+when your program begins:
 
 ```wip,run,unix
 import std::libc
@@ -495,32 +566,43 @@ fn main() = {
 }
 ```
 
-A server that starts as root takes what it needs of root's and then gives
-it up, and `std::process` has each step. `userId()` and `groupId()` are
-whom the program acts as, 0 for root; `std::users` finds a `User` or a
-`Group` by name or by number, `User::named("www")`, with its `id`, its
-group, its home and its shell, or nothing where the system has none.
-`fs::setOwner(path, user, group)` gives a file to them, and `fs::meta`
-says whose a file is, `meta.user` and `meta.group`; `fs::setMode(path,
-0o644)` sets its permission bits. `limit(resource)` and
-`setLimit(resource, limit)` read and set how much the program may hold —
-`.OpenFiles`, `.Processes`, `.CoreFile`, `.Stack` — as a `Limit` of what
-it holds to now, `current`, and the most it may raise that to, `most`,
-each nothing for no limit; any program may lower either, and only root
-raise the most. Users and groups by number, the limits, `fork` and the
-rest of this are a Unix's: Windows names its users otherwise, and a
-program built for it that uses them is told they are a Unix's.
+A server that starts as root uses the privileges it needs and then drops
+them. `std::process` provides each step:
 
-`fork()` copies the program: it answers `.Parent(child)` here, the copy
-a `Child` as a program started is, and `.Child` in the copy, which goes
-on from the same place. Only the thread that asks goes on in the copy,
-so a program forks before it starts any. `newGroup()` makes the program
-a group of its own, and `sendToGroup(signal)` passes a signal on to every
-process in it. Then, in the copy that will serve, `changeRoot(path)`
-makes a directory the program's `/`, moving into it, and
-`becomeUser(user, group)` goes on as that user of that group alone, for
-good, in the order that works; each is root's to do, and is refused
-otherwise with `.Denied`:
+- `userId()` and `groupId()` return the user and group the program acts
+  as, 0 for root.
+- `std::users` finds a `User` or a `Group` by name or by number, as in
+  `User::named("www")`, with its `id`, its group, its home directory and
+  its shell, or returns nothing if the system has no such user.
+- `fs::setOwner(path, user, group)` gives a file to a user and group, and
+  `fs::meta` reports whose a file is, in `meta.user` and `meta.group`.
+- `fs::setMode(path, 0o644)` sets a file's permission bits.
+- `limit(resource)` and `setLimit(resource, limit)` read and set how much
+  of a resource the program may use: `.OpenFiles`, `.Processes`,
+  `.CoreFile` or `.Stack`. The value is a `Limit` with `current`, the
+  limit in force now, and `most`, the highest the program may raise it
+  to; each is nothing if there is no limit. Any program may lower either,
+  but only root may raise `most`.
+
+Users and groups by number, the limits, `fork` and the rest of this
+section are Unix features. Windows identifies its users differently, and
+if a program built for Windows uses them, the compiler reports that they
+are Unix-only.
+
+`fork()` copies the program. In the original it returns `.Parent(child)`,
+where `child` is a `Child` like that of a program you started. In the
+copy it returns `.Child`, and the copy continues from the same point. Only
+the thread that calls `fork` continues in the copy, so fork before you
+start any threads. `newGroup()` makes the program a process group of its
+own, and `sendToGroup(signal)` sends a signal to every process in it.
+Then, in the copy that will serve requests:
+
+- `changeRoot(path)` makes a directory the program's `/`, and moves into
+  it.
+- `becomeUser(user, group)` continues permanently as that user, in that
+  group alone, making the changes in the order that works.
+
+Each requires root, and otherwise fails with `.Denied`:
 
 ```wip,run,unix
 import std::fs
@@ -555,10 +637,10 @@ fn main() = {
 
 ## Files and directories
 
-`std::fs` reads and writes a whole file, lists a directory, and answers
-what the filesystem says about a path. `struct stat` and `struct dirent`
-are laid out differently on every system, so neither reaches Wip: what
-comes back is a `Meta` and a `Vec<Entry>`.
+`std::fs` reads and writes whole files, lists directories, and reports
+what the filesystem knows about a path. C's `struct stat` and `struct
+dirent` have a different layout on every system, so neither is exposed to
+Wip. Instead, you get a `Meta` and a `Vec<Entry>`.
 
 ```wip,run
 import std::fs
@@ -582,40 +664,53 @@ fn main() = {
 }
 ```
 
-A `Meta`'s and an `Entry`'s `kind` is a `File`, a `Directory`, a `Link`,
-or one of the special files — a `Pipe`, a `Socket`, a `CharDevice`, a
-`BlockDevice` — or `Other`; `kind.isSpecial()` says whether it is none of
-the first three. `meta` follows a symbolic link and `linkMeta` looks at
-the link itself; `exists` asks whether there is anything there;
-`readBytes` reads a whole file that need not be text, as a `Vec<u8>`;
-`removeFile` removes a file and refuses a directory; `makeDir` makes a
-directory and fails where one already is, and `File::createNew` makes a
-file the same way, where `File::create` would empty one that is there. An
-open `File` reads by lines, whole, or exactly so many bytes,
-`readExact(count, into)`, which a message whose header gave its
-length is read by, and `readAt(offset, into)` reads from where it is asked
-without moving where the next read starts, as C's `pread` does; `size()`
-says how long the file is. A `File` is closed where it ends, and
-`close()` closes it sooner and says whether what was written was kept,
-which a filesystem over a network may say only then: `writeFile` and
-`fs::copy` ask it.
-`fs::copy` refuses to copy a file onto itself, by another name or
-through a link, rather than empty it. A `Meta`'s `device` and `inode` say which file
-a path names, so a program can tell, before it acts, that a name it listed
-still means what it did. `fs::setModified(path, seconds, nanos)` sets when
-a file last changed, as `modified` and `modifiedNanos` say it, and leaves
-the rest: what a cache marks a file it used by, which a later sweep reads. Entries come in the order the filesystem gives
-them, without `.` and `..`, and sorting is the caller's. `realPath`
-answers where a path really is: absolute, with no `.`, `..` or link on the
-way.
+The `kind` of a `Meta` or an `Entry` is a `File`, a `Directory`, a `Link`,
+one of the special files (a `Pipe`, a `Socket`, a `CharDevice` or a
+`BlockDevice`), or `Other`. `kind.isSpecial()` tells whether it is none of
+the first three.
 
-What the system refuses as given, C's `EINVAL` and Windows'
-`ERROR_INVALID_PARAMETER`, is an `IoError` of its own, `InvalidInput`, and
-so is what the library refuses before it asks: a file copied onto
-itself, a Unix-domain socket's path longer than the system has room for,
-a file's time whose nanoseconds are not under a second, or that Windows
-cannot keep, before 1601, and an argument of a batch file on Windows
-that holds a line break.
+- `meta` follows a symbolic link, and `linkMeta` describes the link
+  itself.
+- `exists` tells whether there is anything at a path.
+- `readBytes` reads a whole file that need not be text, as a `Vec<u8>`.
+- `removeFile` removes a file, and rejects a directory.
+- `makeDir` creates a directory, and fails if one already exists.
+  `File::createNew` creates a file the same way, whereas `File::create`
+  would empty an existing file.
+
+An open `File` reads by lines, as a whole, or exactly a given number of
+bytes with `readExact(count, into)`, which is how you read a message whose
+header gave its length. `readAt(offset, into)` reads from a given offset
+without moving the position where the next read starts, as C's `pread`
+does. `size()` returns the file's length.
+
+A `File` is closed when it is dropped. `close()` closes it earlier and
+reports whether what was written was saved; a network filesystem may
+report a failure only at that point. `writeFile` and `fs::copy` check this
+result. `fs::copy` refuses to copy a file onto itself, whether by another
+name or through a link, rather than empty it.
+
+A `Meta`'s `device` and `inode` identify which file a path names, so a
+program can confirm, before it acts, that a name it listed still refers to
+the same file. `fs::setModified(path, seconds, nanos)` sets when a file
+was last modified, as `modified` and `modifiedNanos` report it, and leaves
+the file's other attributes alone. A cache can use it to mark the files it
+used, for a later sweep to read.
+
+Directory entries come in the order the filesystem returns them, without
+`.` and `..`; sorting them is up to the caller. `realPath` returns where a
+path really is: absolute, with no `.`, `..` or link along the way.
+
+When the system rejects an argument as invalid (C's `EINVAL`, Windows'
+`ERROR_INVALID_PARAMETER`), the result is a separate `IoError`,
+`InvalidInput`. The library also returns `InvalidInput` for what it
+rejects before asking the system:
+
+- a file copied onto itself;
+- a Unix-domain socket path longer than the system has room for;
+- a file time whose nanoseconds are not less than one second, or that
+  Windows cannot store (before 1601);
+- on Windows, an argument to a batch file that contains a line break.
 
 ```wip,run
 import std::fs
@@ -630,13 +725,13 @@ fn main() = {
 }
 ```
 
-`fs::walk(dir)` is every entry under a directory, at any depth, each an
-`Entry` whose `name` is its path from `dir`, `lang/main.wip`: depth first,
-a directory before what it holds. A link is an entry and is not
-followed. Its second argument says which directories it enters, and one
-it does not enter is still an entry. It fails only where `dir` cannot be
-read; a directory under it that cannot be is an entry with nothing under
-it:
+`fs::walk(dir)` returns every entry under a directory, at any depth. Each
+is an `Entry` whose `name` is its path relative to `dir`, such as
+`lang/main.wip`. The walk is depth first, with each directory before its
+contents. A link is an entry and is not followed. The second argument
+decides which directories the walk enters; a directory it does not enter
+is still an entry. The walk fails only if `dir` itself cannot be read; a
+directory under it that cannot be read is an entry with nothing under it:
 
 ```wip,run
 import std::fs
@@ -661,20 +756,25 @@ fn main() = {
 }
 ```
 
-Bytes as they come are `std::io`'s two interfaces. `io::Read` is what bytes
-are read from: an open `File`, standard input and a program's output
-(`io::Reader`), a connection (`net::Stream`); its `read(into)` puts
-what comes next at the start of `into` and answers how many bytes, 0 only
-at the end. A `File` and an `io::Reader` read bytes from the same buffer
-they read lines from, so the two may follow each other. `io::Write` is what
-bytes are written to — a `File`, a connection, a program's input, and
-standard output and standard error as `io::stdout()` and `io::stderr()`
-give them, which write through the buffer `print` writes through, in order
-with it — and its `writeAll(bytes)` writes all of them, carrying on where a
-write was cut short. A function that reads or writes without knowing which
-takes a `&var dyn io::Read` or a `&var dyn io::Write`, and `io::copy(from,
-to)` writes everything one reads to the other, as it comes, and
-answers how many bytes:
+`std::io` has two interfaces for streams of bytes:
+
+- `io::Read` is something you read bytes from: an open `File`, standard
+  input and a program's output (`io::Reader`), or a connection
+  (`net::Stream`). Its `read(into)` puts the next bytes at the start of
+  `into` and returns how many it read, which is 0 only at the end. A
+  `File` and an `io::Reader` read bytes from the same buffer they read
+  lines from, so you can mix the two.
+- `io::Write` is something you write bytes to: a `File`, a connection, a
+  program's input, and standard output and standard error as
+  `io::stdout()` and `io::stderr()` return them. These two write through
+  the same buffer as `print`, so their output stays in order with it. Its
+  `writeAll(bytes)` writes all the bytes, continuing where a write was
+  cut short.
+
+A function that reads or writes without knowing the source or destination
+takes a `&var dyn io::Read` or a `&var dyn io::Write`. `io::copy(from, to)`
+writes everything it reads from one to the other, as the bytes arrive,
+and returns how many bytes it copied:
 
 ```wip,run
 import std::fs
@@ -708,29 +808,39 @@ fn main() = {
 }
 ```
 
-`makeDirs` makes a directory and every one above it that is missing, with
-none an error where it is there already; `removeDir` removes an empty
-directory, and `removeAll` a directory and everything in it, or a file;
-`rename` moves a path within its filesystem; `copy` writes a file's bytes
-and its permission bits to another, and answers how many bytes;
-`makeLink(target, at)` makes a symbolic link, which `removeAll` removes
-without what it names; `makeHardLink(target, at)` makes `at` another name
-of the file at `target`, which is there while either name is, on the
-same filesystem.
+`std::fs` also creates, moves and removes paths:
 
-`writeFile` writes text as the whole of a file and `writeBytes` bytes
-that need not be text, each making the file or emptying it first. A file
-that must never be found half written — a save, a document — is replaced
-with `replaceFile` or `replaceBytes` instead: the new file is written
-beside it, handed to the disk, and renamed into its place at once, so that
-whoever opens it, and a program started after a crash, finds the old one
-or the new one; it keeps the old one's permission bits, and where the path
-is a symbolic link, the file the link names is replaced and the link
-kept. A `TempDir` is a new directory of the system's temporary files,
-named for the program and readable by its owner alone, removed with
-everything in it where the value ends; `temporaryRoot()` is where such
-directories are made, `$TMPDIR` or `/tmp` on a Unix, and on Windows the
-directory `GetTempPath` answers, `%TEMP%`'s:
+- `makeDirs` creates a directory and every missing directory above it. A
+  directory that already exists is not an error.
+- `removeDir` removes an empty directory, and `removeAll` removes a
+  directory and everything in it, or a file.
+- `rename` moves a path within its filesystem.
+- `copy` copies a file's bytes and permission bits to another file, and
+  returns how many bytes it copied.
+- `makeLink(target, at)` creates a symbolic link. `removeAll` removes a
+  link without removing what it points to.
+- `makeHardLink(target, at)` makes `at` another name for the file at
+  `target`, on the same filesystem. The file remains while either name
+  exists.
+
+`writeFile` writes text as the whole content of a file, and `writeBytes`
+writes bytes that need not be text. Each creates the file, or empties it
+first.
+
+A file that must never be seen half written, such as a save or a
+document, should be replaced with `replaceFile` or `replaceBytes` instead.
+These write the new file next to the old one, flush it to the disk, and
+rename it into place in one step. Whoever opens the file, including a
+program started after a crash, finds either the old version or the new
+one. The new file keeps the old one's permission bits. If the path is a
+symbolic link, the file the link points to is replaced and the link is
+kept.
+
+A `TempDir` is a new directory among the system's temporary files, named
+after the program and readable only by its owner. It is removed, with
+everything in it, when the value is dropped. `temporaryRoot()` returns
+where such directories are created: `$TMPDIR` or `/tmp` on Unix, and on
+Windows the directory `GetTempPath` returns, which is `%TEMP%`'s:
 
 ```wip,run
 import std::fs
@@ -750,14 +860,20 @@ fn main() = {
 }
 ```
 
-`std::process` answers the program's own `currentDir()`, `executable()` —
-the absolute path of the file it was started from — `besideProgram(path)`,
-where `path` is beside that file, which is where the files a package names
-with `@files` are, each package's code finding its own with
-`package::besideProgram` ([page 12](12-tools.md)); this one is for what is
-beside the program that no package names — and `id()`, and `std::io`
-whether a stream is a terminal, `io::isTerminal(.Output)`, which is what
-decides whether to colour what is written:
+`std::process` reports facts about the program itself:
+
+- `currentDir()`, its working directory, and `setCurrentDir(path)`, which
+  changes it;
+- `executable()`, the absolute path of the file it was started from;
+- `besideProgram(path)`, the location of `path` next to that file. That
+  is where the files a package lists with `@files` are placed, and each
+  package's code finds its own with `package::besideProgram`
+  ([page 12](12-tools.md)). `process::besideProgram` is for files next to
+  the program that no package lists.
+- `id()`, its process ID.
+
+`std::io` tells whether a stream is a terminal, `io::isTerminal(.Output)`,
+which is how a program decides whether to color its output:
 
 ```wip,run
 import std::fs
@@ -786,23 +902,31 @@ fn main() = {
 }
 ```
 
-`std::path` takes a path apart and puts one together, as text: a `str`
-of names between `/`s, which is what `std::fs` takes. Nothing in it reads
-the disk. `clean` writes a path plainly, its `.`, `..` and doubled `/`s
-worked out by the text alone, so a `..` after a link is taken as the
-name's parent, where `fs::realPath` would follow the link. `relative`
-answers a path from a directory it is within, and nothing for one it is
-not. `withExtension` replaces a name's extension, or adds one. On Windows a
-path's names are between `\`s, and a `/` is read as one too; `root` is what
-a path begins at — `/` on a Unix, a drive's `C:\` or a share's
-`\\server\share\` on Windows — and nothing of a relative path; `join` puts
-the system's separator between, and `joinAsWritten` the one the directory
-is written with, so that a path a person gave as `game/levels` is echoed
-back as they wrote it. On Windows `C:` alone is the drive's current
-directory, which `clean`'s `..` goes above and in which `C:\x` is not;
-`isWithin` and `relative` compare names as Windows does, either separator
-for the other and ASCII letters in either case; and `join` puts a name
-rooted by a `\` alone on the directory's drive:
+`std::path` takes paths apart and builds them, as text. A path is a `str`
+of names separated by `/`, which is what `std::fs` accepts. Nothing in
+`std::path` reads the disk.
+
+- `clean` normalizes a path, resolving `.`, `..` and doubled `/`s from the
+  text alone. So a `..` after a link is taken as the parent of the link's
+  name, whereas `fs::realPath` would follow the link.
+- `relative` returns a path relative to a directory it is inside, or
+  nothing if it is not inside it.
+- `withExtension` replaces a name's extension, or adds one.
+- `root` returns what a path begins at: `/` on Unix, a drive's `C:\` or a
+  share's `\\server\share\` on Windows, and nothing for a relative path.
+- `join` puts the system's separator between two paths, and
+  `joinAsWritten` uses the separator the directory is written with, so
+  that a path a person typed as `game/levels` is echoed back as they wrote
+  it.
+
+On Windows, a path's names are separated by `\`, and a `/` is accepted as
+a separator too. Some rules are Windows' own:
+
+- `C:` alone is the drive's current directory. `clean` keeps a `..` that
+  goes above it, and `C:\x` is not inside it.
+- `isWithin` and `relative` compare names as Windows does, treating either
+  separator as the other and ASCII letters as equal in either case.
+- `join` places a name rooted by a `\` alone on the directory's drive.
 
 ```wip,run,unix
 import std::path
@@ -827,12 +951,16 @@ fn main() = {
 }
 ```
 
-`path::matches(pattern, path)` says whether a whole path matches a glob,
-as git matches the patterns of a `.gitignore`: `*` is any run of what is
-not `/`, `?` one character but `/`, `[…]` one character of a set, with
-ranges, and `[!…]` one outside it, and `**`, alone between `/`s or at an
-end, any number of whole directories, none among them. `\` takes the
-character after it as it is:
+`path::matches(pattern, path)` tells whether a whole path matches a glob,
+using the rules git uses for the patterns of a `.gitignore`:
+
+- `*` matches any run of characters other than `/`.
+- `?` matches one character other than `/`.
+- `[…]` matches one character in a set, which may include ranges, and
+  `[!…]` one character outside it.
+- `**`, alone between `/`s or at either end, matches any number of whole
+  directories, including none.
+- `\` makes the next character match literally.
 
 ```wip,run
 import std::path
@@ -850,18 +978,25 @@ fn main() = {
 
 ## Watching files: `std::watch`
 
-A `Watcher` is told by the system when what it watches changes, and answers
-which, when it is asked: `watch(path)` watches a directory for what is
-made, written, renamed or removed in it — not what is deeper — or a file
-for itself, written or replaced under its name, as an editor saves;
-`changed()` answers each watched path that changed since it was last asked,
-once, as it was given, and never waits; `pending()` says whether it would
-answer anything; `unwatch(path)` lets one go. Writing a file is many
-changes, and they are told once or twice, not once each; what changed a
-moment before a path was watched may be told of too. `descriptor()` is
-ready to read while a change waits, for an event queue. It is FSEvents on a
-Mac, inotify on Linux and `ReadDirectoryChangesW` on Windows; on iOS, which
-lets an app watch nothing, `Watcher::new()` answers `.Unsupported`:
+A `Watcher` receives notifications from the system when the paths it
+watches change, and tells you which ones changed when you ask:
+
+- `watch(path)` watches a directory for files created, written, renamed
+  or removed in it (but not deeper), or watches a file for changes to the
+  file itself, including being written or replaced under its name, as an
+  editor does when it saves.
+- `changed()` returns each watched path that changed since you last asked,
+  once, as you passed it to `watch`. It never waits.
+- `pending()` tells whether `changed()` would return anything.
+- `unwatch(path)` stops watching a path.
+- `descriptor()` is ready to read while a change is waiting, for use with
+  an event queue.
+
+Writing a file produces many changes, and they are reported once or
+twice, not once each. A change made a moment before a path was watched may
+be reported too. The watcher uses FSEvents on a Mac, inotify on Linux and
+`ReadDirectoryChangesW` on Windows. iOS does not let an app watch
+anything, so there `Watcher::new()` returns `.Unsupported`:
 
 ```wip,run
 import std::fs
@@ -885,15 +1020,17 @@ fn main() = {
 
 ## Running again: `std::rerun`
 
-A program that `wip run` started may end asking to be built again from its
-source and run once more, with the same arguments: `rerun::now(kept)`
-writes `kept` where `wip run` said and ends the program with `RERUN`, 75,
-and the next run reads it back with `rerun::kept()`. What is kept, and how
-it is written, is the program's: a window's state, as JSON, so that an
-edit to the code is seen where the user was. Where the new source does
-not build, `wip run` says why and waits for a file of the program to
-change. `rerun::offered()` says whether `wip run` started the program; a
-program started otherwise cannot ask, and `kept()` answers nothing:
+A program started by `wip run` can exit and ask to be rebuilt from its
+source and run again with the same arguments. `rerun::now(kept)` writes
+`kept` to the location `wip run` specified and exits with `RERUN`, which
+is 75. The next run reads it back with `rerun::kept()`. What to keep and
+how to encode it is up to the program: for example, a window's state as
+JSON, so that after you edit the code you see it where you were.
+
+If the new source does not build, `wip run` reports why and waits for a
+file of the program to change. `rerun::offered()` tells whether `wip run`
+started the program; a program started any other way cannot ask to be
+rerun, and `kept()` returns nothing:
 
 ```wip,run
 import std::io
@@ -911,16 +1048,19 @@ fn main() = {
 
 ## The editor: `std::editor`
 
-A program's tool — a window's inspector, a game's editor — may take its
-user from what it shows to the code that made it. `editor::show(at)` asks
-the editor the user has open on the program to show the place `at` names,
-a `Location`: it writes a request, the file made whole, its line and its
-column, into a directory every `wip lsp` watches, `requests()`; the
-language server that has checked a program the file is in asks its
-editor to open it there. Where no editor has the program open, nothing
-happens; a request replaces the one the program made before. A file the
-compiler was given by a relative path is made whole from the directory
-the program runs in, so the program is run from where it was built:
+A program's tools, such as a window inspector or a game's level editor,
+can take the user from what they show to the code that produced it.
+`editor::show(at)` asks the editor that the user has open on the program
+to show the location `at`, a `Location`.
+
+It works by writing a request (the file as an absolute path, its line and
+its column) into a directory that every `wip lsp` watches, the one
+`requests()` returns. The language server that has checked a program
+containing the file asks its editor to open the file there. If no editor
+has the program open, nothing happens. A new request replaces the
+program's previous one. A file the compiler received by a relative path is
+made absolute from the directory the program runs in, so run the program
+from the directory it was built in:
 
 ```wip
 import std::editor
@@ -933,18 +1073,22 @@ fn main() = {
 }
 ```
 
-## Files embedded: `std::embed`
+## Embedded files: `std::embed`
 
 `embed::bytes(path)` and `embed::text(path)` read a file when the program
-is compiled, and its contents are a constant of the program, kept once in
-memory nothing writes: a `&[u8]`, or a `str`, which must be UTF-8. The path
-is a string literal, relative to the directory of the module that names it,
-and may not leave the package — `..` past its root, a whole path, or a link
-that leads out of it is refused. They are written where a constant's value
-is worked out, a top-level `val` or `assert`, and a function reads the file
-through that constant, which stands for the bytes as a reference parameter
-does: `FONT.len()`, `FONT[0]`, `FONT.toVec()`. A program built this way
-carries its assets in itself:
+is compiled. Its contents become a constant of the program, stored once in
+read-only memory: a `&[u8]`, or a `str`, which must be valid UTF-8.
+
+The path must be a string literal, relative to the directory of the module
+that names it, and it may not leave the package. The compiler rejects a
+`..` that goes past the package root, an absolute path, and a link that
+leads out of the package.
+
+You call these functions where a constant's value is computed at compile
+time, in a top-level `val` or `assert`. A function then reads the file
+through that constant, which stands for the bytes as a reference
+parameter does: `FONT.len()`, `FONT[0]`, `FONT.toVec()`. A program built
+this way carries its assets inside itself:
 
 ```wip,ignore
 import std::embed
@@ -958,11 +1102,11 @@ val LEVELS: [Level; 12] = parseLevels(embed::text("levels.txt"))
 assert(FONT.len() > 0)
 ```
 
-`embed::textOr(path, otherwise)` is the text of a file that may not be
-there: what a build writes beside a module, a commit or a date, which a
-copy of the source does not have. Where the file is not there it is
-`otherwise`, a string literal too; anything else wrong with the path is
-refused as `embed::text` refuses it:
+`embed::textOr(path, otherwise)` reads a file that may not exist, such as
+one a build writes next to a module with a commit or a date in it, which a
+copy of the source does not have. If the file does not exist, the result
+is `otherwise`, which must also be a string literal. Any other problem
+with the path is rejected as `embed::text` rejects it:
 
 ```wip,ignore
 import std::embed
@@ -972,17 +1116,27 @@ val BUILT: str = embed::textOr("built.txt", "")
 
 ## What the target is
 
-Four constants the compiler writes say what machine the program is being
-compiled for: `TARGET_OS` is `macos`, `linux`, `windows` or `ios`, which
-the simulator is too; `TARGET_ARCH` is `arm64` or `x86_64`; `TARGET_VENDOR`
-is `apple` on a Mac and on iOS, and empty elsewhere; and `TARGET_FAMILY` is
-`windows` on Windows and `unix` on every other system. Three more say
-what the build is: `SANITIZER`, what it is sanitized with, `address` or
-`thread`, and empty where it is none; and `DEBUG_BUILD` and `RELEASE_BUILD`,
-whether it is a debug build or a release one, `--release`, always one and
-not the other — for what a library keeps for its developer, a tool or a
-check too slow to ship. The compiler sets these three from its own
-options, and `--define` names none of them.
+The compiler defines four constants that describe the machine the program
+is being compiled for:
+
+- `TARGET_OS` is `macos`, `linux`, `windows` or `ios`; the iOS simulator
+  is `ios` too.
+- `TARGET_ARCH` is `arm64` or `x86_64`.
+- `TARGET_VENDOR` is `apple` on a Mac and on iOS, and empty elsewhere.
+- `TARGET_FAMILY` is `windows` on Windows and `unix` on every other
+  system.
+
+Three more describe the build:
+
+- `SANITIZER` is the sanitizer the build uses, `address` or `thread`, or
+  empty if there is none.
+- `DEBUG_BUILD` and `RELEASE_BUILD` tell whether it is a debug build or a
+  release build (`--release`). Exactly one of them is true. Use them for
+  what a library keeps for its developers, such as a tool or a check too
+  slow to ship.
+
+The compiler sets these three from its own options, and `--define` cannot
+set any of them.
 
 ```wip,run
 fn main() = {
@@ -995,7 +1149,7 @@ fn main() = {
 }
 ```
 
-They are for the places where splitting an item with `@target` is more than
-the difference is worth. The branch that cannot be taken is folded away,
-but it still has to compile — which is the opposite trade to `@target`, and
-the reason both exist.
+Use these constants where the difference is too small to be worth
+splitting an item with `@target`. The compiler folds away the branch that
+cannot be taken, but that branch must still compile. This is the opposite
+trade-off to `@target`, and the reason both exist.

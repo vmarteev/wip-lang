@@ -1,14 +1,15 @@
 # 9. Failure
 
-Wip has two ways for something to go wrong, and they are for different
-things: a `Result` is a failure the caller is expected to deal with, and a
-panic is a mistake in the program. There are no exceptions.
+Wip has two ways to report that something went wrong, and they serve
+different purposes. A `Result` is a failure that the caller is expected to
+handle. A panic is a bug in the program. Wip has no exceptions.
 
 ## `Result` and `Option`
 
-`Result<T, E>` is `.Ok(value)` or `.Err(error)`; `Option<T>` is
-`.Some(value)` or `.None`. Both are ordinary enums in the prelude, taken
-apart the way any enum is ([page 5](05-patterns.md)):
+A `Result<T, E>` is either `.Ok(value)` or `.Err(error)`, and an
+`Option<T>` is either `.Some(value)` or `.None`. Both are ordinary enums
+from the prelude, and you take them apart as you would any enum
+([page 5](05-patterns.md)):
 
 ```wip,run
 // An enum of names compares without being told, so a `Result` holding
@@ -33,14 +34,15 @@ fn main() = {
 }
 ```
 
-Both carry the methods a program reaches for — `isSome`, `isNone`, `isOk`,
-`isErr`, `unwrap`, `map`, `mapErr`, `unwrapOr`, `getOrInsert` — which are on
-[page 10](10-library.md).
+Both have the methods you would expect, including `isSome`, `isNone`,
+`isOk`, `isErr`, `unwrap`, `map`, `mapErr`, `unwrapOr` and `getOrInsert`.
+[Page 10](10-library.md) describes them.
 
-What `?` is for one result, `Result::collect` is for an iterator of them:
-every value, in order, in a `Vec`, or the first error, after which nothing
-more is asked of the iterator. `Option::collect` answers every value, or
-nothing at the first that has none:
+`Result::collect` does for an iterator of results what `?` does for a single
+result. It returns every value, in order, in a `Vec`, or else the first
+error; after that error, it asks the iterator for nothing more.
+`Option::collect` returns every value, or `.None` at the first element that
+holds none:
 
 ```wip,run
 import std::text::{ParseError}
@@ -59,13 +61,21 @@ fn main() = {
 
 ### A value where one is expected
 
-Where an `Option<T>` is expected and a value of type `T` is given, the value
-is its `.Some`; where a `Result<T, E>` is expected, its `.Ok`. The type
-expected has said what the wrapper is, at a `return`, an argument, a field,
-an element, an annotated `val`, an assignment, a branch beside a typed one,
-and either side of `==` or `!=`. What is absent and what failed are still
-written, `.None` and `.Err(…)`, so the place a function says something went
-wrong is the place that names a variant:
+If an `Option<T>` is expected and you give a value of type `T`, the value
+becomes its `.Some`. If a `Result<T, E>` is expected, the value becomes its
+`.Ok`. The expected type has already stated the wrapper. This works
+wherever a type is expected:
+
+- at a `return`;
+- in an argument, a field or an element;
+- in a `val` with a type annotation;
+- in an assignment;
+- in a branch next to a branch whose type is known;
+- on either side of `==` or `!=`.
+
+You still write absence and failure explicitly, as `.None` and `.Err(…)`.
+As a result, the places where a function reports that something went wrong
+are exactly the places that name a variant:
 
 ```wip,run
 enum Json {
@@ -105,17 +115,24 @@ fn main() = {
 }
 ```
 
-Compared so, the value is not moved: a variable that owns memory is lent
-to the comparison, as each side of `==` is, and is there after it.
+A value compared this way is not moved. A variable that owns memory is
+borrowed by the comparison, as each side of `==` is, and it is still there
+afterward.
 
-A wrapper written where the type expected says it is warned of (E0469),
-with the fix that writes the value alone, however it is written:
-`.Some(value)`, `Option::Some(value)` or `Option<i64>::Some(value)`, and
-the same of `Ok`. It stays where it decides something: a `val` with no
-type, an arm that decides a `match`'s type, `Option::Some` named as a
-function, and a pattern. A wrapper that begins a line around a value
-written short, `Option::Some(.Light)`, also stays, since the value alone
-would begin the line with `.` and continue the line above:
+If you write the wrapper where the expected type already states it, the
+compiler warns (E0469). The fix writes the value alone, however the wrapper
+was spelled: `.Some(value)`, `Option::Some(value)` or
+`Option<i64>::Some(value)`, and the same for `Ok`. The compiler does not
+warn where the wrapper decides something:
+
+- in a `val` with no type;
+- in a `match` arm that decides the `match`'s type;
+- in `Option::Some` used as a function;
+- in a pattern.
+
+Nor does it warn about a wrapper that begins a line and holds a value
+written in short form, such as `Option::Some(.Light)`. Without the wrapper,
+the line would begin with `.`, and would then continue the line above:
 
 ```wip,run
 enum Shade {
@@ -139,19 +156,26 @@ fn main() = {
 }
 ```
 
-A `.Name` where an `Option` or a `Result` is expected is the wrapper's own
-variant where it has one, and a variant of the type it holds only where it
-has not. Where that type has a variant of the name too, as a `Radius` may
-have a `None` for a square corner, the wrapper's is taken, and warned of
-(E0492): the same `.None` where a `Radius` alone is expected is the
-`Radius`'s, so a reader cannot tell the two apart without the types. The warning offers both spellings,
-the wrapper's in full, `Option::None`, and the other's, `Radius::None`,
-which `.Some(.None)` says too, and makes neither, since only the writer
-knows which was meant. It is given where the other variant would take what
-is written: `.Err(text)` where a `Result<Outcome, String>` is expected and
-`Outcome` has an `Err` of a `String`, and not `.Ok(.Err(text))` where
-`Outcome`'s `Ok` holds nothing. A pattern names the variants of the value it
-takes apart, so `.None` there is the `Option`'s and is not warned of:
+Where an `Option` or a `Result` is expected, a `.Name` refers to the
+wrapper's own variant if the wrapper has a variant by that name. Only if it
+has none does `.Name` refer to a variant of the type that the wrapper holds.
+
+The held type may have a variant of the same name; a `Radius`, for example,
+may have a `None` for a square corner. In that case the compiler takes the
+wrapper's variant and warns (E0492). The same `.None`, where a `Radius`
+alone is expected, is the `Radius`'s variant, so a reader cannot tell the
+two apart without knowing the types. The warning offers both spellings: the
+wrapper's variant written in full, `Option::None`, and the other type's,
+`Radius::None`, which you can also write as `.Some(.None)`. It applies
+neither, because only you know which one you meant.
+
+The compiler gives this warning only if the other type's variant would
+accept what you wrote. For example, it warns about `.Err(text)` where a
+`Result<Outcome, String>` is expected and `Outcome` has an `Err` that holds
+a `String`. It does not warn about `.Ok(.Err(text))` if `Outcome`'s own
+`Ok` holds nothing. A pattern names the variants of the value it takes
+apart, so `.None` in a pattern means the `Option`'s variant, and the
+compiler does not warn about it:
 
 ```wip,run
 enum Radius {
@@ -179,10 +203,11 @@ fn main() = {
 }
 ```
 
-A value that is not of the success's type is first made one, as it would be
-where that type alone is expected: text is copied into a `String`, a named
-function is made a closure, and an integer is widened. What is lent for a
-call is not, since the wrapper would hold the loan past it:
+If the value is not of the success type, the compiler first converts it, as
+it would where that type alone is expected. It copies text into a
+`String`, turns a named function into a closure, and widens an integer. It
+does not wrap a value that is borrowed for a call, because the wrapper would
+hold the borrow past the end of the call:
 
 ```wip,run
 enum Action {
@@ -209,13 +234,16 @@ fn main() = {
 }
 ```
 
-A value is wrapped once: an `Option<i64>` where an `Option<Option<i64>>` is
-expected is its `.Some`, and an `i64` there is refused, as a literal is
-where an `Option<Option<String>>` is. In generic code the type is matched first, so
-`f(opt)` of an `f<T>(x: Option<T>)` takes `T` from `opt`, and `f(5)` takes
-`T` as `i64` and wraps it. A value of a `Result`'s error type is never its
-`.Err`, even where the two types are one; there a value is the `.Ok`, and a
-failure is said:
+A value is wrapped only once. Where an `Option<Option<i64>>` is expected,
+an `Option<i64>` becomes its `.Some`, but the compiler rejects an `i64`
+there, as it rejects a literal where an `Option<Option<String>>` is
+expected. In generic code, the compiler matches the type first. Given
+`f<T>(x: Option<T>)`, the call `f(opt)` takes `T` from `opt`, and `f(5)`
+takes `T` to be `i64` and wraps the `5`.
+
+A value of a `Result`'s error type never becomes its `.Err`, even when the
+error type and the success type are the same. In that case a value becomes
+the `.Ok`, and you must write a failure explicitly:
 
 ```wip,error=E0301
 enum Problem {
@@ -230,9 +258,9 @@ fn parse(text: str): Result<i64, Problem> = {
 }
 ```
 
-A function that answers `Result<void, E>` succeeds with nothing to say, so
-`return` alone is its `.Ok()`, and so is the end of its body, as it is for a
-function that answers nothing:
+A function that returns `Result<void, E>` has no value to return when it
+succeeds. In such a function, a bare `return` means `.Ok()`, and so does
+reaching the end of the body, as in a function that returns nothing:
 
 ```wip,run
 fn check(age: i64): Result<void, str> = {
@@ -252,9 +280,10 @@ fn main() = {
 }
 ```
 
-Where nothing says what is expected, `.Some` and `.None` are `Option`'s,
-and `.Some(x)` says the rest; `.Ok` and `.Err`, which each
-say only half of a `Result`, still need its type:
+If no expected type is known, `.Some` and `.None` are `Option`'s variants,
+and in `.Some(x)` the type of `x` determines the rest. `.Ok` and `.Err`
+each determine only half of a `Result`'s type, so they still need an
+expected type:
 
 ```wip,run
 fn main() = {
@@ -266,9 +295,11 @@ fn main() = {
 
 ## `?`
 
-`value?` answers the value where it is `.Ok` or `.Some`, and leaves the
-function with the failure where it is not. It stands in a function that
-answers the matching kind:
+The `?` operator unwraps a success or returns a failure early. `value?`
+evaluates to the value inside `.Ok` or `.Some`; otherwise it returns the
+failure from the enclosing function. You can use it only in a function
+that returns the matching kind: a `Result` for a `Result`, an `Option` for
+an `Option`.
 
 ```wip,run
 enum Trouble {
@@ -292,8 +323,9 @@ fn main() = {
 }
 ```
 
-Where the error types differ, `?` converts through `From`, which the program
-writes: nothing is converted that was not written down:
+If the error types differ, `?` converts the error through a `From`
+implementation that you write. Nothing is converted unless you have written
+the conversion:
 
 ```wip,run
 import std::text::{ParseError}
@@ -326,11 +358,12 @@ fn main() = {
 }
 ```
 
-What is taken out is the value where it is the function's own; where it is
-behind a reference, which nothing may move out of, `?` lends it, as an arm
-that answers `&value` would. A reference to an `Option` is gone through to
-the `Option`. An index that may find nothing, `x[k]?`, asks `x.get(k)`, so
-lookups chain as fields do:
+If the function owns the wrapper, `?` moves the value out of it. If the
+wrapper is behind a reference, which nothing can move out of, `?` produces
+a reference to the value instead, as a `match` arm that evaluates to
+`&value` would. On a reference to an `Option`, `?` looks through the
+reference to the `Option`. An index that may find nothing, `x[k]?`, calls
+`x.get(k)`, so lookups chain the way field accesses do:
 
 ```wip,run
 import std::collections::{Map}
@@ -358,13 +391,15 @@ fn main() = {
 }
 ```
 
-`people[&key]?` lends the person where the key finds one, and `nickname?`
-lends the `String` behind it.
+Here `people[key]?` produces a reference to the person if the key finds
+one, and `nickname?` produces a reference to the `String` inside the
+nickname.
 
-A `?` in a lambda leaves the lambda, and is held to what the lambda
-answers. Where nothing says that — no result written, and none expected of
-it — the lambda answers what it first returns, or its body's value, and each
-`?` before that is checked once it is said:
+A `?` in a lambda returns from the lambda, so it must match the lambda's
+return type. Sometimes nothing states that type: the lambda declares no
+return type, and none is expected of it. Then the lambda returns the type
+of its first `return`, or of its body's value, and the compiler checks each
+`?` that comes before that point once the type is known:
 
 ```wip,run
 fn half(n: i64): Option<i64> = if n % 2 == 0 then n / 2 else .None
@@ -381,8 +416,9 @@ fn main() = {
 }
 ```
 
-A lambda found to answer another kind, or nothing, is refused where the `?`
-is, with what said the lambda's result:
+If the lambda turns out to return another kind of value, or nothing, the
+compiler rejects the `?`. The error points at the `?` and names what decided
+the lambda's return type:
 
 ```wip,error=E0348
 fn half(n: i64): Option<i64> = if n % 2 == 0 then n / 2 else .None
@@ -395,10 +431,10 @@ fn main() = {
 }
 ```
 
-So a `?` in the lambda given to `map` cannot return from the function
-around it. To stop at the first error over many values, the lambda answers
-each result as it is, `Result::collect` gathers them, as above, and the `?`
-goes after that, in the function:
+It follows that a `?` in a lambda passed to `map` cannot return from the
+enclosing function. To stop at the first error over many values, have the
+lambda return each result as it is, gather the results with
+`Result::collect` as shown earlier, and apply `?` to that, in the function:
 
 ```wip,run
 import std::text::{ParseError}
@@ -414,11 +450,11 @@ fn main() = {
 }
 ```
 
-## `main` may answer a `Result`
+## `main` may return a `Result`
 
-A program's `main` may answer nothing, an `i64` exit code, or a
-`Result` — and then the error is printed, by itself, through `Text`, and the
-exit code is 1:
+A program's `main` can return nothing, an `i64` exit code, or a `Result`.
+If it returns an error, the runtime prints the error, through its `Text`
+implementation, and the program exits with code 1:
 
 ```wip,ignore
 fn main(): Result<void, io::IoError> = {
@@ -429,9 +465,9 @@ fn main(): Result<void, io::IoError> = {
 
 ## Where an error came from
 
-In a debug build, an error that ends the program is followed by where it
-was made and each place that passed it on, innermost first, as a panic's
-calls are:
+In a debug build, when an error ends the program, Wip prints after it where
+the error was made and each place that passed it on, innermost first, in
+the same way it prints a panic's calls:
 
 ```
 error: no such name
@@ -440,31 +476,33 @@ error: no such name
   passed on in main (main.wip:9)
 ```
 
-An error is made where an `.Err(…)` is built, and passed on by each `?`
-that returns it, a `?` that converts it through `From` among them. An
-`.Err` built from what an `.Err` held — `mapErr`, or a `match` that hands
-the error back, `.Err(e) => .Err(e)`, wrapped or not — passes it on too, so
-the first line still says where the error was made. A `?` on an `Option`
-records nothing: there is no error to report.
+An error is *made* where an `.Err(…)` is built. Each `?` that returns it
+*passes it on*, including a `?` that converts it through `From`. An `.Err`
+built from what another `.Err` held also passes the error on, so the first
+line still shows where the error was made. Examples are `mapErr`, and a
+`match` that hands the error back as `.Err(e) => .Err(e)`, whether or not
+it wraps `e`. A `?` on an `Option` records nothing, because there is no
+error to report.
 
-What is kept is the last error made on the thread, in a buffer of the
-runtime: where it was made and the 31 places nearest the end, with how
-many were left out between. An error kept in a variable while another is
-made and handled, and passed on after, shows the other's beginning. A
-thread starts with none.
+The runtime records only the last error made on each thread, in a buffer.
+The record holds where the error was made and the 31 places nearest the
+end, with a count of the places left out between them. Suppose you hold an
+error in a variable while another error is made and handled, and then pass
+the first error on: its trace begins where the other error was made. A
+thread starts with no record.
 
-`unwrap` of an error prints the same, after its panic's calls, under
-`where the error came from:` — which is how a test, which answers
-nothing, ends on an error.
+`unwrap` of an error prints the same record after its panic's calls, under
+the heading `where the error came from:`. This is how a test, which returns
+nothing, reports an error that ends it.
 
-A release build records nothing, and prints the error alone.
+A release build records nothing, and prints only the error.
 
 ## `panic`
 
-`panic("message")` prints the message, where it was written and the calls
-that led there, and ends the program with status 101. The
-message is text: a string written at the call, or one built when it
-panics, `panic("no ghost at \(tile)")`. Nothing is freed on
+`panic("message")` prints the message, the location of the call and the
+calls that led there, and then ends the program with exit status 101. The
+message is text: either a string written at the call, or one built when the
+panic happens, as in `panic("no ghost at \(tile)")`. Nothing is freed on
 the way out.
 
 ```wip,ignore
@@ -472,10 +510,11 @@ fn checkAge(age: i64): i64 =
     if age < 0 then panic("an age cannot be negative") else age
 ```
 
-`panic(message, at: place)` reports `place`, a `Location`, rather than
-where the `panic` is written. A helper that checks something for its
-caller takes the caller's place as an implicit parameter and panics there,
-so the line printed is the caller's ([page 3](03-functions.md#the-callers-place)):
+`panic(message, at: place)` reports `place`, a `Location`, instead of the
+location of the `panic` call. A helper that checks something for its caller
+can take the caller's location as an implicit parameter and panic there, so
+that the line printed is the caller's
+([page 3](03-functions.md#the-callers-place)):
 
 ```wip,run
 fn expectPositive(value: i64, implicit at: Location): i64 =
@@ -486,13 +525,19 @@ fn main() = {
 }
 ```
 
-A panic is for what must not happen: an index outside a container, a
-division by zero, `unwrap` on nothing, arithmetic that overflows, a number
-made a type that cannot hold it. Those all panic with a message of their
-own, naming the place. Where the mistake is the caller's, as an `unwrap`
-of nothing, a `copyFrom` of another length or an `atLast` of an empty
-vector, the place is the line that called it, and the library's line is
-among the calls below:
+A panic is for what must not happen. Each of the following panics with a
+message of its own that names the location:
+
+- an index outside a container;
+- a division by zero;
+- `unwrap` on nothing;
+- arithmetic that overflows;
+- converting a number to a type that cannot hold it.
+
+If the mistake is the caller's, as with an `unwrap` of nothing, a
+`copyFrom` of a different length or an `atLast` on an empty vector, the
+location is the line that made the call. The library's line appears among
+the calls below it:
 
 ```
 panicked: unwrap of an Option that holds nothing
@@ -501,8 +546,8 @@ panicked: unwrap of an Option that holds nothing
   in main (main.wip:5)
 ```
 
-After the place come the calls, innermost first, each with its function
-and line, in a debug build and a release build alike:
+After the location come the calls, innermost first, each with its function
+and line. Debug and release builds both print them:
 
 ```
 panicked: index 7 is out of bounds for length 3
@@ -512,17 +557,19 @@ panicked: index 7 is out of bounds for length 3
   in main (main.wip:10)
 ```
 
-The runtime's own frames and code the compiler writes on its own, such as
-the drop of a value, are left out. Where the calls went through C — a
-callback `qsort` or a library's event loop calls — the frames of C are one
-line, `in C`, and the calls go on to the Wip that called C.
+The list leaves out the runtime's own frames and code that the compiler
+generates on its own, such as the code that drops a value. If the calls
+went through C, as with a callback that `qsort` or a library's event loop
+calls, the C frames appear as a single line, `in C`, and the list continues
+with the Wip code that called into C.
 
 ## `assert`
 
-`assert(condition)` says what must hold. Where it does not, the program
-panics with the condition's own text, and a note, if the call gives one,
-stands before it. The note is text, and is built only when
-the condition does not hold, so `\(…)` in it costs nothing while it does:
+`assert(condition)` states something that must be true. If the condition
+is false, the program panics with the condition's own text, preceded by a
+note if the call passes one. The note is text, and the program builds it
+only when the condition fails, so a `\(…)` in it costs nothing while the
+condition holds:
 
 ```wip,run
 fn place(count: i64): i64 = {
@@ -536,26 +583,30 @@ fn main() = {
 }
 ```
 
-An assert is compiled into every build — there is no flag that takes it out
-— so what costs too much to check every time does not belong in one.
-Failures read like this:
+An assert is compiled into every build, and no flag removes it. A check
+that costs too much to run every time does not belong in an assert. A
+failure reads like this:
 
 ```
 panicked: a placement places something: count > 0
   at board.wip:12:5
 ```
 
-`assert` is also how a test says what it expects; tests are
-[page 12](12-tools.md).
+Tests also use `assert` to state what they expect; [page 12](12-tools.md)
+covers tests.
 
-An assert written at the top level, beside the declarations, is checked
-while the program is compiled, for the target it is compiled for, and a
-condition that does not hold is a compile error saying what it would say at
-run time. It is for what the program relies on and can know before it runs:
-a layout C is told of, a table's length against an enum's count, a table
-that must be sorted. Its condition may call functions, as a `@comptime`
-constant's may ([page 2](02-modules.md)); `@target` says which target it is
-for:
+An assert written at the top level, among the declarations, is checked at
+compile time, for the target being compiled. If its condition is false,
+compilation fails with an error that says what the assert would say at run
+time. Use a top-level assert for something the program relies on and can
+know before it runs, such as:
+
+- the layout of a type that C is told about;
+- a table's length, checked against an enum's number of variants;
+- a table that must be sorted.
+
+Its condition can call functions, as a `@comptime` constant's value can
+([page 2](02-modules.md)). Add `@target` to state which target it is for:
 
 ```wip,run
 import std::c
@@ -584,17 +635,17 @@ fn main() = {
 }
 ```
 
-An assert inside a function is checked when it runs, in every build, even
-where its condition could be worked out ahead. One in a generic
-function's signature is checked while the program is compiled, for each
-set of type arguments a call gives
+An assert inside a function body is checked when it runs, in every build,
+even if its condition could be computed at compile time. An assert in a
+generic function's signature is checked at compile time, once for each set
+of type arguments that a call supplies
 ([page 3](03-functions.md#generic-functions)).
 
 ## `never`
 
-A function that does not answer at all — one that always panics, or always
-leaves — has the result type `never`. A value of type `never` fits wherever
-a value is expected, since there is none to fit:
+A function that never returns, because it always panics or always exits,
+has the return type `never`. An expression of type `never` is accepted
+wherever a value is expected, since it never produces a value at all:
 
 ```wip,ignore
 fn giveUp(): never = panic("gave up")
@@ -602,9 +653,9 @@ fn giveUp(): never = panic("gave up")
 val n: i64 = if ready then 1 else giveUp()
 ```
 
-No variable, field or parameter is written `never` (E0347), since no
-value of it could be held. As a type argument it is any type with no
-values: an interface's method that takes one is left out of an
-implementation, and `never` implements the interfaces none of whose
-methods could be called without a value of it
+You cannot declare a variable, field or parameter of type `never` (E0347),
+since it could never hold a value. As a type argument, `never` stands for
+any type with no values. An implementation leaves out an interface method
+that takes a value of such a type. `never` itself implements every
+interface whose methods all need a value of type `never` to be called
 ([page 8](08-interfaces.md#a-method-no-value-can-reach)).

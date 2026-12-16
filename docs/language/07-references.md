@@ -1,12 +1,37 @@
 # 7. References and lending
 
+This page explains how a Wip program refers to a value without owning it.
+If you know Rust, much of it will look familiar. There are shared
+references, written `&T`, and mutable references, written `&var T`. The
+compiler checks that no reference outlives the value it points to, and
+that nothing reads a value while something else writes it. The difference
+is that you never write a lifetime. Wip makes that possible with two
+rules:
+
+- **A mutable reference is second-class.** A `&var` exists only as a
+  parameter, for the duration of one call. You cannot store it in a
+  variable or a field, or return it from a function. (The one exception,
+  projections, is described below.)
+- **A shared reference can be stored.** You can keep a `&` in a local
+  variable, in a field, or in a type such as `Option<&Node>`. A stored
+  reference is a *view*. The compiler tracks what each view borrows from,
+  and rejects any use of a view after the value it borrows from has
+  changed.
+
+Throughout this page, a *place* is anything you can name, pass by
+reference, and assign to: a variable, a field, an element of a container,
+or what a reference points to. It corresponds to a place expression in
+Rust. Passing a place to a call by reference is called *lending* it.
+
 ## References
 
-A reference is a parameter's type, which says what a call lends. A `&var`
-reference exists only while the call it was passed to is running: it is
-never a variable's type, a field's, or what a function answers, except for a
-projection, below. A `&` reference may also be kept where a view is kept,
-which the section on views says.
+A reference type is usually the type of a parameter. It declares what a
+call borrows from its caller: `&T` to read, and `&var T` to read and
+write. A `&var` reference exists only while the call it was passed to is
+running. It is never the type of a variable or a field, and a function
+never returns one, except for a projection (described below). A `&`
+reference can also be stored, wherever a view can be, as the section on
+views explains.
 
 ```wip,run
 fn total(values: &[i64]): i64 = {
@@ -31,17 +56,26 @@ fn main() = {
 }
 ```
 
-A parameter declared `&T` is lent what it is given to read, and one
-declared `&var T` to read and write, so an argument is written as itself:
-a variable, a field or an element, as a literal or a call's answer is. The
-type as declared decides, before a generic's type arguments are known. A
-place lent to write must be one that may change, a `var` or a part of one,
-or a `&var` parameter (E0412). The call does not show which of its
-arguments it writes: an editor draws `var` before each, and says, over
-one, the parameter it is lent to. An argument with no place of its own, a
-literal or a call's answer, is lent where it is used, whether the call
-makes a value or lends a place (a projection, below), so a caller is
-written without knowing which:
+You pass an argument to a reference parameter by writing the argument
+itself, with no `&` in front of it. The parameter alone decides how the
+argument is borrowed: a parameter declared `&T` borrows it for reading,
+and a parameter declared `&var T` borrows it for reading and writing. So
+you pass a variable, a field or an element the same way you pass a
+literal or the return value of a call. The parameter's type as declared
+decides this, before a generic function's type arguments are known.
+
+A place passed to a `&var` parameter must be mutable: a `var`, part of a
+`var`, or a `&var` parameter. Otherwise the compiler rejects the call
+(E0412).
+
+Nothing at the call site marks which arguments a call writes to. An
+editor shows it for you instead: it draws `var` before each such
+argument, and hovering over one shows the parameter it is passed to.
+
+An argument that has no place of its own, such as a literal or the return
+value of a call, is borrowed where it is used. This is the same whether
+the call produces a value or lends a place (a projection, described
+below), so you can write the caller without knowing which:
 
 ```wip,run
 fn total(values: &[i64]): i64 = {
@@ -59,15 +93,23 @@ fn main() = {
 }
 ```
 
-`&` before an argument a reference parameter takes is refused, since the
-parameter's type says it already, and `wip fix` takes it away (E0494); so
-is `&` before a call's answer (E0493), and `var` after an `&`, which is
-not written anywhere (E0494). `&` is the operator that
-makes a reference value, where one is kept or given as a value: a `val`
-that holds one, a view's field, a variant's payload, and an argument of a
-parameter declared `T`, as `kept.push(&node)` gives a `Vec<&Node>` its
-element. An element is a place, though its type's `at` may be called to
-find it: `&numbers[0]` makes a reference to it, as `&numbers` does.
+Writing `&` before an argument to a reference parameter is a compile
+error, because the parameter's type already states it (E0494); `wip fix`
+removes it. The compiler also rejects `&` before a call's return value
+(E0493), and `var` after an `&`, which is not valid anywhere (E0494).
+
+You use the `&` operator when a reference is a value in its own right,
+one that is stored or moved somewhere:
+
+- in a `val` that holds a reference;
+- in a view's field;
+- in a variant's payload;
+- as the argument to a parameter declared `T`, as in `kept.push(&node)`,
+  which gives a `Vec<&Node>` its element.
+
+An element is a place, even though finding it may call its type's `at`
+method. So `&numbers[0]` makes a reference to the element, as `&numbers`
+makes one to the whole.
 
 ```wip,error=E0494
 fn bump(value: &var i64) = {
@@ -80,7 +122,6 @@ fn main() = {
 }
 ```
 
-
 ```wip,error=E0493
 fn total(values: &[i64]): i64 = values.len()
 
@@ -90,15 +131,19 @@ fn main() = {
 }
 ```
 
-A call's answer given where a `&var` is taken is lent to write, as a place
-is: `fill(image.pixels())`.
+A call's return value passed to a `&var` parameter is lent for writing,
+in the same way as a place: `fill(image.pixels())`.
 
-A reference stands for what it refers to, so passing one on lends what it
-refers to, and is written as passing a place of one's own is: a reference
-parameter, a name a pattern binds behind a reference, and an element a
-`for` walks are each given as themselves, and a reader does not have to
-know how a name was made to know what a call lends. A closure is passed on
-by its name, as a function is:
+A reference stands for the value it refers to. When you pass a reference
+on to another call, the call borrows that value, and you write it the
+same way as passing a place you own. Each of these is passed as itself:
+
+- a reference parameter;
+- a name that a pattern binds behind a reference;
+- an element that a `for` loop iterates over.
+
+So you do not need to know how a name was introduced to see what a call
+borrows. You pass a closure on by its name, as you pass a function:
 
 ```wip,run
 fn total(values: &[i64]): i64 = {
@@ -125,11 +170,12 @@ fn main() = {
 }
 ```
 
-A block that is an argument is lent as the argument would be: its value,
-once it has left the block, is what is lent, so a `String` it answers is
-passed where a `str` is taken, and a value where a `&` is. An `&` written
-as a block's value borrows what the block holds, and is refused where it
-would outlive it:
+A block used as an argument is lent the same way as any other argument.
+What the call borrows is the block's value, after it has left the block.
+So a block that evaluates to a `String` can be passed where a `str` is
+expected, and a block that evaluates to a value can be passed where a `&`
+is expected. An `&` written as a block's value borrows from what the
+block holds, and the compiler rejects it if it would outlive the block:
 
 ```wip,run
 fn total(values: &[i64]): i64 = {
@@ -149,22 +195,24 @@ fn main() = {
 }
 ```
 
-This is what makes ownership cheap to check: since no `&var` outlives the
-call it was made for, two writers of one place are only ever two arguments
-of one call, and there is no lifetime to write down.
+These rules are what make ownership cheap to check. No `&var` outlives
+the call it was created for, so the only way to have two mutable
+references to one place is as two arguments of the same call, where the
+compiler can see both. There is no lifetime to write down.
 
-One thing besides a projection holds a `&var` past a call's start: a
-closure kept in a `val` that writes what it captures. It holds its `&var`s
-in its own block, to its last use, and is never copied ([page
-3](03-functions.md#functions-as-values)), so it is the one writer of what
-it captures while it lives.
+Besides a projection, one other thing holds a `&var` beyond the start of
+a call: a closure stored in a `val` that writes to what it captures. It
+holds its `&var` references within its own block, up to its last use,
+and it is never copied ([page 3](03-functions.md#functions-as-values)).
+So while it exists, it is the only writer of what it captures.
 
-## What may happen while a place is lent
+## What may happen while a place is borrowed
 
-While a place is lent for writing, nothing else may read or write it; while
-it is lent for reading, nothing may write it. The check is on the place, so
-lending two different fields of one struct at once is fine, and lending the
-same one twice is not:
+The rule is the one Rust enforces: many readers or one writer. While a
+place is lent for writing, nothing else may read or write it. While it is
+lent for reading, nothing may write it. The compiler checks this for each
+place separately, so you can lend two different fields of one struct at
+the same time, but not the same field twice:
 
 ```wip,error=E0413
 fn twice(a: &var i64, b: &var i64) = {
@@ -177,9 +225,10 @@ fn main() = {
 }
 ```
 
-A place given to a call is lent when the call starts, once every argument
-is worked out, in the order written. So a later argument may change it:
-a method's receiver may be changed by the method's own argument.
+A place passed to a call is lent when the call starts, after every
+argument has been evaluated in the order written. So a later argument can
+still change the place. For example, a method's own argument can change
+the method's receiver:
 
 ```wip,run
 struct Counter {
@@ -205,9 +254,11 @@ fn main() = {
 }
 ```
 
-What borrows where it is made — a `str`, a view, a closure — borrows from
-there, so a later argument may not change what it borrows; and one that
-moves a place an earlier argument names leaves nothing to lend:
+A value that borrows from the moment it is created, such as a `str`, a
+view or a closure, borrows from that point on. So a later argument may
+not change what an earlier one borrows. And a later argument that moves
+a place an earlier argument names leaves nothing to lend. The compiler
+rejects this:
 
 ```wip,error=E0414
 struct Tag {
@@ -231,9 +282,13 @@ fn main() = {
 
 ## Projections: lending a place out of a call
 
-A function may answer a reference where that reference is a place inside one
-of its own reference parameters. The body says which place with `lend`, and
-the caller gets a reference that lives as long as the call it stands in:
+Sometimes a function needs to give its caller access to a place inside
+one of its arguments, as an accessor or an indexing method does. Such a
+function is a *projection*: it returns a reference to a place inside one
+of its own reference parameters. The body names the place with a `lend`
+expression. The caller gets a reference that lives as long as the call
+expression it appears in, and the call is itself a place, which you can
+read or assign to:
 
 ```wip,run
 struct Board {
@@ -255,10 +310,11 @@ fn main() = {
 }
 ```
 
-A projection may also lend a constant table — a top-level `val` that is an
-array, a struct, a tuple or a variant — or part of one, for reading. A
-table lives as long as the program and nothing writes it, so a call that
-lends only tables holds nothing of its arguments:
+A projection can also lend a constant table, or part of one, for
+reading. A constant table is a top-level `val` that holds an array, a
+struct, a tuple or a variant. A table lives as long as the program and
+nothing writes to it, so a call that lends only tables holds on to none
+of its arguments:
 
 ```wip,run
 val LOW: [i64; 2] = [1, 2]
@@ -282,20 +338,21 @@ fn main() = {
 }
 ```
 
-A projection that lends a parameter's place on any path holds that
-argument, as before; a number has no place to lend, and is answered by
-value.
+A projection that lends a place in a parameter on any path holds that
+argument, as before. A constant that is a number is not a table: it has no
+place to lend, so a function returns it by value.
 
-The two declarations above are a **lending pair**: one for reading, one for
-writing, and where the call stands decides which is called. A `Vec`'s `at`,
-a `Map`'s `at` and `values` are written this way.
+The two `at` declarations in the first example form a **lending pair**:
+one for reading and one for writing. Where the call appears decides which
+of the two is called. `Vec`'s `at`, and `Map`'s `at` and `values`, are
+written this way.
 
 ## `lend fn`: the pair from one body
 
-Where both halves would say the same thing, `lend fn` declares them both
-from one body. `self` is `&Self` in one half and `&var Self` in the other,
-and the result `&T` in one and `&var T` in the other; the body is checked
-twice, once each way:
+When both halves of a pair would have the same body, `lend fn` declares
+both of them from one. In the reading half, `self` is `&Self` and the
+result is `&T`. In the writing half, `self` is `&var Self` and the result
+is `&var T`. The compiler checks the body twice, once for each half:
 
 ```wip,run
 struct Board {
@@ -314,30 +371,36 @@ fn main() = {
 }
 ```
 
-Its result is written `&T`: a result that is not a reference lends nothing,
-and one written `&var T` is told that the writing half makes it `&var` by
-itself.
+You write the result type as `&T`. A result that is not a reference would
+lend nothing. If you write `&var T`, the compiler tells you that the
+writing half makes it `&var` on its own.
 
-Generic code writes through `&var [T]` rather than through `c[i]`, because
-the interfaces that answer `at` ask for the reading half alone; an
-interface that asks for both halves of a lending pair is still to come.
+Generic code writes through a `&var [T]` rather than through `c[i]`,
+because the interfaces that provide `at` require only the reading half.
+An interface that requires both halves of a lending pair is not available
+yet.
 
 ## A function value that lends a place
 
-A function type may answer a reference, as a projection does: `(s: &var
-Settings) => &var bool` lends a place to write, `(s: &Settings) => &bool`
-one to read. It takes exactly one reference, the one its place is in — the
-type says which argument a call of it holds — and a `&var` place is lent
-from a `&var` one. A projection that takes one reference is a value of it,
-by its name or as `Type::name`; a `lend fn` gives its reading half, or its
-writing half where a place to write is expected.
+You can store a projection as a function value, so that code decides
+later which place to read or change. A function type can return a
+reference, as a projection does: `(s: &var Settings) => &var bool` lends
+a place for writing, and `(s: &Settings) => &bool` lends one for reading.
+Such a type takes exactly one reference, the one that contains the
+place, so the type itself states which argument a call holds. A `&var`
+place is lent only from a `&var` reference.
 
-The value is code, as any function value is, and holds no reference: it is
-kept in a field, a local, a list, and called later on whatever it is given.
-Its call is a place, as a projection's call is — read, written, lent on —
-and holds its reference argument until the statement ends. So a control can
-keep the place it changes, and change it in the state it is given when it
-is pressed:
+A projection that takes one reference is a value of such a type. You
+refer to it by its name, or as `Type::name`. A `lend fn` gives its
+reading half, or its writing half where a place to write is expected.
+
+The value is code, like any function value, and holds no reference. You
+can store it in a field, a local or a list, and call it later on
+whatever you pass it. Its call is a place, as a projection's call is: you
+can read it, assign to it, or lend it on. The call holds its reference
+argument until the end of the statement. This lets a UI control store the
+place it changes, and change that place in whatever state it is given
+when it is pressed:
 
 ```wip,run
 struct Settings {
@@ -373,33 +436,39 @@ fn main() = {
 }
 ```
 
-A projection that takes two references, `fn larger(a: &Grid, b: &Grid):
-&i64`, is not a value of either type: which argument its place is in is
-said only by its body (E0208). Call it where the place is used, or write a
-projection of one.
+A projection that takes two references, such as `fn larger(a: &Grid, b:
+&Grid): &i64`, is not a value of either type, because only its body determines
+which argument contains its place (E0208). Call it directly where you use
+the place, or write a projection that takes one reference.
 
-A lambda is a value of it too, where one is expected: its body is a
-projection's, `(s) => lend s.audio.volume`, and every path through it
-lends a place of what it is given, never of what it captured.
+A lambda can also be a value of such a type, where one is expected. Its
+body is written like a projection's, `(s) => lend s.audio.volume`, and
+every path through it lends a place in its argument, never in what it
+captured.
 
 ### A field's path
 
-Where a function that lends a place is expected, a chain of fields and
-indices that begins with a dot is that lambda written short: `.darkMode`
-is `(s) => lend s.darkMode`, and `.audio.volume` is `(s) => lend
-s.audio.volume`. It is the same leading dot as `.Some` and `.grow()`,
-which look a name up in the type expected: here, in what the function
-expected is given. Anywhere else the chain is what it always was.
+For a lambda that only follows fields and indices, Wip has a shorthand,
+called a *path*. Where a function that lends a place
+is expected, a chain of fields and indices that begins with a dot is
+short for that lambda: `.darkMode` means `(s) => lend s.darkMode`, and
+`.audio.volume` means `(s) => lend s.audio.volume`. It is the same
+leading dot as in `.Some` and `.grow()`, which look up a name in the
+expected type. Here, the name is looked up in the type of the expected
+function's argument. Anywhere else, the chain means what it always does.
 
-A path reads nothing where it is written; the place is found when it is
-called, in what it is given then. An index is the one thing it keeps, its
-value worked out where the path is written: a name's value, or any other
-index's but a literal's, worked out once, left to right, so
-`.rows[pick()]` names the row `pick()` answered then, however often the
-path is called. A path that keeps one is an owned closure, `own<(s: &var
-S) => &var T>`, and is written with `own` as an owned lambda that captures
-is. One that keeps nothing is an owned closure where one is expected as it
-is, so a control that takes one is given `.darkMode` alone:
+A path reads nothing where it is written. It finds the place each time it
+is called, in the value it is given then. The only thing a path stores is
+an index, whose value is computed where the path is written. A name's
+value, or any other index expression except a literal, is evaluated once,
+left to right. So `.rows[pick()]` names the row that `pick()` returned at
+that moment, however often the path is called.
+
+A path that stores an index is an owned closure (one that owns what it
+captures), `own<(s: &var S) => &var T>`. You write `own` before it, as
+you do before an owned lambda that captures. A path that stores nothing
+can be used as an owned closure as it is, so a control that takes one is
+given `.darkMode` alone:
 
 ```wip,run
 struct Audio {
@@ -448,12 +517,14 @@ fn main() = {
 }
 ```
 
-A path takes its type from what is expected of it, as `.Some` does: with
-nothing expected it is refused (E0315), and so is one that keeps an index
-where only a plain function is expected (E0350). One that works an index
-out is refused too where a closure lent for one call is expected, which
-holds only references to what is around it, and the value the path works
-out is nowhere else (E0350):
+A path takes its type from the type expected of it, as `.Some` does. The
+compiler rejects a path:
+
+- where no type is expected (E0315);
+- that stores an index, where only a plain function is expected (E0350);
+- that computes an index, where a closure lent for one call is expected
+  (E0350). Such a closure holds only references to the values around it,
+  and the index the path computes would exist nowhere else.
 
 ```wip,error=E0350
 struct Sheet {
@@ -474,12 +545,15 @@ fn main() = {
 }
 ```
 
-A dot and a capital alone, `.None`, is always a variant.
+A dot followed by a capitalized name alone, such as `.None`, is always a
+variant.
 
-Given to a generic function, a path waits for the other arguments, as a
-lambda does, and where they say what it is a path of, its steps say the
-type of its place: a field's type, what an index lends, what an `Option`
-holds. A type argument named only there need not be written:
+When you pass a path to a generic function, the compiler waits for the
+other arguments before typing it, as it does with a lambda. Once they
+determine the type the path starts from, the path's steps determine the
+type of its place: a field's type, what an index lends, or what an
+`Option` holds. A type argument that appears only there need not be
+written:
 
 ```wip,run
 struct Screen {
@@ -502,21 +576,27 @@ fn main() = {
 }
 ```
 
-What it begins from is never worked out from the path, as a field's name
-says nothing of the types that have one: where nothing else says it, the
-path is refused (E0315).
+The type a path starts from is never inferred from the path itself,
+because a field's name says nothing about which types have that field. If
+nothing else determines it, the compiler rejects the path (E0315).
 
 ### Both halves: a lending pair
 
-A function that lends a place to write needs a `&var` to be called at all,
-so it cannot be read through where only a `&` is held. `lend (s: &S) => &T`
-is both halves in one value, as a `lend fn` is both in one declaration:
-written as the half that reads, called with a `&` it reads, and called
-with a `&var` it writes. A `lend fn` is a value of it by its name, and so
-are a path and a lambda that lends, each half checked as its own; `own<lend
-…>` holds two owned closures, each with its own copy of what it keeps, so
-it keeps values that copy, the half of a captured pair that it calls,
-and a share each of a captured `Shared`:
+A function that lends a place for writing needs a `&var` to be called at
+all, so you cannot read through it when you hold only a `&`. The type
+`lend (s: &S) => &T` holds both halves in one value, as a `lend fn`
+declares both in one declaration. You write the type as the reading
+half. Called with a `&`, the value reads; called with a `&var`, it
+writes. These are values of this type, each half checked on its own:
+
+- a `lend fn`, by its name;
+- a path;
+- a lambda that lends.
+
+An `own<lend …>` holds two owned closures, each with its own copy of what
+it stores. So each copy holds values that can be copied, only the half of
+a captured pair that it calls, and a share of its own of a captured
+`Shared`:
 
 ```wip,run
 struct Settings {
@@ -553,19 +633,23 @@ fn main() = {
 }
 ```
 
-A projection that only reads is no pair, nor is a lambda that lends
-nothing: each has no half that writes.
+A projection that only reads is not a pair, and neither is a lambda that
+lends nothing: neither has a writing half.
 
 ### Passed on and joined
 
-A call of a function value that lends is a place of the argument its type
-names, since the value lends from that alone. So a body that lends may lend
-one's call: a projection given a path passes it on, and a lambda that calls
-two it captured, the second on what the first lends, joins them into one
-path. A pair called where the body lends, and each pair called to make that
-call's argument, is called in the half the body is checked as: written
-once, read in the half that reads and written in the half that writes, as
-a `lend fn`'s body is.
+A call of a function value that lends is a place in the argument its type
+names, since the value lends from that argument alone. So a body that
+lends can lend such a call. This lets you pass paths on and combine them:
+
+- a projection that is given a path can pass it on;
+- a lambda that calls two pairs it captured, the second on what the first
+  lends, joins them into one path.
+
+When a body lends the call of a pair, that pair, and each pair called to
+produce that call's argument, is called in the half the body is being
+checked as. You write the call once. It reads in the reading half and
+writes in the writing half, as a `lend fn`'s body does.
 
 ```wip,run
 struct Audio {
@@ -598,25 +682,31 @@ fn main() = {
 }
 ```
 
-What the call is given decides what the body lends, as for a projection's
-call. A lambda that calls a captured value on something it captured lends
-what it captured, and a call on a temporary lends what ends with the call;
-both are refused (E0418).
+As with a projection's call, the argument decides what the body lends.
+So a lambda that calls a captured value on something it captured would
+lend what it captured, and a call on a temporary would lend something
+dropped when the call ends. The compiler rejects both (E0418).
 
 ### A place that may not be there
 
-A palette shown only while it is open, `palette: Option<Palette>`, or the
-draft of a screen in one of its modes, has a place that is not always
-there. `lend (s: &S) => Option<&T>` is the pair of one: called with a `&`
-it answers a view of the place, or nothing, as a map's `get` does; called
-with a `&var` and a function, it lends the place to the function where it
-is there and answers whether it was. No `&var` is answered that a value
-could keep: the place is lent for the call, as an argument always is.
+Some places are not always there: a palette that exists only while it is
+open, `palette: Option<Palette>`, or the draft that a screen has only in
+one of its modes. The type `lend (s: &S) => Option<&T>` is the pair for
+such a place:
 
-A path says with `?` where its place may be missing: after a step that is
-an `Option`, `.palette?.chosen`, and after a variant's name before the
-field of it the path goes on to, `.mode.Editing?.draft`. A path with no
-`?` is one too, its place always there:
+- Called with a `&`, it returns a view of the place, or nothing, as a
+  map's `get` does.
+- Called with a `&var` and a function, it lends the place to the function
+  if the place is there, and returns whether it was.
+
+It never returns a `&var` that a value could store: the place is lent for
+the duration of the call, as an argument always is.
+
+In a path, `?` marks a step where the place may be missing. It goes after
+a step that is an `Option`, as in `.palette?.chosen`, and after a
+variant's name, before the field of that variant the path continues to,
+as in `.mode.Editing?.draft`. A path with no `?` is also a value of this
+type, with a place that is always there:
 
 ```wip,run
 struct Palette {
@@ -662,8 +752,9 @@ fn main() = {
 }
 ```
 
-A path given the enum itself begins with the variant, `.Editing?.draft`,
-as a lambda's chain may, `(m) => lend m.Editing?.draft`:
+A path applied to the enum itself begins with the variant,
+`.Editing?.draft`, as a lambda's chain can, `(m) => lend
+m.Editing?.draft`:
 
 ```wip,run
 struct Draft {
@@ -688,12 +779,12 @@ fn main() = {
 }
 ```
 
-An index followed by `?` is a lookup, as in an expression: `.documents[id]?`
-reads the element by the container's `get`, and writes it through
-`x[k]` where `get` finds it, both with the value the path keeps, so the
-element written is the one `get` found. A view kept in an arena is
-reached so by its handle, and once it is removed the path finds nothing.
-The path keeps the handle, so it is owned:
+An index followed by `?` is a lookup, as it is in an expression.
+`.documents[id]?` reads the element with the container's `get`, and, if
+`get` finds it, writes it through `x[k]`. Both use the index value the
+path stores, so the element written is the one `get` found. This is how
+you reach a value stored in an arena, by its handle: once it is removed,
+the path finds nothing. The path stores the handle, so it is owned:
 
 ```wip,run
 import std::collections::{Arena}
@@ -721,18 +812,21 @@ fn main() = {
 }
 ```
 
-A path with `?` is refused where a place always there is expected, and so
-is a `?` after a step that is no `Option`, and a variant that holds
-nothing. A pair of a `lend fn` is not one of a place that may not be
-there: written as a path, it is.
+The compiler rejects a path with `?` where a place that is always there
+is expected. It also rejects a `?` after a step that is not an `Option`,
+and after a variant that holds nothing. A `lend fn`'s pair is not a pair
+for a place that may be missing, but a path to the same place is.
 
-What a pair answers to a `&` is a view of a place in its argument, and of
-nothing in the pair, which is made from its parameter and never from what
-it captured. So a function given pairs and the state they reach says
-`from` the state alone, whether the state's type is known or a type
-parameter, and what holds the pairs may change while the answer is read.
-A function value that is no pair, though its type answers the same, may
-answer what it captured, and its call borrows the value as well:
+What a pair returns when called with a `&` is a view of a place in its
+argument, and of nothing in the pair itself. A pair builds the place from
+its parameter, never from what it captured. So a function that is given
+pairs and the state they reach can declare that its result borrows `from`
+the state alone (`from` names what a result borrows; it is described
+later on this page). This works whether the state's type is known or a
+type parameter, and whatever holds the pairs may change while the result
+is in use. A function value that is not a pair, even if its type returns
+the same thing, may return something it captured, so its call borrows the
+function value as well:
 
 ```wip,run
 struct Screen {
@@ -759,13 +853,14 @@ fn main() = {
 }
 ```
 
-A lambda is one where it lends through a chain from its parameter, with
-`?` where the chain may end: its half that reads is the chain as written,
-and its half that writes is made from the same chain, each pair in it
-called with a `&var`, and one whose place may not be there given the rest
-of the chain as its function. So a path that may end is joined to the
-place inside, and a pair whose place always is is handed on as one,
-`(s) => lend total(s)`:
+A lambda is such a pair if it lends through a chain that starts at its
+parameter, with `?` where the chain may end. Its reading half is the
+chain as written. Its writing half is built from the same chain: each
+pair in it is called with a `&var`, and a pair whose place may be missing
+is given the rest of the chain as its function. So you can join a path
+that may end to the place inside it, and pass on a pair whose place is
+always there as a pair whose place may be missing, `(s) => lend
+total(s)`:
 
 ```wip,run
 struct Palette {
@@ -800,24 +895,27 @@ fn main() = {
 }
 ```
 
-The half that writes is made of the chain, so the body is one: a body
-that chooses between places, a `?` on a call that answers a value, and a
-step through what the lambda captured are refused (E0349, E0418). So is
-an index that is not a name, a literal or a field of one, `s.rows[pick()]?`:
-a lambda is code run at each call, and its half that writes works a place
-out more than once, so the index would be asked again. One worked out
-before the lambda, `val at = pick()`, is indexed by `at`; one read at each
-call is a field of what the lambda is given, `s.rows[s.selected]?`
-(E0349).
+Because the writing half is built from the chain, the body must be a
+single chain. The compiler rejects a body that chooses between places, a
+`?` on a call that returns a value, and a step through what the lambda
+captured (E0349, E0418).
+
+It also rejects an index that is not a name, a literal or a field of one,
+such as `s.rows[pick()]?` (E0349). A lambda is code that runs at each
+call, and its writing half finds the place more than once, so the index
+expression would be evaluated again. Compute the index before the lambda,
+`val at = pick()`, and index by `at`. For an index read at each call, use
+a field of the lambda's argument, `s.rows[s.selected]?`.
 
 ## Views
 
-A `str` is a view of bytes that belong to something else, and so is a
-`view struct` — a struct that may hold a `str` or a reference. A view is
-checked against what it borrows: where the owner changes, the view is stale,
-and using it is refused. A C string made from a `String` is checked the
-same way ([page 11](11-c.md)), though it may be held wherever a `cstring`
-may:
+A *view* is a value that borrows. A `str` is a view of bytes that belong
+to something else, and so is a `view struct`, a struct that can hold a
+`str` or a reference. The compiler checks each view against what it
+borrows. If the owner changes, the view becomes *stale*, and the compiler
+rejects any use of it. A C string made from a `String` is checked the
+same way ([page 11](11-c.md)), although it can be held anywhere a
+`cstring` can:
 
 ```wip,error=E0436
 fn main() = {
@@ -828,8 +926,8 @@ fn main() = {
 }
 ```
 
-A view struct is declared with `view` before `struct`, and may be used
-wherever the thing it borrows outlives it:
+You declare a view struct by writing `view` before `struct`. You can use
+it anywhere that what it borrows outlives it:
 
 ```wip,run
 view struct Words {
@@ -850,13 +948,16 @@ fn main() = {
 }
 ```
 
-Whether a type borrows is read from its fields. A struct that is not a
-view cannot hold a `str`, a reference or a view, nor a generic type given
-one for a parameter its fields hold — an `Option<str>`, a `Vec<str>` — and
-is refused with the fix that makes it one (E0427). A generic type that
-names its parameter without holding a value of it is plain data whatever
-it is given: a `Handle<str>` is a slot and a generation, which name text
-in an `Arena` and hold none of it, and is kept anywhere:
+The compiler decides whether a type borrows by looking at its fields. A
+struct that is not a view cannot hold a `str`, a reference or a view. Nor
+can it hold a generic type given one of those for a parameter its fields
+hold, such as `Option<str>` or `Vec<str>`. The compiler rejects such a
+struct and offers the fix that makes it a view (E0427).
+
+A generic type that names its type parameter without holding a value of
+it is *plain data* whatever it is given, and you can store it anywhere.
+For example, a `Handle<str>` is a slot and a generation, which name text
+in an `Arena` but hold none of it:
 
 ```wip,run
 import std::collections::{Arena, Handle}
@@ -880,16 +981,20 @@ struct Named {
 fn main() = {}
 ```
 
-What a call answers borrows an argument only where the argument's type
-can hold what the answer refers to, by the callee's signature: a `&Node`
-cannot point into a `str`, so a lookup by name borrows the tree and not
-the name. A reference argument whose type holds it as
-its own lends its place; one that reaches it through a borrow lends what
-it borrows, so `words.next()` borrows the text and not `words`. A closure
-it is given lends only what calling it may give back — its result, and what
-it writes through a `&var` it is passed — so a test answering `bool`
-lends nothing it captured, and `self.nodes.find((node) => node.name ==
-name)` borrows `self` and not `name`:
+A call's result borrows an argument only if the argument's type, as the
+callee's signature declares it, can hold what the result refers to. A `&Node`
+cannot point into a `str`, so the result of a lookup by name borrows the
+tree, not the name. In more detail:
+
+- A reference argument whose type holds what the result refers to as its
+  own lends its place. An argument that reaches it through a borrow lends
+  what it borrows instead, so `words.next()` borrows the text, not
+  `words`.
+- A closure passed to the call lends only what calling it can give back:
+  its return value, and what it writes through a `&var` it is passed. So
+  a test that returns `bool` lends nothing it captured, and
+  `self.nodes.find((node) => node.name == name)` borrows `self`, not
+  `name`:
 
 ```wip,run
 struct Node {
@@ -925,9 +1030,9 @@ fn main() = {
 }
 ```
 
-A `view enum` is an enum whose variants may borrow, as a view struct's
-fields may. It is checked the same way, and what a `match`
-binds from one borrows what the enum borrowed:
+A `view enum` is an enum whose variants can borrow, as a view struct's
+fields can. The compiler checks it the same way, and what a `match` binds
+from one borrows what the enum borrowed:
 
 ```wip,run
 view enum Token {
@@ -957,27 +1062,37 @@ fn main() = {
 }
 ```
 
-A tree of views — a screen's, built from a model for one frame — is a
-`view enum` whose variants hold the others in a `Vec`, and the model
-cannot change while the tree is in use.
+A tree of views, such as the one a screen builds from a model for one
+frame, is a `view enum` whose variants hold the others in a `Vec`. The
+model cannot change while the tree is in use.
 
 ## A reference kept as a view
 
-A `&` reference is a view. It may be a type argument — `Option<&Node>`,
-`Vec<&Node>` — a local, a view's field and a variant's payload, and it
-borrows what it points into, as a `str` borrows its bytes. `&place` is
-written wherever a reference is expected: a local's value, an assignment to
-one, a variant's payload. A local whose whole value is `&place` holds a
-reference without its type written, and so does one whose whole value is
-an `if` or a `match` each branch of which ends in one — `val shown = if
-lit then &bright else &dim`; a `&` that is part of a value — a tuple's
-element — needs the type said. A slice has nothing of fixed size to
-copy, so a local or an array given a slice read through a reference — a
-parameter `bytes: &[u8]`, a constant of embedded bytes or a list, a call
-that lends one — holds the reference: `val all = bytes`, `[bytes, rest]`,
-`val view = list.items()`, which borrows `list` as `&list.items()` would. A
-`var` holding one may be pointed somewhere else. Reading it reads what it
-refers to, as reading a reference parameter does:
+Unlike a `&var`, a `&` reference can be stored, and a stored `&` is a
+view. It can be:
+
+- a type argument, as in `Option<&Node>` or `Vec<&Node>`;
+- a local variable;
+- a view's field;
+- a variant's payload.
+
+It borrows what it points into, as a `str` borrows its bytes.
+
+You write `&place` wherever a reference is expected: a local's value, an
+assignment to a local, or a variant's payload. A local whose whole value
+is `&place` holds a reference without its type written. So does a local
+whose whole value is an `if` or a `match` in which every branch ends in
+one: `val shown = if lit then &bright else &dim`. A `&` that is only part
+of a value, such as an element of a tuple, needs the type written.
+
+A slice has nothing of fixed size to copy. So a local or an array given a
+slice read through a reference holds the reference itself. Such a slice
+may come from a parameter `bytes: &[u8]`, a constant of embedded bytes or
+a list, or a call that lends one: `val all = bytes`, `[bytes, rest]`, and
+`val view = list.items()`, which borrows `list` as `&list.items()` would.
+
+You can point a `var` that holds a reference somewhere else. Reading it
+reads what it refers to, as reading a reference parameter does:
 
 ```wip,run
 struct Node {
@@ -1012,8 +1127,9 @@ fn main() = {
 }
 ```
 
-What it points into must not change while it is used, and it cannot
-leave the function or block that holds that place (E0436, E0437):
+What a stored reference points into must not change while the reference
+is in use, and the reference cannot leave the function or block that
+holds that place (E0436, E0437):
 
 ```wip,error=E0436
 struct Node {
@@ -1028,11 +1144,12 @@ fn main() = {
 }
 ```
 
-A block's locals end where the block does, or where a `break` or a
-`continue` leaves it, and what borrows one is not used past there. A
-closure lent for a call refers to what it captured, so one that captured
-a local of a block is not the block's value, nor an `if`'s or an arm's
-(E0437); one that captured a local of a block around it is:
+A block's locals are dropped where the block ends, or where a `break` or
+a `continue` leaves it, and nothing that borrows one may be used after
+that point. A closure lent for a call refers to what it captured. So a
+closure that captured a local of a block cannot be that block's value,
+nor the value of an `if` or a `match` arm (E0437). A closure that captured
+a local of an enclosing block can:
 
 ```wip,error=E0437
 fn call(f: &() => i64): i64 = f()
@@ -1047,11 +1164,12 @@ fn main() = {
 }
 ```
 
-A lambda written in a loop makes its closure in the same place on every
-pass, so a closure kept from a pass would refer to what a later pass
-captured: it is not used once the pass that made it has ended, at the end
-of the body or at a `continue` (E0436). One kept past a `break` is still
-good, since no pass makes it again:
+A lambda written in a loop creates its closure in the same place on every
+iteration, so a closure stored from one iteration would refer to what a
+later iteration captured. The compiler therefore rejects any use of the
+closure once the iteration that created it has ended, at the end of the
+body or at a `continue` (E0436). A closure kept past a `break` is still
+valid, since no later iteration creates it again:
 
 ```wip,error=E0436
 fn pick(old: Option<&() => i64>, new: Option<&() => i64>): Option<&() => i64> =
@@ -1065,10 +1183,10 @@ fn main() = {
 }
 ```
 
-What a call answers lives until the end of the statement that made it,
-wherever in the statement that is, a branch of an `if` or an arm of a
-`match` too, so a view a branch answers is read whole by what the
-statement does with it:
+A call's return value lives until the end of the statement that made it,
+wherever in the statement the call is, including a branch of an `if` or
+an arm of a `match`. So a view that a branch evaluates to stays valid for
+everything the statement does with it:
 
 ```wip,run
 fn shown(text: str): i64 = text.len()
@@ -1082,10 +1200,11 @@ fn main() = {
 }
 ```
 
-A reference into it lives no longer than the statement: a `val` that keeps one is refused
-(E0437), whether it names it or takes it apart, with an `else` or as a
-tuple. An `is` and a `match` keep what they look at while they last, and
-a value bound first lives as long as its block:
+A reference into such a value lives no longer than the statement. The
+compiler rejects a `val` that stores one (E0437), whether the `val` names
+it or destructures it, with an `else` or as a tuple. An `is` and a
+`match` keep the value they examine alive for as long as they last, and a
+value bound to a variable first lives as long as its block:
 
 ```wip,error=E0437
 fn names(): Vec<String> = ["Ada".toString()]
@@ -1102,15 +1221,19 @@ fn main() = {
 }
 ```
 
-A reference passes on as the value it is: `?` on an
-`Option<&T>` answers the `&T`, a method of `T` is given the reference
-itself, and what is reached through one kept in a variable — the elements
-of a `&Vec<T>`, walked — borrows what that variable points into. What a
-function a call is given makes of a reference borrows what the reference
-did: `map` on an `Option<&String>`, making a `str` of it, answers an
-`Option<str>` that borrows the `String`. So a chain of
-lookups, and a list of references gathered from one, leave the function
-that received the reference:
+A reference keeps what it borrows as it is passed on:
+
+- `?` on an `Option<&T>` produces the `&T`;
+- a method of `T` is given the reference itself;
+- what you reach through a reference stored in a variable, such as the
+  elements of a `&Vec<T>` you iterate over, borrows what that variable
+  points into.
+
+What a function passed to a call makes of a reference borrows what the
+reference did. For example, `map` on an `Option<&String>` that makes a
+`str` of the string returns an `Option<str>` that borrows the `String`.
+So a chain of lookups, and a list of references gathered from one, can
+leave the function that received the reference:
 
 ```wip,run
 import std::json
@@ -1138,14 +1261,15 @@ fn main() = {
 }
 ```
 
-A place read through a view's `&` field — `self.ast.names[0]` in a
-checker that holds the syntax tree it checks — borrows what that field
-borrows, not the view. A view holds no `&var`, so nothing done to the view
-changes what its `&` points at: in its own methods that is the caller's,
-as a reference parameter's referent is, so an element read through the
-field is kept across a call that writes the view, given to one, or walked
-while the view changes, and text read through it is answered as the
-view's. A place the view owns is part of it, as before:
+A place read through a view's `&` field, such as `self.ast.names[0]` in a
+type checker that holds the syntax tree it checks, borrows what that
+field borrows, not the view. A view holds no `&var`, so nothing done to
+the view changes what its `&` field points to. In the view's own methods,
+that value belongs to the caller, as a reference parameter's referent
+does. So an element read through the field can be kept across a call
+that writes to the view, passed to such a call, or iterated over while
+the view changes, and text read through the field can be returned as the
+view's. A place the view owns is part of the view, as before:
 
 ```wip,run
 struct Ast {
@@ -1178,16 +1302,17 @@ fn main() = {
 }
 ```
 
-A `&var` is kept nowhere: a view may be copied, and two copies of a
-`&var` would each write one place. A struct or an enum that holds a `&`
-is declared `view`, as one that holds a `str` is.
+A `&var`, by contrast, cannot be stored anywhere: a view can be copied,
+and two copies of a `&var` would both write to one place. A struct or an
+enum that holds a `&` must be declared `view`, as one that holds a `str`
+must.
 
-Nor is what a `&var` reaches kept by another argument: a
-call that writes a context — a parser stepped with the machine it fills —
-leaves a view argument borrowing what it borrowed, and the caller goes on
-writing the context. A body that would keep a view of it is refused
-(E0447); a value argument, and what a `&` reaches, may be kept where the
-signature says so, as the next section shows:
+Nor can another argument store what a `&var` reaches. A call that writes
+to a context, such as a parser stepped with the machine it fills, leaves
+a view argument borrowing what it borrowed before, and the caller can go
+on writing to the context. The compiler rejects a body that would store a
+view of the context (E0447). A value argument, and what a `&` reaches,
+can be stored if the signature declares it, as the next section shows:
 
 ```wip,run
 struct Vm {
@@ -1218,23 +1343,30 @@ fn main() = {
 
 ## What a signature says about borrows
 
-What a call does with what borrows is read from the callee's signature
-alone, so a caller never looks into a body. Unless it says otherwise, a
-call's result borrows every argument whose type can hold what it refers
-to, a call keeps nothing of its arguments, and a method leaves its
-receiver borrowing what it borrowed. Three clauses after the signature
-say otherwise, and the body is held to each, so a caller relies on the
-signature, and changing a body never breaks one:
+The compiler works out what a call does with borrowed values from the
+callee's signature alone, so it never looks into a body to check a
+caller. Unless the signature says otherwise:
 
-| Clause | What it overrides | The body is held to |
+- a call's result borrows every argument whose type can hold what the
+  result refers to;
+- a call stores nothing of its arguments;
+- a method leaves its receiver borrowing what it borrowed before.
+
+Three clauses written after the signature override these defaults. The
+compiler holds the body to each one, checking that the body does no more
+than the clause allows. So a caller can rely on the signature, and
+changing a function's body never breaks a caller:
+
+| Clause | What it overrides | What the compiler requires of the body |
 |---|---|---|
-| `: T from a, self.field` | the result borrows every argument whose type can hold what it refers to | answering nothing else (E0437) |
-| `keeps a, self` | a call keeps nothing in its `&var` arguments | storing nothing else (E0449) |
-| `empties` | the receiver goes on borrowing what it borrowed | every field that can hold a view emptied, on every path (E0463) |
+| `: T from a, self.field` | the result borrows every argument whose type can hold what it refers to | the result borrows nothing else (E0437) |
+| `keeps a, self` | a call stores nothing in its `&var` arguments | it stores nothing else (E0449) |
+| `empties` | the receiver goes on borrowing what it borrowed | every field that can hold a view is emptied, on every path (E0463) |
 
-They are written in that order, after the result type, and combine: a
-method that empties a list of views and fills it from what it is given
-says both, and a call leaves the list borrowing that alone:
+You write them in that order, after the result type, and you can combine
+them. A method that empties a list of views and fills it from its
+argument declares both, and after a call the list borrows only that
+argument:
 
 ```wip,run
 view struct Words {
@@ -1263,24 +1395,34 @@ fn main() = {
 }
 ```
 
-Each is a word only there, so a method may still be named `from`, `keeps`
-or `empties`. A body that stores what its `keeps` does not name is refused
-with the fix that names it (E0449). A view refused because what it borrows
-changed (E0436), where it borrows through a function of the program that
-could have said less — a result with no `from`, a method that empties with
-no `empties` — is offered the word, with its fix, where saying it would
-have kept the view good.
+Each of these words is a keyword only in this position, so a method can
+still be named `from`, `keeps` or `empties`. If a body stores something
+its `keeps` does not name, the compiler rejects it and offers a fix that
+names it (E0449).
 
-### `from`: what a call answers
+When the compiler rejects a view because what it borrows changed (E0436),
+and the view borrows through a function of your program that could have
+declared less, the error suggests the clause, with a fix, if declaring it
+would have kept the view valid. That applies to a result with no `from`,
+and to a method that empties its receiver without declaring `empties`.
 
-What a call answers borrows what its arguments' types can hold, which is
-read from the signature alone; a helper of a view that owns as well as
-borrows answers what borrows the whole view, and a function of two texts
-answers what borrows both. `from` after the result type says what it
-borrows instead, and nothing else: a parameter, whose place and what it
-borrows, or `self.ast`, a `&`, `str` or view field of one, what the
-parameter borrows and not its place. The body is held to it (E0437), and
-the caller keeps only what it names:
+### `from`: what a result borrows
+
+By default, a call's result borrows whatever its arguments' types can
+hold, as read from the signature alone. That is often more than the
+result needs. A helper method of a view that both owns and borrows
+returns a value that borrows the whole view, and a function of two
+pieces of text returns a value that borrows both. A `from` clause after
+the result type declares what the result borrows instead, and nothing
+else. It can name:
+
+- a parameter, meaning the parameter's place and what it borrows;
+- a `&`, `str` or view field of a parameter, such as `self.ast`, meaning
+  what the parameter borrows through that field, not the parameter's
+  place.
+
+The compiler holds the body to the clause (E0437), and the caller treats
+the result as borrowing only what the clause names:
 
 ```wip,run
 struct Ast {
@@ -1312,9 +1454,10 @@ fn main() = {
 }
 ```
 
-A `str` field is named as a `&` field is, since its bytes are never what
-holds it: a reader that holds its source answers the source's text, which
-stays good while the reader changes and goes bad where the source does:
+You name a `str` field the same way as a `&` field, since its bytes never
+belong to the value that holds it. A reader that holds its source can
+return the source's text, which stays valid while the reader changes and
+becomes stale when the source changes:
 
 ```wip,run
 view struct Reader {
@@ -1337,12 +1480,13 @@ fn main() = {
 
 ### `keeps`: what a call stores
 
-A call keeps nothing of its arguments unless its signature says `keeps`
-and the parameters whose values it may keep in its `&var` arguments, the
-receiver of a `var fn` among them. A view's method given text it only
-reads leaves the view borrowing what it borrowed, so the text may end
-while the view goes on; a method that keeps says so, and what it is given
-stays borrowed by what keeps it:
+A call stores nothing of its arguments unless its signature declares
+`keeps`, followed by the parameters whose values it may store in its
+`&var` arguments, including the receiver of a `var fn`. So a view's
+method that is given text it only reads leaves the view borrowing what
+it borrowed before, and the text can be dropped while the view lives on.
+A method that stores its argument declares it, and the argument then
+stays borrowed by whatever stores it:
 
 ```wip,run
 view struct Printer {
@@ -1377,17 +1521,23 @@ fn main() = {
 }
 ```
 
-The body is held to it: one that stores a parameter its `keeps` does not
-name in a `&var` parameter's place, by assignment or by a call that keeps
-it, is refused, with a fix that names it (E0449). So is one that stores a
-reference made from what a parameter refers to — `&thing.name` of a
-`thing: &Thing`, a view a method of `thing` answers, an element a `for`
-over it binds — since that borrows what the parameter borrows. A value of
-a type parameter counts, since an instance may make it a `str`, which is
-why `Vec`'s `push` says `keeps value`; so does a value of a type that
-holds one, and a call's result, of the arguments its signature says it
-borrows. A `Handle<T>` holds no `T`, so a method that takes a value out by
-its handle and keeps the value keeps nothing of the handle:
+The compiler holds the body to the clause. It rejects a body that stores
+a parameter its `keeps` does not name in the place of a `&var` parameter,
+whether by assignment or by a call that stores it, and offers a fix that
+names it (E0449). It also rejects a body that stores a reference made
+from what a parameter refers to, since that reference borrows what the
+parameter borrows. Such references include:
+
+- `&thing.name`, for a parameter `thing: &Thing`;
+- a view returned by a method of `thing`;
+- an element bound by a `for` loop over `thing`.
+
+A value of a type parameter counts as well, since an instance may make
+it a `str`; that is why `Vec`'s `push` declares `keeps value`. So does a
+value of a type that holds such a value. Storing a call's result counts
+as storing the arguments its signature declares the result borrows. A
+`Handle<T>` holds no `T`, so a method that takes a value out by its
+handle and stores the value stores nothing of the handle:
 
 ```wip,run
 import std::collections::{Arena, Handle}
@@ -1414,7 +1564,8 @@ fn main() = {
 }
 ```
 
-A generic body that keeps a `T` and does not say so is refused:
+The compiler rejects a generic body that stores a `T` without declaring
+it:
 
 ```wip,error=E0449
 struct Bag<T> {
@@ -1428,13 +1579,14 @@ extend Bag<T> {
 fn main() = {}
 ```
 
-A closure stores what its body stores. One that stores what it captured
-in what else it captured, `() => names.push(name.toStr())`, stores it
-from where it is made, wherever it is called: the variable it stores in
-borrows what was stored from there, as an assignment's would (E0436), a
-reference into a captured variable among it, and what it stores through
-a `&var` parameter goes to the caller, so it may borrow only what a
-reference parameter refers to (E0437):
+A closure stores what its body stores. A closure that stores one captured
+value in another, as `() => names.push(name.toStr())` does, stores it as
+of the point where the closure is created, wherever it is called. The
+variable it stores into borrows what was stored from that point, as it
+would after an assignment, including any reference into a captured
+variable (E0436). What a closure stores through a `&var` parameter goes
+to the caller, so it may borrow only what a reference parameter refers to
+(E0437):
 
 ```wip,error=E0436
 fn run(f: &var () => void) = f()
@@ -1450,13 +1602,15 @@ fn main() = {
 ```
 
 `keeps` names parameters that are not `&var`, in a function that has a
-`&var` parameter to keep them in. A method's receiver is named `self`,
-where it is `&` or a value — a `fn` or a `move fn`, not a `var fn`, whose
-receiver is lent for writing: a
-method that fills a list with views of what it holds keeps `self`, and
-the list then borrows the receiver. An interface's method says what it
-keeps, and an implementation keeps no more; a call through a function
-value says nothing, and is taken to keep every argument:
+`&var` parameter to store them in. It names a method's receiver as
+`self` when the receiver is `&` or a value, that is, in a `fn` or a
+`move fn`, but not in a `var fn`, whose receiver is lent for writing. A
+method that fills a list with views of what it holds declares `keeps
+self`, and the list then borrows the receiver.
+
+An interface's method declares what it stores, and an implementation may
+store no more. A call through a function value declares nothing, so the
+compiler assumes it stores every argument:
 
 ```wip,run
 struct Shelf {
@@ -1485,13 +1639,14 @@ fn main() = {
 
 ### `empties`: what a call leaves
 
-A list of views borrows what its views borrow, until it is given a new
-value, which borrows what that value does. A method may say after its
-signature that it does the same, `empties`: a call leaves the receiver
-holding no view, so it borrows nothing from then on, until something is
-put in it again. The library's containers say it of `clear`
-and `takeAll`, so a list kept from one line to the next, for its room, is
-cleared and filled while the line it borrowed changes:
+A list of views borrows what its views borrow until you assign it a new
+value; from then on, it borrows what the new value does. A method can
+declare that it has the same effect by writing `empties` after its
+signature. A call to it leaves the receiver holding no view, so the
+receiver borrows nothing from then on, until something is put into it
+again. The standard library's containers declare `empties` on `clear`
+and `takeAll`. So a list kept from one line to the next, to reuse its
+memory, can be cleared and refilled while the line it borrowed changes:
 
 ```wip,run
 fn main() = {
@@ -1511,7 +1666,7 @@ fn main() = {
 }
 ```
 
-A program's own container says it in one word:
+Your own container declares it with one word:
 
 ```wip
 view struct Words {
@@ -1527,11 +1682,12 @@ extend Words {
 }
 ```
 
-Only a `var fn` says it, since only it changes its receiver (E0462), and
-the body is held to it: each field of `self` that can hold a view is, at
-every way out, assigned a value that borrows nothing of `self`, or emptied
-by a call that empties, after the last thing of `self` put in it (E0463).
-An interface's method may say it, and then each implementation does:
+Only a `var fn` can declare `empties`, since only a `var fn` changes its
+receiver (E0462). The compiler holds the body to it: at every exit, each
+field of `self` that can hold a view must have been either assigned a
+value that borrows nothing of `self`, or emptied by a call that empties,
+after the last thing of `self` was put into it (E0463). An interface's
+method can declare `empties`, and then each implementation must too:
 
 ```wip,error=E0463
 view struct Words {
@@ -1551,15 +1707,17 @@ fn main() = {
 }
 ```
 
-A view taken from the receiver before the call is the receiver's no
-longer, and still borrows what it did.
+A view taken from the receiver before the call no longer belongs to the
+receiver, and still borrows what it borrowed.
 
 ## What a thread may borrow
 
-A reference lives for the call it is lent to, so a thread may borrow
-where the call that starts it does not answer until it has ended:
-`future::both`, `each` and `map`. The closures they
-run are checked as a call's arguments are, which is what keeps threads
-from racing: a place one writes, no other reaches, and a place several
-reach, all only read. The one way to change a place through a `&` is
-`std::sync`'s `Atomic` and `Mutex`, each safe from any number of threads.
+A reference lives for the call it is lent to. So a thread can borrow from
+its caller if the call that starts the thread does not return until the
+thread has ended, as with `future::both`, `each` and `map`. The compiler
+checks the closures these functions run as it checks a call's arguments,
+and that is what prevents data races between threads: a place that one
+thread writes, no other thread can reach, and a place that several
+threads reach, they all only read. The only way to change a place
+through a `&` is with `std::sync`'s `Atomic` and `Mutex`, each of which
+is safe to use from any number of threads.

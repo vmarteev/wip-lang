@@ -1,25 +1,31 @@
 # 5. Patterns
 
-A pattern says what shape a value has and gives names to its parts. The same
-patterns stand in every place one can: a `match` arm, an `is` test, a `val`
-or a `var`, with or without `else`, and a `for` binding.
+A pattern describes the shape of a value and gives names to its parts. The
+same patterns work everywhere a pattern can appear:
+
+- in a `match` arm;
+- in an `is` test;
+- in a `val` or a `var`, with or without `else`;
+- in the binding of a `for` loop.
 
 ## What a pattern can be
 
+The *scrutinee* is the value being matched.
+
 | Pattern | Matches |
 |---|---|
-| `_` | anything, binding nothing |
-| `name` | anything, and binds it |
+| `_` | anything, and binds nothing |
+| `name` | anything, and binds it to `name` |
 | `7`, `'x'`, `b'x'`, `"text"`, `true` | a value the scrutinee must equal |
-| `OP_ADD`, a constant's name | the value it stands for |
+| `OP_ADD`, a constant's name | the value the constant stands for |
 | `'a'..='z'`, `0..10`, `..0`, `10..` | an integer or a character between two ends |
-| `.Some(n)`, `Shape::Round(radius)` | that variant, binding what it carries |
+| `.Some(n)`, `Shape::Round(radius)` | that variant, and binds what it carries |
 | `.Round(..)` | that variant, whatever it carries |
-| `.Some(_)` | a variant of one field, whatever it holds: `..`, for the one field |
-| `(x, y)`, `(x: across, ..)` | a struct, by field name, renamed or the rest passed over |
+| `.Some(_)` | a variant with one field, whatever it holds: the same as `..` for that one field |
+| `(x, y)`, `(x: across, ..)` | a struct, by field name, with a field renamed or the rest skipped |
 | `(a, b)` | a tuple, by position |
-| `[a, b]`, `[first, ..rest]`, `[.., last]` | an array or a slice, by its elements from either end |
-| `a \| b` | either, each binding the same names |
+| `[a, b]`, `[first, ..rest]`, `[.., last]` | an array or a slice, by its elements, counted from either end |
+| `a \| b` | either pattern; each must bind the same names |
 | `.Some(.None)`, `(.Int(a), .Float(b))` | a pattern inside a pattern, to any depth |
 
 ```wip,run
@@ -42,16 +48,17 @@ fn main() = {
 }
 ```
 
-A variant's fields are named where it declares them, so a pattern may name
-the field it takes: `.Round(radius: r)`. A variant with one field needs no
-name, and a pattern that names none of a variant's several fields is told to
-say which it means.
+A variant declares names for its fields, so a pattern can name the field it
+binds: `.Round(radius: r)`. A variant with one field needs no name. If a
+variant has several fields and a pattern names none of them, the compiler
+asks you to say which field you mean.
 
-Alternatives may bind, where each binds the same names, each name of one
-type: whichever matched gives the arm its fields. A field of another name
-is renamed to join them. Where an arm's alternatives do not fit on its
-line, `wip fmt` puts as many on each line as fit, each line after the first
-beginning with `|`:
+Alternatives joined with `|` can bind names, provided each alternative binds
+the same names and each name has one type in all of them. Whichever
+alternative matched supplies the arm's bindings. To join fields with
+different names, rename them to one name. If an arm's alternatives do not
+fit on its line, `wip fmt` puts as many on each line as fit, and begins each
+line after the first with `|`:
 
 ```wip,run
 enum View {
@@ -86,15 +93,18 @@ enum Shape {
 }
 ```
 
-A binding is what it would be in an arm of its own: on a place it aliases
-the field that matched, and under `match move` it takes it, the rest of the
-value dropped. An `is` test and a `val … else` bind so too, and `|` binds
-inside a pattern as at its top: `.Some(.Named(name) | .Tag(name))`.
+A binding behaves as it would in an arm of its own. When you match a place
+(a variable, a field, an element, or what a reference points to), the
+binding is an alias of the field that matched. Under `match move`, the
+binding takes the field, and the rest of the value is dropped. An `is` test
+and a `val … else` bind the same way. `|` also binds inside a pattern as it
+does at the top level: `.Some(.Named(name) | .Tag(name))`.
 
-Text matches a `str`, and a `String` by the text it holds, as `==` compares
-them. So a `String` is matched against the words a program takes, and a
-value that keeps what it names in a `String` of its own is tested by its
-fields. Text has no end of values, so a `match` on it ends with `_`:
+A text pattern matches a `str`, and matches a `String` by the text it holds,
+the same way `==` compares them. So you can match a `String` against the
+words a program accepts, and test a value that stores a name in a `String`
+of its own by its fields. Text has unlimited possible values, so a `match`
+on text ends with `_`:
 
 ```wip,run
 enum Problem {
@@ -117,12 +127,12 @@ fn main() = {
 
 ## Ranges
 
-A range matches the integers or characters between its ends:
-`lo..=hi` takes both, and `lo..hi` leaves `hi` out, as `..` does in a
-`for`. Either end may be left off: `..0` is every value below zero, and
-`10..` every value from ten. The ends are literals or constants of the type
-being matched, and a range with nothing in it, `'9'..='0'` or `5..5`, is
-refused:
+A range pattern matches the integers or characters between its ends.
+`lo..=hi` includes both ends, and `lo..hi` leaves out `hi`, as `..` does in
+a `for` loop. You can leave either end off: `..0` matches every value below
+zero, and `10..` every value from ten up. The ends must be literals or
+constants of the type being matched. The compiler rejects a range with
+nothing in it, such as `'9'..='0'` or `5..5`:
 
 ```wip,run
 val LIMIT: i64 = 100
@@ -152,11 +162,13 @@ fn main() = {
 
 ## Constants
 
-A name that is a constant — this module's, one it imports, or one the
-prelude exports — is the value it stands for, as it is at a range's end,
-and not a new binding. It may be an integer, a character,
-a `bool` or a `str`, of the type being matched. A local of the same name
-hides the constant everywhere else, so a pattern that names it is refused:
+In a pattern, the name of a constant stands for the constant's value, as it
+does at a range's end. It does not introduce a new binding. This holds for
+the module's own constants, the constants it imports, and those the prelude
+exports. The constant can be an integer, a character, a `bool` or a `str`,
+of the type being matched. A local variable with the same name hides the
+constant everywhere else, so the compiler rejects a pattern that uses that
+name:
 
 ```wip,run
 val OP_CONSTANT: u8 = 0
@@ -176,12 +188,14 @@ fn main() = {
 
 ## Arrays and slices
 
-`[a, b]` matches exactly two elements, and `..` stands for any number
-between those a pattern names: `[first, ..]` is one or more, `[.., last]`
-the same from the end, `[]` none. `..rest` binds the
-elements between as a slice of where they lie. An element binds as a
-field does: a binding of a place refers to its element, and one of a
-value made where it is matched takes it.
+`[a, b]` matches exactly two elements. `..` stands for any number of
+elements between those the pattern names: `[first, ..]` matches one or more
+elements, `[.., last]` the same counted from the end, and `[]` matches none.
+`..rest` binds the elements in between as a slice of them where they lie.
+
+An element binds as a field does. When you match a place, the binding
+refers to its element. When you match a temporary (a value made where it is
+matched), the binding takes the element.
 
 ```wip,run
 fn sum(xs: &[i64]): i64 = match xs {
@@ -210,12 +224,12 @@ fn main() = {
 }
 ```
 
-A `match` on a slice covers every length: the lengths its arms name, and
-those longer than any of them. A `..rest` borrows, so the value must be a
-place — a variable, or what a reference refers to — rather than one made
-where it is matched. After `..`, a constant's name is a range, as a
-constant's name is its value anywhere in a pattern: `[..LIMIT]` is one
-element below `LIMIT`.
+A `match` on a slice must cover every length: each length its arms name,
+and every length longer than all of them. A `..rest` borrows, so the value
+matched must be a place (a variable, or what a reference refers to), not a
+temporary. After `..`, a constant's name forms a range, because a
+constant's name stands for its value anywhere in a pattern: `[..LIMIT]` is
+one element below `LIMIT`.
 
 ```wip,error=E0311
 fn first(xs: &[i64]): i64 = match xs {
@@ -224,10 +238,11 @@ fn first(xs: &[i64]): i64 = match xs {
 }
 ```
 
-A buffer, `own<[T]>`, is matched as the slice it is, wherever it is met:
-the value matched, or a field inside a variant or a struct. An array whose
-length is a parameter, `[T; N]`, may be any length, so it is matched as a
-slice is, and a `match` on one covers every length:
+A buffer, `own<[T]>`, is matched as the slice it holds, wherever the
+pattern meets it: as the value matched, or as a field inside a variant or a
+struct. An array whose length is a generic parameter, `[T; N]`, may have any
+length, so it is matched as a slice is, and a `match` on it must cover
+every length:
 
 ```wip,run
 enum Tree {
@@ -258,10 +273,10 @@ fn main() = {
 
 ## Guards
 
-`if` after a pattern is a guard: the arm matches where the pattern matches
-*and* the guard is true. An arm with a guard covers nothing
-on its own, since it may not match — a `match` whose only arm for a variant
-is guarded is still missing that variant:
+A guard is an `if` condition after a pattern. The arm matches only if the
+pattern matches *and* the guard is true. An arm with a guard covers nothing
+on its own, because it might not match. A `match` whose only arm for a
+variant has a guard is still missing that variant:
 
 ```wip,run
 fn size(n: i64): str = match n {
@@ -279,11 +294,11 @@ fn main() = {
 }
 ```
 
-A guard is a condition, so what an `is` test in it binds is seen by the
-rest of the guard and by the arm, as what an `if`'s condition binds is
-seen by its block. What a test binds into a place holds the place while
-the arm runs, and a value the guard owns is dropped where it fails,
-before the next arm is tried:
+A guard is a condition, so the names that an `is` test binds in it are
+visible in the rest of the guard and in the arm, as the names an `if`
+condition binds are visible in its block. A binding into a place holds the
+place while the arm runs. If the guard fails, a value the guard owns is
+dropped at that point, before the next arm is tried:
 
 ```wip,run
 enum Mark {
@@ -311,12 +326,13 @@ fn main() = {
 }
 ```
 
-## Every value is covered
+## Exhaustiveness: every value is covered
 
-A `match` must cover every value its scrutinee can have. Where one is left
-out, the compiler names it — `.Some(.None)`, `(.Green, .Green)` — rather
-than saying only that something is missing. An arm that matches nothing the
-arms before it leave is reported as unreachable:
+A `match` must be exhaustive: it must cover every value its scrutinee can
+have. If a value is left out, the compiler names it, such as `.Some(.None)`
+or `(.Green, .Green)`, instead of saying only that something is missing. The
+compiler reports an arm as unreachable if it can match nothing that the
+arms before it leave:
 
 ```wip,error=E0311
 enum Colour {
@@ -329,10 +345,11 @@ fn name(colour: Colour): str = match colour {
 }
 ```
 
-Numbers and characters are covered by interval: the arms of `size` above
-cover every `i64`, and `0..=127` with `128..=255` every `u8`, with no `_`.
-What is left out is named as a range, "`10..` is not covered", and an arm
-inside the ranges above it, `'a'..='f'` after `'a'..='z'`, is unreachable:
+For numbers and characters, the compiler checks coverage by interval. The
+arms of `size` above cover every `i64`, and `0..=127` with `128..=255`
+cover every `u8`, with no `_`. A missing value is named as a range ("`10..`
+is not covered"). An arm that lies inside the ranges of the arms above it,
+such as `'a'..='f'` after `'a'..='z'`, is unreachable:
 
 ```wip,error=E0311
 fn sign(n: i64): str = match n {
@@ -341,18 +358,20 @@ fn sign(n: i64): str = match n {
 }
 ```
 
-The check is one question asked twice: is this pattern useful against the
-ones before it. It is Maranget's algorithm, which is what `rustc` and OCaml
+Both checks, for missing values and for unreachable arms, come down to one
+question: whether a pattern is useful, given the patterns before it. The
+compiler answers it with Maranget's algorithm, which `rustc` and OCaml also
 use.
 
 ## `val`, and `val … else`
 
-A `val` takes a value apart where the pattern always matches — a struct, a
-tuple, a name. A struct and a tuple are both taken apart in parentheses,
-which the type being matched tells apart: a tuple by position, a struct by
-its fields' names, so reordering its fields changes nothing a pattern binds.
-The struct's name is not written, since there is nothing to test — a struct
-has one shape:
+A `val` can take a value apart if the pattern always matches, as a struct
+pattern, a tuple pattern or a name does. You take apart both structs and
+tuples with parentheses, and the type being matched decides which is meant.
+A tuple pattern binds by position. A struct pattern binds by field name, so
+reordering a struct's fields changes nothing that a pattern binds. You do
+not write the struct's name, since there is nothing to test: a struct has
+only one shape.
 
 ```wip,run
 struct Point {
@@ -373,8 +392,9 @@ fn main() = {
 }
 ```
 
-`self` is a place, and is taken apart as any is; written with its name, a
-struct's pattern is refused, with the fix that drops the name:
+`self` is a place, and you take it apart like any other place. The compiler
+rejects a struct pattern written with the struct's name, and its fix
+removes the name:
 
 ```wip,run
 struct Size {
@@ -404,8 +424,8 @@ fn main() = {
 }
 ```
 
-Where the pattern can fail, the binding says after `else` where to go
-instead, and that must leave — `return`, `break`, `continue`, or a panic:
+If the pattern can fail, write `else` after it, followed by what to do
+instead. That code must exit with `return`, `break`, `continue` or a panic:
 
 ```wip,run
 fn firstBig(values: &[i64]): i64 = {
@@ -432,11 +452,11 @@ fn main() = {
 }
 ```
 
-After `else` comes a block, or one jump or expression, as after an `if`'s
-`then`; either way it must leave, and an expression that can go on — a call
-that returns — is refused. `wip fmt` writes the one jump or expression on
-the guard's line where it fits there, and braces where it does not, or
-where there is more than one statement:
+After `else` comes either a block or a single jump or expression, as after
+an `if`'s `then`. Either way, it must exit. The compiler rejects an
+expression that can continue, such as a call that returns. `wip fmt` writes
+a single jump or expression on the `val`'s line if it fits there. It uses
+braces if it does not fit, or if there is more than one statement:
 
 ```wip,run
 fn firstWord(text: str): str = {
@@ -461,12 +481,18 @@ fn main() = {
 
 ## `var`
 
-`var` takes a value apart into variables of their own: each name holds its
-part, as `var x = …` holds its value, and can be written without writing
-anything else. A value made where it is bound gives its
-parts up, a place copies plain data out and keeps its own, and a part that
-owns memory, which is never copied, is given up by the place, as `var x =
-place` gives it. `else` works as it does for `val`:
+`var` takes a value apart into independent variables. Each name holds its
+part, as `var x = …` holds its value, and you can assign to it without
+changing anything else. How each part gets there depends on where it comes
+from:
+
+- A temporary moves its parts into the variables.
+- From a place, plain data (a value that owns no memory) is copied out, and
+  the place keeps its own copy.
+- A part that owns memory is never copied, so the place gives it up, as it
+  does for `var x = place`.
+
+`else` works as it does for `val`:
 
 ```wip,run
 struct Point {
@@ -493,10 +519,10 @@ fn main() = {
 }
 ```
 
-Every name of the pattern is a variable; where only some are written, the
-others are variables that never change. A part that owns memory is never
-copied, so the variables take it, and the place gives it up as `var x =
-place` does:
+Every name in the pattern is a variable. If you assign to only some of
+them, the others are variables that never change. A part that owns memory
+is never copied, so the variable takes it, and the place gives it up, as it
+does for `var x = place`:
 
 ```wip,run
 fn main() = {
@@ -517,12 +543,12 @@ fn main() = {
 
 ## What a binding is
 
-A binding from a pattern is the place it matched, not a copy: writing
-through it writes into the value that was matched.
-A `var`'s are the exception, above: they are variables of their own.
-An owned closure that names one of plain data keeps a copy of it
-([page 3](03-functions.md#functions-as-values)).
-That is what `match` and `for` bindings are for:
+A binding from a pattern is the place it matched, not a copy. Assigning
+through it writes into the value that was matched. The bindings of a `var`
+pattern, described above, are the exception: they are independent
+variables. An owned closure that names a binding of plain data stores a
+copy of it ([page 3](03-functions.md#functions-as-values)). Writing through
+a binding is what `match` and `for` bindings are for:
 
 ```wip,run
 enum Counter {
@@ -540,10 +566,12 @@ fn main() = {
 }
 ```
 
-A binding is written where what it matched can be. One matched through
-an element, `items[at]`, writes through the element's writing half, as
-`items[at].note = …` would, and then refers into the container to write,
-so the container is not changed while the binding may still be:
+You can assign through a binding wherever you could assign to what it
+matched. A binding matched through an element, as in `items[at]`, writes
+through the element's writing half (the part of a `lend fn` accessor that
+lends the element for writing), as `items[at].note = …` would. It then
+refers into the container for writing, so the container cannot change while
+the binding still might:
 
 ```wip,run
 struct Note {
@@ -566,10 +594,11 @@ fn main() = {
 }
 ```
 
-A binding of plain data that is only read — never assigned through,
-borrowed as `&var` or lent — is a copy instead, so the place it came from
-may change while the binding is in scope. A binding that is
-written through holds its place until its arm or block ends:
+A binding of plain data that is only read is a copy instead. "Only read"
+means it is never assigned through, borrowed as `&var`, or passed by
+reference. Because it is a copy, the place it came from can change while
+the binding is in scope. A binding that is written through holds its place
+until its arm or block ends:
 
 ```wip,run
 struct Game {
@@ -587,11 +616,18 @@ fn main() = {
 }
 ```
 
-So does a binding borrowed where the borrow may be kept — in a view, or by
-a call whose answer borrows — since the borrow points into the place after
-the arm, and one another binding refers into while that one is a place:
-in `.Some(n) => match n.inner { .Some(p) => &p.chosen … }`, `n` is. One
-lent to a call that answers nothing that borrows is still a copy:
+A binding also holds its place until its arm or block ends in two more
+cases:
+
+- It is borrowed where the borrow may be stored: in a view (a value that
+  borrows), or by a call whose return value borrows. The borrow then points
+  into the place after the arm.
+- Another binding refers into it while that other binding is a place. In
+  `.Some(n) => match n.inner { .Some(p) => &p.chosen … }`, `n` is such a
+  binding.
+
+A binding passed by reference to a call whose return value borrows nothing
+is still a copy:
 
 ```wip,run
 enum Shape {
@@ -616,11 +652,11 @@ fn main() = {
 }
 ```
 
-A `val … else` goes further: a binding whose type is plain data takes a
-copy, so the place it came from is free for the rest of the block.
-A payload that owns memory is still bound as the place it
-is, and writing through a copied binding is refused, since it would change
-the copy:
+A `val … else` goes further. A binding whose type is plain data takes a
+copy, so the place it came from is free for the rest of the block. A
+payload that owns memory is still bound as the place itself. The compiler
+rejects writing through a copied binding, since that would change only the
+copy:
 
 ```wip,run
 struct Board {
@@ -640,12 +676,12 @@ fn main() = {
 }
 ```
 
-A binding that owns memory, or holds a view, cannot be copied for free, so
-it stays the place; where it is only read, it holds the place to its last
-use, as a `str` holds its bytes, and not to the end of its arm or block.
-After its last use, the place may be assigned, moved or lent as `&var` —
-the shape of a step that reads a value out of its own state, decides, and
-changes the state:
+A binding that owns memory, or holds a view, cannot be copied cheaply, so it
+remains the place. If it is only read, it holds the place until its last
+use, as a `str` holds its bytes, not until the end of its arm or block.
+After its last use, you can assign to the place, move it, or pass it as
+`&var`. This fits a common shape of code: a step that reads a value out of
+its own state, makes a decision, and then changes the state:
 
 ```wip,run
 struct Talk {
@@ -674,8 +710,8 @@ fn main() = {
 }
 ```
 
-A use of the binding after the place changed is refused where it is,
-since it would read what is no longer there:
+The compiler rejects a use of the binding after the place has changed, and
+points at that use, since it would read what is no longer there:
 
 ```wip,error=E0436
 fn main() = {
@@ -689,10 +725,11 @@ fn main() = {
 
 ### Two things matched together
 
-A tuple written as a `match`'s scrutinee is not built: each element is
-matched where it is, as a `match` on it alone would match it. So two
-references are matched through what they refer to, a local is matched in
-place, and nothing is copied or given up but what `move` takes:
+When you write a tuple as a `match`'s scrutinee, the compiler does not
+build the tuple. It matches each element where it is, as a `match` on that
+element alone would. So two references are matched through what they refer
+to, a local variable is matched in place, and nothing is copied or moved
+except what `move` takes:
 
 ```wip,run
 enum Shape {
@@ -713,17 +750,18 @@ fn main() = {
 }
 ```
 
-The arms are tuple patterns, `(p, q)`, or `_`; a name for the whole —
-`pair => …` — has no tuple to bind, and is refused. A tuple held in a
-variable is a value, and is matched as one.
+The arms must be tuple patterns, `(p, q)`, or `_`. The compiler rejects a
+name for the whole scrutinee, such as `pair => …`, because there is no
+tuple to bind. A tuple held in a variable is an ordinary value, and is
+matched as one.
 
 ### Through a reference
 
-A pattern that tests a value — a variant, a number, a range, text, a
-slice, a tuple or a struct taken apart — tests what a reference refers to
-wherever it meets one, at any depth, as a `match` on the reference itself
-would. A lookup answers an `Option<&T>`, and is matched as the value it
-lends:
+A pattern that tests a value (a variant, a number, a range, text, a slice,
+or a tuple or struct taken apart) looks through every reference it meets,
+at any depth, and tests what the reference refers to, as a `match` on the
+reference itself would. A lookup returns an `Option<&T>`, and you match it
+as the value it refers to:
 
 ```wip,run
 enum Token {
@@ -744,21 +782,24 @@ fn main() = {
 }
 ```
 
-The `match` covers every case of what the reference refers to, so it
-needs no `_`. A name at the reference binds the reference itself:
-`.Some(token)` gives `token: &Token`. A name below it aliases what it
-names there, to read: it cannot be written, `match move` takes nothing
-from behind a reference, and it borrows what the reference borrows, so it
-is not used after that changes.
+The `match` covers every case of what the reference refers to, so it needs
+no `_`. A name in the position of the reference binds the reference itself:
+`.Some(token)` gives `token: &Token`. A name below the reference is an
+alias of what it names there, for reading only:
+
+- You cannot assign through it.
+- `match move` takes nothing from behind a reference.
+- It borrows what the reference borrows, so you cannot use it after that
+  changes.
 
 ### Through a box
 
-A pattern that tests a value tests what a box holds the same way, at any
-depth: a tree whose children are boxed is taken apart by one pattern.
-What a box holds belongs to the value that owns the box, so a name below
-it is bound as a field's would be — an alias of the place where the value
-is one, and taken by `match move`, which drops what the arm leaves and
-frees the box:
+A pattern that tests a value looks through a box (`own<T>`) in the same
+way, at any depth, so a single pattern can take apart a tree whose children
+are boxed. What a box holds belongs to the value that owns the box, so a
+name below the box binds as a field's name would. If the value matched is a
+place, the name is an alias into it. Under `match move`, the name takes its
+part, and the `match` drops what the arm leaves and frees the box:
 
 ```wip,run
 enum Tree {
@@ -788,17 +829,17 @@ fn main() = {
 ```
 
 As with a reference, the `match` covers every case of what the box holds,
-and a name at the box binds the box itself: `.Node(left, ..)` gives
-`left: own<Tree>`.
+and a name in the position of the box binds the box itself:
+`.Node(left, ..)` gives `left: own<Tree>`.
 
 ## `var` before a name
 
-`var` before a name in any pattern — an arm's, an `is`'s, a `val`'s, a
-`for`'s — makes that name a variable of its own, which holds its part as
-`var name = part` would and can be written without writing anything else.
-The pattern's other names are what they would be without it. A value
-matched there gives the variable its part, and a place copies plain data
-out and keeps its own:
+Writing `var` before a name in any pattern (a `match` arm, an `is` test, a
+`val` or a `for` loop) makes that name an independent variable. It holds its
+part as `var name = part` would, and you can assign to it without changing
+anything else. The pattern's other names are what they would be without
+it. A temporary moves its part into the variable. From a place, plain data
+is copied out, and the place keeps its own:
 
 ```wip,run
 struct Point {
@@ -840,11 +881,12 @@ fn main() = {
 }
 ```
 
-A part that owns memory is never copied, so the variable takes it, and
-the place it was in is given up, as `var x = place` gives it. Matching
-through a reference nothing can be given up, and the arm is refused; it
-binds the part to read and clones what it changes. Nor can a guard follow
-such an arm: a guard that failed would leave the value half taken.
+A part that owns memory is never copied, so the variable takes it, and the
+place it was in gives it up, as it does for `var x = place`. Through a
+reference, nothing can be given up, so the compiler rejects such an arm;
+bind the part for reading instead, and clone what you need to change. Such
+an arm also cannot have a guard, because a guard that failed would leave
+the value half taken.
 
 ```wip,error=E0404
 enum Shape {
@@ -862,8 +904,8 @@ fn main() = {
 }
 ```
 
-In a `var` pattern every name is a variable already, and `var` before one
-is refused, with the fix that takes it out:
+In a `var` pattern, every name is already a variable, so the compiler
+rejects `var` before a name, and its fix removes it:
 
 ```wip,error=E0136
 fn main() = {
@@ -874,8 +916,8 @@ fn main() = {
 
 ## Patterns that must always match
 
-A `val` without `else` and a `for` binding take every value apart, so their
-patterns may not test:
+A `val` without `else` and the binding of a `for` loop take apart every
+value they receive, so their patterns cannot test anything:
 
 ```wip,error=E0123
 fn main() = {

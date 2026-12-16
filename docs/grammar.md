@@ -1,22 +1,31 @@
-# Wip — Grammar
+# Wip grammar
 
-This file is the syntax specification. The parser and this file must agree.
-What the constructs *mean* is [the language reference](language/README.md);
-this file is their shape. Any construct the parser accepts that is not
-described here is a bug in one of the two — fix whichever is wrong, never
-leave them disagreeing. Every new construct gets a production here and an
-example program in `tests/cases/` before any parser code is written.
+This document specifies the syntax of Wip: the exact form of every
+construct the parser accepts. The parser and this document must agree.
+For what each construct *means*, see
+[the language reference](language/README.md); this document describes
+only its shape. If the parser accepts a construct that is not described
+here, one of the two has a bug. Fix whichever is wrong; never leave them
+disagreeing. Every new construct gets a production here, and an example
+program in `tests/cases/`, before any parser code is written.
 
-Notation: `"x"` is a literal token, `UPPER` is a token class from §1, `?` is
-optional, `*` is zero or more, `+` is one or more, `|` separates
-alternatives, `( )` groups, `(* … *)` is a comment.
+The productions use the following notation:
+
+- `"x"` is a literal token.
+- `UPPER` is a token class, defined in §1.
+- `?` marks an optional item.
+- `*` means zero or more repetitions, and `+` means one or more.
+- `|` separates alternatives.
+- `( )` groups items.
+- `(* … *)` is a comment.
 
 ---
 
 ## 1. Lexical grammar
 
-Source files are UTF-8. Non-ASCII characters may appear only inside string
-literals and comments.
+Source files are encoded in UTF-8. Non-ASCII characters may appear only
+inside string literals, text blocks, character literals and comments. A
+byte literal is the exception: it holds one ASCII character.
 
 ```ebnf
 whitespace  = " " | "\t" | "\n" | "\r" ;
@@ -66,49 +75,62 @@ line        = ( blockChar | escape )* ;
 blockChar   = (* any character except "\" and newline, and '"""' *) ;
 ```
 
-Rules the EBNF does not express:
+The EBNF does not express the following rules:
 
-- **A `.` that starts a line continues the expression above it**, as it
-  would on one line: a method, a field, a `?` after one. Where nothing is
-  finished above — first in a block, after `=>`, `=`, `return`, `then`,
-  `else`, an operator, an open bracket, or a statement that is no
-  expression, such as a loop — it begins a variant. Directly among a
-  `match`'s or a `when`'s arms, a line that reads as a pattern before `=>`,
-  or one that goes on in `|`, is the next arm. A variant meant under an
-  expression is a member of what it answers, refused (E0126) with the fix
-  that writes the variant's type where it is expected.
+- **A `.` at the start of a line continues the expression above it**, as
+  it would if both were on one line. The `.` can begin a method call, a
+  field access, or a `?` after either. If nothing above it is complete,
+  the `.` begins a variant instead. This is the case when the `.` is the
+  first token in a block, or when it follows `=>`, `=`, `return`, `then`,
+  `else`, an operator, an open bracket, or a statement that is not an
+  expression, such as a loop. Directly among the arms of a `match` or a
+  `when`, a line that reads as a pattern followed by `=>`, or that
+  continues with `|`, is the next arm. A variant written on the line below
+  a complete expression is therefore read as a member of that expression's
+  value. If the variant's enum is the type expected there, the compiler
+  rejects it (E0126), with a fix that writes the enum's name before the
+  variant.
 
-- **Longest match**, with one exception: there is no `>>` or `<<` token.
-  `>>` always lexes as two `>`, so `own<own<i64>>` needs no special case. In
-  an expression, two `<` or `>` with nothing between them are a shift.
-- **`_` separates digits**: one `_`, between two digits.
-  `1__000` and `1_` are errors (E0010). A base prefix needs digits its base
-  allows: `0x`, `0b102` and `0o9` are errors (E0011).
-- **`~` is not an operator** (E0009), with a fix to `!`.
-- **No leading zeros.** `007` is an error (E0005).
-- **A number may not be followed directly by an identifier character.**
+- **Tokens follow the longest-match rule, with one exception: there is no
+  `>>` or `<<` token.** `>>` always lexes as two `>` tokens, so
+  `own<own<i64>>` needs no special case. In an expression, two `<` or two
+  `>` tokens with nothing between them form a shift.
+- **`_` separates digits.** A single `_` may stand between two digits.
+  `1__000` and `1_` are errors (E0010). A base prefix must be followed by
+  digits that its base allows: `0x`, `0b102` and `0o9` are errors (E0011).
+- **`~` is not an operator** (E0009). The error comes with a fix that
+  replaces it with `!`.
+- **Leading zeros are not allowed.** `007` is an error (E0005).
+- **A number must not be followed directly by an identifier character.**
   `12abc` and `3e` are errors (E0007).
 - **`1.` is an error** (E0004) unless the `.` is followed by an identifier.
-- **Strings cannot span lines** (E0002); a text block can.
-  The closing `"""`'s indentation is taken off each line, and a line
-  indented less is an error (E0013), as are text after the opening `"""`,
-  a `"""` inside, and a `\` ending a line. Space at the end of a line is
-  not part of the text; an escape keeps it. The line breaks after the
-  opening and before the closing are not part of the text either.
-- **A character literal holds one character**: `''` and
-  `'ab'` are errors (E0008), the second with a fix to `"ab"`, and so is a
-  `'` that is not closed on its line. `\u{…}` names a Unicode scalar value:
-  past `10FFFF` or a surrogate is an error (E0003).
-- **A byte literal holds one ASCII character**: `b'é'`
-  and `b'\u{80}'` are errors (E0012), and `b''` and `b'ab'` are as a
-  character's are (E0008). `b` directly before `'` begins one; a name is
-  never followed by a `'`.
-- **Integer range** is checked by the type checker, which knows whether the
-  literal is an `i64` or an `i32`.
-- There are no block comments. A `///` comment is a comment like any
-  other, which `wip doc` and the language server read as documentation.
-- Each token records whether it is the **first on its line**. §1.1 says when
-  that matters.
+- **A string literal cannot span lines** (E0002); a text block can. In a
+  text block, the indentation of the closing `"""` is removed from every
+  line. The following are errors (E0013):
+  - a line indented less than the closing `"""`;
+  - text after the opening `"""`;
+  - a `"""` inside the block;
+  - a `\` at the end of a line.
+
+  Trailing space on a line is not part of the text, unless an escape
+  preserves it. The line break after the opening `"""` and the one before
+  the closing `"""` are not part of the text either.
+- **A character literal holds exactly one character.** `''` and `'ab'`
+  are errors (E0008), and the second comes with a fix to `"ab"`. A `'`
+  that is not closed on its line is also E0008. `\u{…}` names a Unicode
+  scalar value; a value above `10FFFF`, or a surrogate, is an error
+  (E0003).
+- **A byte literal holds exactly one ASCII character.** `b'é'` and
+  `b'\u{80}'` are errors (E0012). `b''` and `b'ab'` are errors for the same
+  reason as in a character literal (E0008). A `b` directly before `'`
+  begins a byte literal; an identifier is never followed by `'`.
+- **The range of an integer literal** is checked by the type checker,
+  which knows whether the literal is an `i64` or an `i32`.
+- There are no block comments. To the parser, a `///` comment is an
+  ordinary comment; `wip doc` and the language server read it as
+  documentation.
+- Each token records whether it is the **first on its line**. §1.1
+  describes when that matters.
 
 ### Keywords
 
@@ -118,27 +140,36 @@ fn  for  if  import  in  interface  is  lend  match  move  null  own  pub
 return  self  static  struct  then  true  type  val  var  when  while  yield
 ```
 
-A keyword is a name in one place: a field's, where only a field's name
-can stand — declared, after `.`, and before the `:` of a literal's value
-or a pattern's binder (`fieldName` below) — so a format's or a C
-header's `type` or `when` is a field's name as it is written there.
+A keyword can be used as a name in one position only: as a field's name,
+where nothing but a field's name can stand. That is in a field's
+declaration, after `.`, and before the `:` of a literal's value or of a
+pattern's binder (`fieldName` below). This lets a field keep the name a
+file format or a C header gives it, such as `type` or `when`.
 
-`let` and `impl` are **reserved**: neither is part of the language, and
-the parser reports each with a fix — `let` to `val` and
-`impl` to `extend`. `yield` where a value is expected is
-reported with a fix to `lend`; as a statement it hands a
-value to a list being built or to whoever asks a generator. `extend` is
-not a keyword: it is a word only where an item begins, so a program may
-still name something `extend`.
+`let` and `impl` are **reserved**. Neither is part of the language, and
+the parser reports each with a fix: `let` to `val`, and `impl` to
+`extend`.
+
+`yield` where a value is expected is reported with a fix to `lend`. As a
+statement, `yield` passes a value to a list being built, or to the code
+that asks a generator for its next value.
+
+`extend` is not a keyword. The parser treats it as a word only where an
+item begins, so a program can still name something `extend`.
 
 The built-in type names are **not** keywords: `i8` `i16` `i32` `i64` `i128`
 `isize` `u8` `u16` `u32` `u64` `u128` `usize` `f32` `f64` `bool` `str`
-`cstring` `void` `never`, and C's own names `c_char` `c_schar` `c_uchar`
-`c_short` `c_ushort` `c_int` `c_uint` `c_long` `c_ulong` `c_longlong`
-`c_ulonglong` `c_float` `c_double` `size_t` `ssize_t` `intptr_t`
-`uintptr_t`, which stand for the types C uses on the target. They are
-identifiers that name built-in types; declaring a type with one of those
-names is an error.
+`cstring` `void` `never`. Neither are C's own type names, `c_char`
+`c_schar` `c_uchar` `c_short` `c_ushort` `c_int` `c_uint` `c_long`
+`c_ulong` `c_longlong` `c_ulonglong` `c_float` `c_double` `size_t`
+`ssize_t` `intptr_t` `uintptr_t`, which stand for the types C uses on the
+target. All of these are identifiers that name built-in types. Declaring
+a type with one of these names is an error.
+
+`ptr` is not a keyword either. It is an identifier that names C's pointer
+type, `ptr<T>`, and the parser reads it specially only in a type, before
+`<` (see `type` below). Like the names above, it cannot name a declared
+type or a type parameter, but a value may still be called `ptr`.
 
 ### Punctuation
 
@@ -149,53 +180,55 @@ names is an error.
 +%  -%  *%
 ```
 
-`->` is lexed only so the parser can report it with a fix to `:`, and `~`
-only to report it with a fix to `!` (E0009). There is no `<<` or `>>`
-token (§1), and so no `<<=` or `>>=` token: they are `<` and `<=`, or `>`
-and `>=`, with nothing between them. `+%=`, `-%=` and `*%=` are likewise
-`+%`, `-%` or `*%` and `=`, and `!is` is `!` and `is`.
+`->` is lexed only so that the parser can report it with a fix to `:`.
+Likewise, `~` is lexed only so that it can be reported with a fix to `!`
+(E0009). There is no `<<` or `>>` token (§1), and therefore no `<<=` or
+`>>=` token. Each is `<` followed by `<=`, or `>` followed by `>=`, with
+nothing between them. In the same way, `+%=`, `-%=` and `*%=` are `+%`,
+`-%` or `*%` followed by `=`, and `!is` is `!` followed by `is`.
 
 ### 1.1 Line breaks
 
-Semicolons and commas are optional at the end of a line. A
-line break takes their place where the grammar below writes `sep` or `lsep`:
+Semicolons and commas are optional at the end of a line. Where the
+grammar below writes `sep` or `lsep`, a line break can take their place:
 
 ```ebnf
 sep         = ( ";" | NL )+ ;            (* between statements *)
 lsep        = NL* "," NL* | NL+ ;        (* between the items of a brace list *)
 ```
 
-`NL` is not a token. It is the line break before a token that is the first
-on its line, in a place where line breaks are **significant**:
+`NL` is not a token. It stands for the line break before a token that is
+the first on its line, in a position where line breaks are
+**significant**:
 
-- **Line breaks are whitespace** inside `( )` and `[ ]`, and in the
-  condition of `if`, `while` and `match`, and in the head of `for`, up to
-  the `{` that begins its body.
+- **Line breaks are whitespace** inside `( )` and `[ ]`, in the condition
+  of `if`, `while` and `match`, and in the head of `for`, up to the `{`
+  that begins its body.
 - **Line breaks are significant** at the top level and directly inside
   `{ }`: in blocks, match arms, struct and enum declarations, extern
-  blocks and the list in braces after a call. The innermost bracket decides, so a block inside an
-  argument list is significant again.
+  blocks, and the list in braces after a call. The innermost bracket
+  decides, so line breaks in a block inside an argument list are
+  significant again.
 
-Where line breaks are significant:
+Where line breaks are significant, they have three effects:
 
-1. **They separate things.** Statements, match arms, fields, variants,
-   extern declarations and the elements of a list in braces after a call
-   are separated by a line break. Two of them on one
-   line need a `;` (statements) or `,` (everything else) between them
-   (E0112).
-2. **They end a complete expression.** An expression does not continue
-   across a line break once it is complete. A binary operator, `(` or `[` at
-   the start of a line begins something new; it does not continue the line
-   above. An incomplete expression — a line ending in an operator, `=`,
-   `=>`, `then`, `do`, `,` or an open bracket — continues onto the next line. A
-   line that ends in `.` is an error (E0113), with a fix that moves the `.`
-   to the start of the next line.
+1. **They separate items.** A line break separates statements, match
+   arms, fields, variants, extern declarations, and the elements of a
+   list in braces after a call. Two of these on one line need a `;` (for
+   statements) or a `,` (for everything else) between them (E0112).
+2. **They end a complete expression.** Once an expression is complete, it
+   does not continue across a line break. A binary operator, `(` or `[` at
+   the start of a line begins something new; it does not continue the
+   line above. An incomplete expression continues onto the next line: a
+   line that ends in an operator, `=`, `=>`, `then`, `do`, `,` or an open
+   bracket. A line that ends in `.` is an error (E0113), with a fix that
+   moves the `.` to the start of the next line.
 3. **Three tokens continue the line above:** `else`, the `|` before a
-   pattern's next alternative, and `.`, as above.
+   pattern's next alternative, and `.`, as described in §1.
 
-**A long expression wraps after an operator that ends its line, at a `.`
-that starts the next, or inside parentheses**, where line breaks are
-whitespace:
+**A long expression can wrap after an operator at the end of a line, at a
+`.` at the start of the next line, or inside parentheses**, where line
+breaks are whitespace:
 
 ```wip
 val best = some
@@ -211,23 +244,25 @@ val also = (price
     - discount)
 ```
 
-Outside brackets, an operator goes at the end of the line it continues
-from, and a `.` at the start of the next one, never the other way round.
+Outside brackets, an operator goes at the end of the line it continues,
+and a `.` goes at the start of the next line, never the other way round.
 
-A line that starts with a binary operator other than `-` and `&`, and
-other than a `|` between alternatives, is an error (E0113), with a fix
-that joins it to the line above; so is a line that ends in `.`, with a fix
-that moves the `.` to the start of the next. A line starting
-with `-` is a new expression, so `total = price` followed by `- discount` on
-the next line is two statements. The second negates a value and drops it,
-which is never what was meant, and the type checker refuses it with the
-same error and fix (E0113), as it refuses any statement that begins with a
-`-` and whose value is not used. A `-` that begins a block's last line,
-whose value the block answers, is a negation and stays one.
+A line that starts with a binary operator is an error (E0113), with a fix
+that joins it to the line above. The exceptions are `-`, `&`, and a `|`
+between pattern alternatives. A line that ends in `.` is also E0113, with
+a fix that moves the `.` to the start of the next line.
 
-Line breaks right after `{` and right before `}` are always allowed. A
-leading `,` in a brace list is not. Items at the top level need no
-separator: each begins with a keyword.
+A line that starts with `-` begins a new expression. So `total = price`
+followed by `- discount` on the next line is two statements. The second
+negates a value and discards it, which is never what was meant. The type
+checker rejects it with the same error and fix (E0113), as it rejects any
+statement that begins with `-` and whose value is unused. A `-` that
+begins the last line of a block, whose value the block produces, is a
+negation and remains one.
+
+Line breaks directly after `{` and directly before `}` are always
+allowed. A leading `,` in a brace list is not. Items at the top level
+need no separator, because each begins with a keyword.
 
 ---
 
@@ -240,7 +275,7 @@ packageFile = annotation* "package" IDENT ;
                                             and its name *)
 item        = annotation* ( importDecl
             | visibility? ( structDecl | enumDecl | fnDecl | interfaceDecl | valDecl
-                          | typeDecl )
+                          | typeDecl | externUnion )
             | extendBlock
             | externBlock
             | assertExpr ) ;   (* annotations come first; an
@@ -264,7 +299,7 @@ valDecl     = "val" IDENT ( ":" type )? "=" expr ;
                                            running code while the program is
                                            compiled *)
 annotation  = "@" IDENT ( "(" ( annArg ( "," annArg )* ","? )? ")" )? ;
-annArg      = ( IDENT "=" )? ( INT | STR | "true" | "false" | IDENT ) ;
+annArg      = ( IDENT "=" )? ( INT | STRING | "true" | "false" | IDENT ) ;
                                         (* a name is what `@derive(Eq, Hash)`
                                            takes *)
                                         (* the set of names is closed and the
@@ -419,14 +454,16 @@ param       = "implicit"? ( IDENT | "_" ) ":" type ( "=" expr )? ;
                                              its name; a word only here
                                              and before `val`/`var` *)
 
-(* `extern union Name { … }`: C's union. `union` is a word
-   only here; elsewhere it is an ordinary identifier. *)
-externUnion = "extern" "union" IDENT "{" lsep? ( field ( lsep field )* lsep? )? "}" ;
+(* `extern union Name { … }` at the top level, or `union Name { … }` in
+   an extern block: C's union. `union` is a word only here; elsewhere it
+   is an ordinary identifier. *)
+externUnion = "extern" unionDecl ;
+unionDecl   = "union" IDENT "{" lsep? ( field ( lsep field )* lsep? )? "}" ;
 
 externBlock = "extern" STRING "{" sep? ( externItem ( sep externItem )* sep? )? "}" ;
                                           (* the STRING must be "C" *)
 externItem  = annotation* visibility? ( externFn | externType | externVar
-                                 | structDecl ) ;
+                                 | structDecl | unionDecl ) ;
                                           (* `@symbol("name")`: what C calls
                                              it; a `struct` or
                                              `union` in a block is C's and
@@ -750,30 +787,37 @@ arg         = ( fieldName ":" )? expr ; (* a named argument; positional ones com
 ```
 
 **The value of a block** is the value of its last statement, if that
-statement is an expression; otherwise it is nothing, `void`, which is
-written `{}`. A `;` after the last expression changes nothing: semicolons
-are separators, never meaningful.
+statement is an expression. Otherwise the block's value is nothing
+(`void`), which is written `{}`. A `;` after the last expression changes
+nothing, because semicolons are separators and never carry meaning.
 
-`primary` alternatives that start with `IDENT` are distinguished by the next
-token: `::` → `pathExpr`, anything else → `IDENT`. `IDENT {` is not a
-struct: it is refused as the way one used to be written (E0133), with a fix
-that writes the call. A `{` where an expression is expected begins a block.
-A `.` where an expression or a pattern is expected begins a variant of the
-expected enum; it is never field access, which only follows a primary —
-on its line, or on the line above where the `.` starts a line (§1.1).
+The `primary` alternatives that start with `IDENT` are distinguished by
+the next token: `::` selects `pathExpr`, and any other token selects
+`IDENT`. `IDENT {`, with the `{` on the name's line and outside a
+condition, is a call whose only argument is a list in braces:
+`row { a }`. If the first element in the braces begins with `name:` or
+is `..base`, it is instead the old way of writing a struct. The parser
+rejects that (E0133), with a fix that writes the call instead.
+
+A `{` where an expression is expected begins a block. A `.` where an
+expression or a pattern is expected begins a variant of the expected
+enum. It is never a field access, which only follows a primary: on the
+same line, or on the line above when the `.` starts a line (§1.1).
+
 Apart from R7 and R8, no production needs more than one token of
-lookahead; §1.1 needs one token of line information.
+lookahead. §1.1 needs one token of line information.
 
 ---
 
 ## 3. Operator precedence
 
-From tightest to loosest. All binary operators are left-associative except
-`=`.
+The table lists the operators from the tightest binding to the loosest.
+Binary operators are left-associative, except `=`, which is
+right-associative, and the range operators, which do not associate.
 
 | Level | Operators | Associativity |
 |---|---|---|
-| 1 | postfix `.f`  `f(…)`  `a[i]` | left |
+| 1 | postfix `.f`  `.0`  `f(…)`  `a[i]`  `?` | left |
 | 2 | prefix `-`  `!`  `&`  `move`  `own` | right (prefix) |
 | 3 | `as`  `as%` | left |
 | 4 | `*`  `/`  `%`  `*%` | left |
@@ -789,8 +833,10 @@ From tightest to loosest. All binary operators are left-associative except
 | 14 | `..`  `..=` | none |
 | 15 | `=` | right |
 
-`if`, `match` and blocks are primaries, so `if a { 1 } else { 2 } + 3` adds
-3 to the result of the `if`.
+`if`, `match` and blocks are primary expressions, so
+`if a { 1 } else { 2 } + 3` adds 3 to the result of the `if`.
+
+Some consequences of the table:
 
 - `own f(x)` is `own (f(x))`.
 - `own Point(x: 1).x` is `own (Point(x: 1).x)`.
@@ -798,148 +844,179 @@ From tightest to loosest. All binary operators are left-associative except
   (p.next)`.
 - `-x as i64` is `(-x) as i64`; `a * b as f64` is `a * (b as f64)`.
 - `x & MASK == 0` is `(x & MASK) == 0`, unlike in C.
-- `0..n + 1` is `0..(n + 1)`; `(0..4).any(f)` walks the range, where
-  `0..4.any(f)` would be `0..(4.any(f))`.
+- `0..n + 1` is `0..(n + 1)`. `(0..4).any(f)` iterates over the range,
+  whereas `0..4.any(f)` would be `0..(4.any(f))`.
 
 ---
 
 ## 4. Resolved ambiguities
 
-### R1 — A condition's `{` begins its block
+### R1. A condition's `{` begins its block
 
-A struct is built with a call, so a `{` after a `cond` —
-the condition of `if` and `while`, what a `for` walks or its bounds, and
-the scrutinee of `match` — always begins the block. A block begins
-with `IDENT :` only where a labelled loop does, so `IDENT {` followed by
-`IDENT :` and then `while` or `for` there is the block of a labelled loop,
-and followed by `IDENT :` and anything else is refused as a struct written
-with braces (E0133).
+A struct is built with a call, never with braces. So a `{` after a
+`cond` always begins the block. A `cond` is the condition of `if` or
+`while`, the expression a `for` iterates over or its bounds, or the
+scrutinee of a `match`.
 
-The same `{` after a call, or after a name, is not the list in braces it
-would be elsewhere: the call is put in parentheses there, `if (row { a
-}).isEmpty() {`, and inside a condition's parentheses, brackets or a
-call's arguments the braces are taken as anywhere, `if isEmpty(row { a
-}) {`. Braces that begin the block and are followed on their line by `.`,
-`if row { a }.isEmpty() {`, are refused (E0511), with a fix that puts the
+A block begins with `IDENT :` only when it begins with a labelled loop.
+So in a condition, if `IDENT {` is followed by `IDENT :` and then `while`
+or `for`, the `{` begins a block whose first statement is a labelled loop.
+If `IDENT :` is followed by anything else, the parser rejects the code as
+a struct written with braces (E0133).
+
+For the same reason, a `{` after a call or after a name in a condition is
+not the list in braces it would be elsewhere. To pass such a list, put
+the call in parentheses: `if (row { a }).isEmpty() {`. Inside
+parentheses, brackets or a call's arguments within the condition, braces
+are read as they are anywhere else: `if isEmpty(row { a }) {`. Braces that
+begin the block and are followed on their line by `.`, as in
+`if row { a }.isEmpty() {`, are rejected (E0511), with a fix that puts the
 call in parentheses.
 
-### R2 — `&` is positional
+### R2. `&` is positional
 
-Prefix `&` borrows; infix `&` is bitwise and. `&&` in borrow position is
-E0109 with a fix to `& &`.
+A prefix `&` takes a reference (it borrows); an infix `&` is bitwise AND.
+`&&` where a borrow is expected is an error (E0109), with a fix to `& &`.
 
-### R3 — `own` as type constructor versus expression prefix
+### R3. `own` as type constructor versus expression prefix
 
-In type position `own` must be followed by `<`; in expression position it is
-a prefix operator.
+In a type, `own` must be followed by `<`. In an expression, `own` is a
+prefix operator.
 
-### R4 — Separators in brace lists
+### R4. Separators in brace lists
 
-Match arms, fields, variants, struct-literal fields and the elements of a
-list in braces after a call are separated by line breaks, or by `,` when
-two share a line. A missing `,` between two arms on one line is E0104.
-Inside the braces after a call a line that begins with `-` is an element
-of its own, as at the top level, and E0113 does not apply; a line that
+Match arms, fields, variants, struct-literal fields, and the elements of
+a list in braces after a call are separated by line breaks, or by `,`
+when two share a line. A missing `,` between two arms on one line is an
+error (E0104).
+
+Inside the braces after a call, a line that begins with `-` is an element
+of its own, as at the top level, and E0113 does not apply. A line that
 begins with `.` continues the element above it.
 
-### R5 — Trailing separators
+### R5. Trailing separators
 
 A trailing `,` is permitted in every list, and a trailing `;` in every
 block.
 
-### R6 — Line breaks
+### R6. Line breaks
 
-§1.1. The one-line form of every construct is the multi-line form with `;`
-or `,` where the line breaks were.
+See §1.1. The one-line form of every construct is its multi-line form
+with `;` or `,` in place of each line break.
 
-### R7 — `<` after a name
+### R7. `<` after a name
 
-In a type, `<` after a type's name starts its type arguments: `Pair<i64,
-bool>`. In an expression, `<` after a name starts type arguments when:
+In a type, `<` after a type's name starts its type arguments:
+`Pair<i64, bool>`. In an expression, `<` after a name starts type
+arguments only if all of the following hold:
 
-- the tokens up to its matching `>` form types: each token can follow the
-  one before it in a type, so `xs[i]` does not, and a `(` counts only when
-  its `)` is followed by `=>`, so `(b)` does not;
-- the token after that `>` is `(`, `::`, a `{` outside a condition, which is
-  refused as a struct written with braces (E0133), or one that cannot start
-  an operand: `)`, `,`, `]`, `}`, `;`, or the end of the line. The last kind
-  is for a generic function named as a value, as in `sort(xs, less<i64>)`;
-- and the `<` is not half of `<<`.
-
-After a method's name, `x.name<`, the same holds, but the token after the
-matching `>` must be the call's `(`, on the same line: a method is not
-named as a value. `f(a.x < b, c > (d))` reads as `a.x<b, c>(d)`, and is
-refused where `x` is a field, with a fix that puts `a.x < b` in
-parentheses.
-
-### R8 — `(` before `=>`
-
-A `(` whose matching `)` is followed by `=>`, or by `:` and then `=>` after
-a type, begins a lambda; any other `(` begins parentheses or a tuple. In a
-match arm's guard, and in a `when` arm's condition, the `=>` after a `)` at
-its top level is the arm's, so its `( … )` is parentheses there, even
-around one name: `n if (n < 5) => …`, `(ready) => go()`. A lambda inside
-the guard's parentheses, brackets or arguments is still one: `_ if
-values.any((v) => v > 0) => …`.
+- The tokens up to the matching `>` form types. Each token must be able
+  to follow the one before it in a type, so `xs[i]` does not qualify. A
+  `(` counts only if its `)` is followed by `=>`, so `(b)` does not
+  qualify.
+- The token after that `>` is one of these:
+  - `(`;
+  - `::`;
+  - a `{` outside a condition, which begins a list in braces after the
+    call, as in `row<Todos> { ... }`. If the first element in the braces
+    begins with `name:` or is `..base`, the parser rejects it as a struct
+    written with braces (E0133);
+  - a token that cannot start an operand: `)`, `,`, `]`, `}`, `;`, or the
+    end of the line. This case covers a generic function named as a
+    value, as in `sort(xs, less<i64>)`.
+- The `<` is not half of `<<`.
 
 Otherwise `<` is a comparison. The parser looks ahead no further than the
 matching `>`.
 
-No correct program reads differently: `bool` values cannot be ordered, so `a
-< b > (c)` is a type error as a comparison; in `f(a < b, c > (d))` the
-comparisons are errors too unless `a` is a generic function and `b` and `c`
-are types, which cannot be compared; and `a < b >` followed by a token that
-ends an expression has no right operand. `f(a < xs[i], c > (d))` stays two
-comparisons, since `xs[i]` is not a type. When a comparison does read as
-type arguments, the type checker reports E0211 with a fix that adds
-parentheses. Rust writes `f::<i64>(x)` to avoid the question; Wip reports
-`::<` (E0120), with a fix that removes the `::`.
+After a method's name, `x.name<`, the same rules apply, but the token
+after the matching `>` must be the call's `(`, on the same line. A method
+cannot be named as a value. `f(a.x < b, c > (d))` therefore reads as
+`a.x<b, c>(d)`. If `x` is a field, the compiler rejects it, with a fix
+that puts `a.x < b` in parentheses.
 
-The type after `as` takes no type arguments, so `x as i64 < y` compares.
+No correct program is read differently because of this rule:
+
+- `bool` values cannot be ordered, so `a < b > (c)` is a type error as a
+  comparison.
+- In `f(a < b, c > (d))`, the comparisons are errors too, unless `a` is a
+  generic function and `b` and `c` are types, which cannot be compared.
+- `a < b >` followed by a token that ends an expression has no right
+  operand.
+
+`f(a < xs[i], c > (d))` remains two comparisons, since `xs[i]` is not a
+type. When a comparison is read as type arguments, the type checker
+reports E0211, with a fix that adds parentheses. Rust writes `f::<i64>(x)`
+to avoid the question. Wip rejects `::<` (E0120), with a fix that removes
+the `::`.
+
+The type after `as` takes no type arguments, so `x as i64 < y` is a
+comparison.
+
+### R8. `(` before `=>`
+
+A `(` begins a lambda if its matching `)` is followed by `=>`, or by `:`,
+a type, and then `=>`. Any other `(` begins a parenthesized expression or
+a tuple.
+
+In a match arm's guard, and in a `when` arm's condition, a `=>` after a
+`)` at the top level of the guard or condition belongs to the arm. There,
+`( … )` is a parenthesized expression, even around a single name:
+`n if (n < 5) => …`, `(ready) => go()`. A lambda inside the guard's
+parentheses, brackets or arguments is still a lambda:
+`_ if values.any((v) => v > 0) => …`.
 
 ---
 
 ## 5. Rules the parser enforces beyond the EBNF
 
-Each has its own diagnostic rather than a generic "unexpected token"
-(E0101).
+The parser also enforces the rules below. Each has its own diagnostic,
+rather than the generic "unexpected token" (E0101).
 
 - The ABI string of an `extern` block must be `"C"` (E0105).
-- `...` only in an `extern` declaration, only last, and only after a
-  parameter (E0428); a call that passes more names none of
-  its arguments (E0429).
-- A `fnDecl` needs `= body`; an `externFn` has none (E0106).
-- An unclosed `{` (E0108), pointing at the likely culprit by indentation.
-- `&&` where a borrow or reference type is expected (E0109).
-- An integer literal above `2¹²⁸−1` (E0111).
-- Two statements, arms or list items on one line without `;` or `,` (E0112).
+- `...` may appear only in an `extern` declaration, only last, and only
+  after a parameter (E0428). A call that passes extra arguments through
+  `...` may not name any of its arguments (E0429).
+- A `fnDecl` requires `= body`; an `externFn` has none (E0106).
+- An unclosed `{` (E0108). The diagnostic uses indentation to point at
+  the likely culprit.
+- `&&` where a borrow or a reference type is expected (E0109).
+- An integer literal greater than `2¹²⁸−1` (E0111).
+- Two statements, arms or list items on one line without a `;` or `,`
+  between them (E0112).
 - A line that begins with a binary operator (E0113), with a fix that joins
   it to the line above.
-- `let` (E0114, fix: `val`) and `->` in a return type (E0115, fix: `:`).
+- `let` (E0114, fix: `val`), and `->` in a return type (E0115, fix: `:`).
 - `::<` before type arguments in an expression (E0120), with a fix that
   removes the `::`.
 - A function type written `fn(A, B): R`, or with a parameter that has no
   name (E0121).
 - A positional argument after a named one (E0122).
 - A pattern that can fail, after `val` or `var`, without `else` (E0123).
-- `var` before a name in a pattern after `var` (E0136), with a fix that
-  takes it out; `var` before anything but a name (E0101).
-- The R4 diagnostic (E0104), and a struct written with braces (E0133).
-- A statement among the elements of a list in braces after a call but a
-  `val`, and a `val` with no element after it (E0506), and braces after a call in a condition, followed on their line
-  by `.` (E0511), with a fix that puts the call in parentheses.
-- A program nested more than 10,000 levels deep (E0137): each expression,
-  `else if`, type and pattern inside another is a level, and so is each
-  call, field, index or operator of a chain. It is said once, where the
-  limit is passed, and the rest of the file is not read.
+- `var` before a name in a pattern that follows `var` (E0136), with a fix
+  that removes it. `var` before anything other than a name (E0101).
+- A missing `,` between two arms on one line, as described in R4 (E0104),
+  and a struct written with braces (E0133).
+- In a list in braces after a call, a statement other than a `val`, or a
+  `val` with no element after it (E0506).
+- Braces after a call in a condition, followed on their line by `.`
+  (E0511), with a fix that puts the call in parentheses.
+- A program nested more than 10,000 levels deep (E0137). Each expression,
+  `else if`, type and pattern inside another counts as a level, and so
+  does each call, field access, index or operator in a chain. The error is
+  reported once, where the limit is exceeded, and the parser does not
+  read the rest of the file.
 
-Left to later phases: whether an assignment target is a place, whether
-`move` is applied to a place, integer literal range, and every rule about
-where `&T` may appear.
+Later phases check the following: whether an assignment target is a
+place (a variable, a field, an element, or what a reference points to),
+whether `move` is applied to a place, the range of an integer literal,
+and every rule about where `&T` may appear.
 
 ---
 
 ## 6. Example
+
+The following program uses several of the constructs above.
 
 ```wip
 import std::io

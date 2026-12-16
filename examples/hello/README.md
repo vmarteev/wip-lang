@@ -1,11 +1,14 @@
 # hello
 
-The smallest program: `main`, and a line on standard output.
+The smallest Wip program: a `main` function that prints a line to
+standard output.
 
 ```sh
 wip run examples/hello/main.wip
 ```
 
-A program is the directory its entry file is in, so `examples/hello` is a
-program of one file. `import std::io` brings in the standard library's
-output; the library is beside the compiler, so nothing is fetched.
+A program is the directory that contains its entry file, so
+`examples/hello` is a program made of a single file. `import std::io`
+brings in the standard library's input and output functions. The
+standard library is installed alongside the compiler, so nothing needs to
+be downloaded.

@@ -1,8 +1,9 @@
 # Cheat sheet
 
-Wip on one page, an example for each part of the language. Each runs, as
-every example in this reference does; the pages it links to have the
-rules. The words in it are in the [glossary](glossary.md).
+This page covers the whole of Wip, with one example for each part of the
+language. Like every example in this reference, each one compiles and
+runs. For the rules behind an example, follow the link to its page. The
+[glossary](glossary.md) defines the terms Wip uses in a sense of its own.
 
 ## Values and bindings
 
@@ -45,8 +46,9 @@ fn main() = {
 }
 ```
 
-A function written `= expression` answers it; one whose body is a block
-ends with `return`. [Page 3](03-functions.md)
+A function written as `= expression` returns the value of that
+expression. A function whose body is a block ends with `return`.
+[Page 3](03-functions.md)
 
 ## Choices
 
@@ -69,8 +71,9 @@ fn main() = {
 }
 ```
 
-`if` with `then` for one expression a branch, braces for blocks; `when`
-for the first of several conditions; `match` for the values of one thing.
+Use `if` with `then` when each branch is one expression, and braces when
+a branch is a block. Use `when` to pick the first of several conditions
+that holds, and `match` to choose by the value of one expression.
 [Page 4](04-expressions.md)
 
 ## Loops
@@ -97,8 +100,9 @@ outer: for i in 0..3 {
 assert(total == 40 && n == 0)
 ```
 
-`do` before a body of one statement, braces for more, or for a loop in a
-loop; `indexed()` walks a list with each position.
+Write `do` before a loop body of one statement. Use braces for a longer
+body, or for a body that is itself a loop. `indexed()` iterates over a
+list together with each element's position.
 [Page 4](04-expressions.md#loops)
 
 ## Structs and enums
@@ -166,8 +170,9 @@ fn main() = {
 }
 ```
 
-A field is written by the module that declares its type; `pub` lets others
-read it, and `pub var` write it. [Page 3](03-functions.md#methods)
+Only the module that declares a type can write its fields. Mark a field
+`pub` to let other modules read it, and `pub var` to let them write it.
+[Page 3](03-functions.md#methods)
 
 ## Ownership
 
@@ -195,8 +200,8 @@ struct Point {
 }
 ```
 
-A value that owns memory moves where it is used as a value, and ends with
-its owner. [Page 6](06-ownership.md)
+A value that owns memory moves when you use it as a value, and it is
+dropped when its owner goes out of scope. [Page 6](06-ownership.md)
 
 ## References
 
@@ -222,10 +227,11 @@ fn main() = {
 }
 ```
 
-A `&var` lives for the call it is lent to; a `&` may also be kept in a
-view. An argument is written as itself, `total(values)`, the parameter's
-type saying whether it is lent to read or to write; a reference is passed
-on so too, and a closure by its name. [Page 7](07-references.md)
+A `&var` (mutable reference) lasts only for the call it is passed to. A
+`&` (shared reference) can also be stored in a view. You write an argument
+as itself, as in `total(values)`: the parameter's type declares whether
+the call borrows it for reading or for writing. You pass on a reference
+the same way, and a closure by its name. [Page 7](07-references.md)
 
 ## Views, projections, `from`, `keeps`, `empties`
 
@@ -334,9 +340,11 @@ fn main() = {
 }
 ```
 
-A function value may lend a place of its one reference argument, and its
-call is a place: read, written and lent on. A path that begins with a dot,
-`.darkMode` or `.items[at].done`, is such a function written short.
+A function value can return a reference to a place (a variable, field or
+element) inside its one reference argument. A call to such a function is
+itself a place: you can read it, write it and pass it on by reference. A
+path that begins with a dot, such as `.darkMode` or `.items[at].done`, is
+a short way to write such a function.
 [Page 7](07-references.md#a-function-value-that-lends-a-place)
 
 ## Errors
@@ -384,12 +392,13 @@ fn main() = {
 }
 ```
 
-A value where an `Option` or a `Result` is expected is its `.Some` or its
-`.Ok`, a literal made a `String` first where one is held; `.None` and
-`.Err(...)` are written. `?` passes an error up; `panic`
-and `assert` stop the program, for what must not happen. A helper that
-takes `implicit at: Location` is told its caller's place, and
-`panic(message, at: at)` reports it there. [Page 9](09-errors.md)
+Where an `Option` or a `Result` is expected, a plain value becomes its
+`.Some` or its `.Ok`. If the option or result holds a `String`, a literal
+first becomes a `String`. You write `.None` and `.Err(...)` explicitly.
+`?` passes an error up to the caller. `panic` and `assert` stop the
+program, for conditions that must never happen. A helper that takes
+`implicit at: Location` receives its caller's location, and
+`panic(message, at: at)` reports the panic there. [Page 9](09-errors.md)
 
 ## Interfaces and generics
 
@@ -513,22 +522,23 @@ pub fn origin(): Point = Point(x: 0, y: offset())
 package fn offset(): i64 = 0
 ```
 
-A directory is a module, and `pub` is what it exports; `package` is what
-the modules of one package share. [Page 2](02-modules.md)
+A directory is a module, and `pub` marks what it exports. `package`
+marks what the modules of one package share with each other.
+[Page 2](02-modules.md)
 
 ## The tools
 
 | Command | Does |
 |---|---|
 | `wip run main.wip` | builds and runs a program |
-| `wip build --release main.wip` | writes an optimised executable |
+| `wip build --release main.wip` | writes an optimized executable |
 | `wip test .` | runs the `@test` functions of `*.test.wip` files |
 | `wip check main.wip` | checks without building |
-| `wip fmt .` | lays the code out |
-| `wip fix .` | makes the fixes that change no meaning: a needless `clone()`, `move` or cast |
-| `wip doc .` | writes the documentation of what a module exports |
-| `wip bindgen header.h` | writes a module that calls a C library |
+| `wip fmt .` | formats the code |
+| `wip fix .` | applies the fixes that do not change meaning: removing a needless `clone()`, `move` or cast |
+| `wip doc .` | generates documentation for what a module exports |
+| `wip bindgen header.h` | generates a module that calls a C library |
 | `wip debug main` | starts the debugger on a debug build |
-| `wip cache` | says where builds are kept, and how large |
+| `wip cache` | shows where builds are cached, and how much space they take |
 
 [Page 12](12-tools.md)
