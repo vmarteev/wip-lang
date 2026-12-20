@@ -237,6 +237,13 @@ pub struct Reader {
 	// How many milliseconds a read waits for something to come; -1 waits
 	// as long as it takes.
 	timeout: i64
+	// Whether it reads a pseudo-terminal's end, which Linux says has ended
+	// with `EIO`, once nothing holds its other end, where a pipe reads
+	// nothing.
+	terminal: bool = false
+	// Whether it closes its descriptor where it is dropped: one made as a
+	// copy for a reader of its own, which nothing else closes.
+	closes: bool = false
 }
 
 /// Standard input. It closes nothing: descriptor 0 is not a program's to
@@ -246,8 +253,50 @@ pub fn stdin(): Reader = reader(0)
 /// A reader over a descriptor, for the module that opened it.
 pub fn reader(fd: i32): Reader = Reader(fd:, held: Vec(), given: 0, ended: false, timeout: -1)
 
+/// A reader over the end of a pseudo-terminal this program holds, for the
+/// module that opened it: it ends where the terminal's programs have all
+/// gone, which a pipe says by reading nothing and Linux's terminal by
+/// `EIO`. One that `closes` closes the descriptor where it is dropped.
+pub fn terminalReader(fd: i32, closes: bool = false): Reader = Reader(
+	fd:,
+	held: Vec(),
+	given: 0,
+	ended: false,
+	timeout: -1,
+	terminal: true,
+	closes:,
+)
+
+// A reader that owns its descriptor closes it.
+extend Reader: Destroy {
+	var fn destroy() = {
+		if self.closes then
+			libc::close(self.fd)
+	}
+}
+
 /// The descriptor a reader reads from, for the module that owns it.
 pub fn descriptorOf(reader: &Reader): i32 = reader.fd
+
+/// Waits up to `millis` for something to come to `reader`, and holds what
+/// came for its reads, for the module that owns it: whether its input has
+/// ended. A program on a terminal may not end until what it wrote has been
+/// read, so a wait for it reads meanwhile, and keeps what it read.
+pub fn holdWhatComes(reader: &var Reader, millis: i64): Result<bool, IoError> = {
+	if reader.ended then
+		return true
+
+	if !readyWithin(reader.fd, millis)? then
+		return false
+
+	// Something is there, so the fill does not wait for it.
+	val timeout = reader.timeout
+	reader.timeout = -1
+	val filled = reader.fill()
+	reader.timeout = timeout
+	filled?
+	return reader.ended
+}
 
 // Bytes as they come: what is held first, then straight from the
 // descriptor into what the caller lends, so that a large read is not
@@ -273,6 +322,9 @@ extend Reader: Read {
 		while got < 0 && lastError() == .Interrupted do
 			got = libc::read(self.fd, into)
 
+		if got < 0 && self.hungUp() then
+			got = 0
+
 		if got < 0 then
 			return .Err(lastError())
 
@@ -284,6 +336,10 @@ extend Reader: Read {
 }
 
 extend Reader {
+	/// Whether the read that just failed found a terminal whose programs
+	/// have all gone: its end, read as nothing.
+	fn hungUp(): bool = self.terminal && libc::errno() == libc::EIO
+
 	/// How long a read waits for something to come before it answers
 	/// `.WouldBlock`, which is what a read that would wait longer is called;
 	/// `.None`, as a reader begins, waits as long as it takes. What a read
@@ -388,6 +444,9 @@ extend Reader {
 		while got < 0 && lastError() == .Interrupted do
 			got = libc::read(self.fd, chunk)
 
+		if got < 0 && self.hungUp() then
+			got = 0
+
 		if got < 0 then
 			return .Err(lastError())
 
@@ -424,11 +483,13 @@ pub fn environment(): Vec<(String, String)> = variables()
 /// holds `=` or a NUL, or `value` holds a NUL. A program started is given
 /// a variable of its own by its `process::Command`, which changes nothing
 /// here.
-pub fn setEnv(name: str, value: str, implicit at: Location) = {
-	checkChange(name, at)
-	if value.contains("\0") then
-		panic("the value of `\(name)` holds a NUL, which ends it in C", at:)
-
+pub fn setEnv(name: str, value: str, implicit at: Location)
+	requires(
+		!name.isEmpty() && !name.contains("=") && !name.contains("\0"),
+		"`\(name)` is not a name the environment can hold: it is empty or holds `=` or a NUL",
+	)
+	requires(!value.contains("\0"), "the value of `\(name)` holds a NUL, which ends it in C") = {
+	checkThreads(at)
 	var key = String::of(name)
 	var text = String::of(value)
 	if !setVariable(key, text) then
@@ -437,8 +498,12 @@ pub fn setEnv(name: str, value: str, implicit at: Location) = {
 
 /// Takes `name` out of this program's environment, as `setEnv` would
 /// change it, and with its checks.
-pub fn unsetEnv(name: str, implicit at: Location) = {
-	checkChange(name, at)
+pub fn unsetEnv(name: str, implicit at: Location)
+	requires(
+		!name.isEmpty() && !name.contains("=") && !name.contains("\0"),
+		"`\(name)` is not a name the environment can hold: it is empty or holds `=` or a NUL",
+	) = {
+	checkThreads(at)
 	var key = String::of(name)
 	if !unsetVariable(key) then
 		panic("`\(name)` is not taken out: \(lastError())", at:)
@@ -446,14 +511,8 @@ pub fn unsetEnv(name: str, implicit at: Location) = {
 
 /// Panics, at the caller's line, where the environment may not be changed:
 /// a second thread runs, whose `getenv` or a C library's could be reading
-/// what `setenv` frees, or `name` is not one C can hold.
-fn checkChange(name: str, at: Location) = {
-	if name.isEmpty() || name.contains("=") || name.contains("\0") then
-		panic(
-			"`\(name)` is not a name the environment can hold: it is empty or holds `=` or a NUL",
-			at:,
-		)
-
+/// what `setenv` frees.
+fn checkThreads(at: Location) = {
 	val .Some(threads) = threadCount() else {
 		panic(
 			"the environment is changed where the threads the process runs cannot be counted",

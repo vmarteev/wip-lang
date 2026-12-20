@@ -1107,7 +1107,9 @@ fn main() = {
 If the expected function type declares the enum it returns, you can write
 the variant with a dot, as where the enum itself is expected: `.Settings`
 where an `own<(action: SettingsAction) => TimerAction>` is expected is
-`TimerAction::Settings`. If the function's return type is still being
+`TimerAction::Settings`. Where an `Option` of such a function is
+expected, as for a parameter you may leave out, the dot looks first in
+`Option`'s own variants and then in the function's return type. If the function's return type is still being
 inferred, as `mapErr`'s is from the function passed to it, the dot has no
 enum to refer to, and you write the variant by its path. The compiler
 warns about a lambda that only wraps its parameter in such a variant, such
@@ -1126,8 +1128,17 @@ enum Outer {
 
 fn wraps(actions: own<(action: Inner) => Outer>): Outer = actions(.Add(by: 1))
 
+fn maybeWraps(
+    actions: Option<own<(action: Inner) => Outer>> = .None,
+): Outer = match actions {
+    .Some(wrap) => wrap(.Add(by: 2))
+    .None => .Other
+}
+
 fn main() = {
     assert(wraps(.Wrapped) is .Wrapped(.Add(1)))
+    assert(maybeWraps(actions: .Wrapped) is .Wrapped(.Add(2)))
+    assert(maybeWraps() is .Other)
     val some: (x: i64) => Option<i64> = .Some
     assert(some(3) == 3)
 }

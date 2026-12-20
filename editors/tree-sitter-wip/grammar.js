@@ -67,7 +67,7 @@ module.exports = grammar({
 
   conflicts: $ => [
     // A line break after a signature: the end of a declaration with no
-    // body, or the line before the signature's `assert`, which the next
+    // body, or the line before the signature's `requires`, which the next
     // token decides.
     [$.function_declaration],
     // `f<i64>(x)`, or `i < n` (R7).
@@ -206,9 +206,11 @@ module.exports = grammar({
       optional(field('keeps', $.keeps)),
       // A call leaves the receiver holding no view. A word only here.
       optional('empties'),
-      // What a generic asserts of its type arguments, checked for each
-      // instance a call makes: each may begin a line of its own.
-      repeat(seq(optional($._terminator), field('assert', $.assert_expression))),
+      // What every call requires: each may begin a line of its own.
+      repeat(seq(
+        optional($._terminator),
+        field('requires', $.requires_clause),
+      )),
       optional(seq('=', field('body', $._expression))),
     ),
 
@@ -906,6 +908,17 @@ module.exports = grammar({
         $.yield_statement,
       )),
     )),
+
+    // `requires(condition, note)` after a signature: what every call must
+    // satisfy. A word only here.
+    requires_clause: $ => seq(
+      'requires',
+      '(',
+      $._expression,
+      optional(seq(',', $._expression)),
+      optional(','),
+      ')',
+    ),
 
     assert_expression: $ => seq(
       'assert',

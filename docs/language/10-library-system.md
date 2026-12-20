@@ -416,6 +416,29 @@ A program that exits with a code other than 0 has still produced a
 result, not failed; check it with `exit.success()`. Failing to start the
 program is an `IoError`.
 
+If you can't wait as long as the program might run, use
+`outputUntil(stop)` instead of `output()`. It captures the output the
+same way, and calls `stop` as the output arrives, and about every
+twentieth of a second while none does. Once `stop` returns `true`, it kills the program, waits for it to
+end, and returns `.None`. A deadline is a `stop` that checks the time, and
+a cancelled job is one that checks a flag:
+
+```wip,run,unix
+import std::process::{Command}
+import std::time::{Duration, Instant}
+
+fn main() = {
+    val started = Instant::now()
+    val late = () => started.elapsed() > Duration::millis(100)
+    val .Ok(found) = Command::of("sleep").arg("30").outputUntil(late) else {
+        assert(false, "sleep is there")
+        return
+    }
+    assert(found.isNone())
+    assert(started.elapsed() < Duration::seconds(5))
+}
+```
+
 The program inherits this program's environment and working directory
 unless its command specifies otherwise. `env(name, value)` sets a
 variable and `unset(name)` removes one, each applied in the order written,
@@ -524,6 +547,53 @@ fn main() = {
         return
     }
     assert(sorted.stdout == "a\nb\n")
+}
+```
+
+`inTerminal(columns, rows)` starts the program in a terminal that your
+program provides, a pseudo-terminal. This is how you embed a terminal: an
+editor's terminal pane, a file manager that runs a shell, or a test that
+drives an interactive program. The program sees a real terminal of that
+size, so a shell is interactive and an editor draws its screen. You show
+what it writes with a terminal emulator of your own, and send it the keys
+a person types.
+
+- The terminal is the program's standard input, output and error. The
+  program leads a session of its own, with the terminal as its controlling
+  terminal, so Ctrl-C and the rest work as they do in a terminal window.
+- `writeText` and `writeAll` send what a person types: `"\r"` for Return,
+  `"\u{3}"` for Ctrl-C.
+- `output()` lends the reader of what the program writes, which includes
+  the terminal's echo of what it typed. `reader()` makes another reader of
+  the same output, which you can move to a thread that reads while your
+  program writes. Read with one of them.
+- `resize(columns, rows)` gives the terminal a new size, and the program is
+  told of it.
+- `wait()` waits for the program and leaves the terminal open, so the rest
+  of its output can still be read. A program can't exit while its output
+  is waiting to be read, so `wait()` reads it as it waits and keeps it for
+  `output()`. If you made a `reader()`, `wait()` leaves the reading to it.
+- When the terminal is dropped, it is closed, as a terminal window closing
+  is, which ends a shell or an editor, and the program is waited for.
+
+The program's `TERM` is not set for you, since it names the terminal your
+program emulates: set it with `env`. On Windows, the terminal is a
+pseudo-console (ConPTY), and its output ends when it is dropped rather than
+when the program exits.
+
+```wip,run,unix
+import std::process::{Command}
+import std::time::{Duration}
+
+fn main() = {
+    var shell = Command::of("sh").env("PS1", "$ ").inTerminal(80, 24).unwrap()
+    shell.output().setTimeout(Duration::seconds(10))
+    shell.resize(100, 30).unwrap()
+    shell.writeText("stty size; exit\r").unwrap()
+    var shown = String()
+    shell.output().readAll(shown).unwrap()
+    assert(shown.contains("30 100")) // the size it was given
+    assert(shell.wait().success())
 }
 ```
 
@@ -670,7 +740,8 @@ one of the special files (a `Pipe`, a `Socket`, a `CharDevice` or a
 the first three.
 
 - `meta` follows a symbolic link, and `linkMeta` describes the link
-  itself.
+  itself. `readLink` returns what a link points to, as it was written,
+  and fails for anything that is not a link.
 - `exists` tells whether there is anything at a path.
 - `readBytes` reads a whole file that need not be text, as a `Vec<u8>`.
 - `removeFile` removes a file, and rejects a directory.

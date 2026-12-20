@@ -2,14 +2,15 @@
 // compiled. Each is checked as any `assert` is, in a body of its own, which
 // becomes a function the compiler runs once the program is checked, as it
 // runs a `@comptime` constant's; a condition that does not hold is a compile
-// error there. A generic's signature may say such facts of its type and
-// length parameters: each is a function of those parameters, made and run
-// for each instance a call makes.
+// error there. What a signature `requires` is checked by a function of its
+// own, which every call calls first; one of a generic's that reads no value
+// is a fact of its type and length parameters, made and run for each
+// instance a call makes.
 
 import std::collections::{Map}
 import std::mem
 import syntax as ast
-import syntax::{Diagnostic, SIGNATURE_ASSERT, Span, Symbol}
+import syntax::{ASSERT_NOTE, Diagnostic, REQUIRES_HIDDEN, REQUIRES_NOT_HERE, Span, Symbol}
 
 extend Lowerer {
 	/// Checks the file's top-level asserts, and keeps each as the function
@@ -68,57 +69,84 @@ extend Lowerer {
 }
 
 extend Lowerer {
-	/// The `assert`s of a function's signature, each declared as a function
-	/// the compiler runs, with the function's type and length parameters and
-	/// none of its values, and its condition left to be checked as a body is.
-	/// A function with no type or length parameter has nothing for them to
-	/// ask, and is told to say its facts at the top level.
-	var fn declareSignatureAsserts(sig: &ast::FnSig, id: FnId, bodies: &var Vec<BodyWork>) = {
-		if sig.asserts.isEmpty() then
+	/// The `requires` of a function's signature, each declared as the
+	/// function that checks it: the function's type parameters, its
+	/// parameters read through `&`, and the place of the call, where a
+	/// broken one panics. Every call calls them first.
+	var fn declareRequirements(sig: &ast::FnSig, id: FnId, bodies: &var Vec<BodyWork>) = {
+		if sig.requires.isEmpty() then
 			return
 
-		val file = self.ast
-		if self.program.fns[id].generics.isEmpty() {
-			for a in sig.asserts do
-				self.report(
-					Diagnostic::error(
-						SIGNATURE_ASSERT,
-						"an `assert` in a signature asks something of type or length parameters, and this function has none",
-						file.exprs[a].span,
-						"nothing to check for each call",
-					).withHelp(
-						"a fact that is the same at every call is a top-level `assert`, checked once",
-					),
-				)
+		// What the runtime or `wip test` calls passes nothing a condition could
+		// read, and no call of the program's is there to check it.
+		val def = &self.program.fns[id]
+		if def.test.isSome() then
+			return self.noRequirements(
+				sig,
+				"a test's",
+				"`wip test` calls a test, and passes it nothing",
+			)
 
-			return
+		if def.module == 0 &&
+			def.owner.isNone() &&
+			def.receiver.isNone() &&
+			!def.exportsC &&
+			self.text(def.name) == "main" {
+			return self.noRequirements(
+				sig,
+				"`main`'s",
+				"the program's start calls `main`, and passes it nothing",
+			)
 		}
-		var asserts: Vec<FnId> = Vec()
-		for a in sig.asserts {
-			val span = file.exprs[a].span
-			val assertion = self.signatureAssert(id, span)
-			asserts.push(assertion)
-			bodies.push(BodyWork(body: a, id: assertion, span:))
+		var made: Vec<FnId> = Vec()
+		for requirement in sig.requires {
+			// The lexer makes one for every `requires` a signature holds; a
+			// file it could not read whole is reported already.
+			val .Some(message) = requirement.message else continue
+			val checking = self.requirementFn(id, requirement, message)
+			made.push(checking)
+			bodies.push(BodyWork(body: requirement.condition, id: checking, span: requirement.span))
 		}
-		self.program.fns[id].asserts = asserts
+		self.program.fns[id].requirements = made
 	}
 
-	/// The function that checks one `assert` of `id`'s signature: `id`'s type
-	/// parameters, and its type's, with no value parameters, run while the
-	/// program is compiled.
-	var fn signatureAssert(id: FnId, span: Span): FnId = {
-		val generics = self.program.fns[id].generics.clone()
-		val owner = self.program.fns[id].owner
-		return self.program.fns.add(FnDef(
+	/// The function that checks one `requires` of `id`'s signature.
+	var fn requirementFn(id: FnId, requirement: &ast::Requirement, message: Symbol): FnId = {
+		val def = self.program.fns[id].clone()
+		var params: Vec<ParamDef> = [
+			for param in def.params do
+				yield ParamDef(
+					ty: self.readThrough(param.ty),
+					default: .None,
+					implicit: false,
+					trailing: false,
+					..param.clone(),
+				)
+		]
+		// The prelude's `Location`, which a program without the prelude has
+		// not: its calls name no place.
+		val location: Ty = match self.program.preludeItems.structure(.Location) {
+			.Some(id) => self.intern(.Struct(id:, args: .empty()))
+			.None => ERROR
+		}
+		params.push(ParamDef(
 			name: Symbol::assertion(),
-			nameSpan: span,
+			nameSpan: requirement.span,
+			ty: location,
+			span: requirement.span,
+			default: .None,
+			unnamed: true,
+		))
+		return self.program.fns.add(FnDef(
+			name: def.name,
+			nameSpan: requirement.span,
 			symbol: .None,
-			receiver: .None,
-			owner:,
+			receiver: def.receiver.map((r) => if r == .Static then r else ast::Receiver::Read),
+			owner: def.owner,
 			interfaceId: .None,
-			generics:,
+			generics: def.generics.clone(),
 			instanceOf: .None,
-			params: Vec(),
+			params:,
 			ret: UNIT,
 			retSpan: .None,
 			isExtern: false,
@@ -139,50 +167,209 @@ extend Lowerer {
 			intrinsic: .None,
 			body: .None,
 			projects: .None,
-			compileTime: true,
-			assertOf: id,
-			module: self.current as u32,
+			compileTime: false,
+			requirementOf: RequirementOf(of: id, message:, note: requirement.note),
+			module: def.module,
 			isPub: false,
-			span:,
+			span: requirement.span,
 		))
 	}
 
-	/// Where a name not found in a signature's `assert` is one of the
-	/// function's value parameters, which it cannot read: known only when the
-	/// call runs.
-	fn valueInSignatureAssert(sym: Symbol, span: Span): Option<Diagnostic> = {
-		val .Some(function) = self.state.function else return .None
-		val .Some(generic) = self.program.fns[function].assertOf else return .None
-		for param in self.program.fns[generic].params {
-			if param.name != sym then
-				continue
-
-			return Diagnostic::error(
-				SIGNATURE_ASSERT,
-				"`\(self.text(sym))` is a value, which an `assert` in a signature cannot read",
-				span,
-				"known only when the call runs",
-			).withNote(
-				"a signature's `assert` is checked while the program is compiled, for each instance a call makes: it reads the type and length parameters, constants, and what runs while compiling",
-			)
-		}
-		return .None
+	/// `ty` as a condition reads it: through `&`, whatever the function is
+	/// given it as, so that a condition changes nothing it reads.
+	var fn readThrough(ty: Ty): Ty = match self.kind(ty) {
+		.Ref(inner, ..) => self.intern(.Ref(inner:, kind: .Shared))
+		_ => self.intern(.Ref(inner: ty, kind: .Shared))
 	}
 
-	/// Refuses the `assert`s of a signature that has no instances of its own
-	/// to check them for: `whose` says whose signature it is.
-	var fn noSignatureAsserts(sig: &ast::FnSig, whose: str) = {
-		val file = self.ast
-		for a in sig.asserts do
+	/// Refuses the `requires` of a signature no call can be held to:
+	/// `whose` says whose signature it is, and `why` why not.
+	var fn noRequirements(sig: &ast::FnSig, whose: str, why: str) = {
+		for requirement in sig.requires do
 			self.report(
 				Diagnostic::error(
-					SIGNATURE_ASSERT,
-					"\(whose) signature cannot have an `assert`",
-					file.exprs[a].span,
+					REQUIRES_NOT_HERE,
+					"\(whose) signature cannot have a `requires`",
+					requirement.span,
 					"not checked here",
+				).withNote(why),
+			)
+	}
+
+	/// The body of the function that checks a `requires`: its condition,
+	/// and where it does not hold, a panic at the call's place with the
+	/// message the lexer made and the note built then.
+	var fn requirementBody(cond: ast::ExprId, id: FnId): ExprId = {
+		val .Some(of) = self.program.fns[id].requirementOf else {
+			panic("a requirement's function says what it checks")
+		}
+		val span = self.ast.exprs[cond].span
+		val (exprs, names) = (self.state.body.exprs.len(), self.program.names.len())
+		val condition = self.condition(cond)
+		self.requirementSeen(of.of, exprs, names)
+		var built: Option<ExprId> = .None
+		if of.note is .Some(n) &&
+			self.messageText(n, ASSERT_NOTE, "a requirement's note") is .Some(value) {
+			if self.state.body.exprs[value].kind !is .Str(..) then
+				built = value
+		}
+		// What reads no value and reads the type arguments is a fact of the
+		// instance alone, true or false for every call it has: a generic's
+		// is checked for each instance a call makes, while the program is
+		// compiled, as a signature's `assert` was, and its body takes
+		// nothing. One that reads neither, such as a call to C, is checked
+		// at each call, as a function's that is not generic is. The place it fails at is
+		// that call's. `settleRequirements` moves it among the generic's
+		// asserts once the bodies are back from the threads that check them.
+		val owner = &self.program.fns[of.of]
+		val ofInstance =
+			!owner.generics.isEmpty() &&
+			owner.interfaceId.isNone() &&
+			!self.readsParameters(exprs) &&
+			self.readsTypeParameters(exprs)
+		var located: Option<ExprId> = .None
+		if ofInstance {
+			for param in mem::replace(self.state.body.params, Vec()) do
+				self.state.body.locals[param].kind = .Let(keyword: span)
+		} else {
+			val place = self.state.body.params[self.state.body.params.len() - 1]
+			located = self.alloc(.Local(place), self.state.body.locals[place].ty, span)
+		}
+		val negated = self.alloc(.Unary(op: .Not, operand: condition), BOOL, span)
+		val panicked = self.alloc(
+			.Panic(note: built, message: of.message, at: located),
+			NEVER,
+			span,
+		)
+		val thenBlock = Block(stmts: Vec(), value: panicked, span:)
+		return self.alloc(.If(cond: negated, thenBlock:, elseBlock: .None), UNIT, span)
+	}
+}
+
+extend Lowerer {
+	/// Each `requires` of a generic whose check takes nothing, as one that
+	/// reads no value is made, moved from what each call checks to what
+	/// each instance asserts, which the program checks while it compiles.
+	var fn settleRequirements() = {
+		for id in self.program.fns.ids() {
+			val .Some(of) = self.program.fns[id].requirementOf else continue
+			val takesNothing = match self.program.fns[id].body {
+				.Some(body) => body.params.isEmpty()
+				.None => false
+			}
+			if !takesNothing then
+				continue
+
+			self.program.fns[id].params = Vec()
+			self.program.fns[id].compileTime = true
+			self.program.fns[id].assertOf = of.of
+			self.program.fns[of.of].requirements.retain((check) => check != id)
+			self.program.fns[of.of].asserts.push(id)
+		}
+	}
+
+	/// Whether the expressions lowered from `exprs` on read a parameter of
+	/// the body.
+	fn readsParameters(exprs: i64): bool = {
+		for at in exprs..self.state.body.exprs.len() {
+			if self.state.body.exprs[ExprId::of(at)].kind is .Local(local) &&
+				self.state.body.params.contains(local) {
+				return true
+			}
+		}
+		return false
+	}
+
+	/// Whether the expressions lowered from `exprs` on read a type or a
+	/// length parameter: one's type, or a call's type arguments, names one.
+	fn readsTypeParameters(exprs: i64): bool = {
+		val types = &self.program.types
+		for at in exprs..self.state.body.exprs.len() {
+			val expr = &self.state.body.exprs[ExprId::of(at)]
+			if types.isGeneric(expr.ty) then
+				return true
+
+			val named = match expr.kind {
+				.LengthOf(length) => types.isGeneric(length)
+				.Call(typeArgs, ..) | .FnRef(typeArgs, ..) => types.list(
+					typeArgs,
+				).any((ty) => types.isGeneric(ty))
+				_ => false
+			}
+			if named then
+				return true
+		}
+		return false
+	}
+
+	/// Refuses what the condition of a `requires` of `of` reads that is
+	/// less visible than `of`: the expressions lowered from `exprs` on, and
+	/// the names resolved from `names` on. A caller sees the condition, and
+	/// must be able to read it and to test for it before the call.
+	var fn requirementSeen(of: FnId, exprs: i64, names: i64) = {
+		val def = &self.program.fns[of]
+		if !def.isPub && !def.isPackage then
+			return
+
+		val (wantsPub, whose) = (def.isPub, self.text(def.name).toString())
+		var hidden: Vec<(Span, String, bool, bool)> = Vec()
+		for at in exprs..self.state.body.exprs.len() {
+			val expr = &self.state.body.exprs[ExprId::of(at)]
+			match expr.kind {
+				.Field(base, index) => {
+					val .Some(id) = self.structOf(self.state.body.exprs[base].ty) else continue
+					val field = &self.program.structs[id].fields[index as i64]
+					hidden.push(
+						(expr.span, self.text(field.name).toString(), field.isPub, field.isPackage),
+					)
+				}
+				.Call(callee, ..) | .FnRef(id: callee, ..) => {
+					val f = &self.program.fns[callee]
+					// What the compiler calls, as it compares a `Vec<String>`
+					// with a list of text, is no name the condition reads.
+					if f.generated.isSome() ||
+						f.intrinsic.isSome() ||
+						f.isLambda ||
+						self.program.preludeItems.isFunction(callee) {
+						continue
+					}
+
+					hidden.push((expr.span, self.text(f.name).toString(), f.isPub, f.isPackage))
+				}
+				_ => {}
+			}
+		}
+		for at in names..self.program.names.len() {
+			val (span, named) = self.program.names[at]
+			if named is .Const(id) {
+				val konst = &self.program.consts[id]
+				hidden.push((span, self.text(konst.name).toString(), konst.isPub, konst.isPackage))
+			}
+		}
+		for (span, name, isPub, isPackage) in hidden {
+			if isPub || !wantsPub && isPackage then
+				continue
+
+			val level = if wantsPub then "`pub`" else "seen by its package"
+			self.report(
+				Diagnostic::error(
+					REQUIRES_HIDDEN,
+					"`\(whose)` is \(level), and what it requires reads `\(name)`, which is not",
+					span,
+					"less visible than `\(whose)`",
 				).withNote(
-					"a signature's `assert` is checked for each instance of a generic function or method a call makes",
+					"a caller sees what a function requires, and must be able to read it and to test for it before the call",
+				).withHelp(
+					"read it through something as visible as the function, such as a `pub` method",
 				),
 			)
+		}
+	}
+
+	/// The struct `ty` is, or a reference refers to.
+	fn structOf(ty: Ty): Option<StructId> = match self.kind(ty) {
+		.Struct(id, ..) => id
+		.Ref(inner, ..) => self.structOf(inner)
+		_ => .None
 	}
 }

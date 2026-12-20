@@ -17,6 +17,9 @@ pub struct Lexed {
 	/// about errors next to these, since they are almost always a consequence
 	/// of the lexical error rather than a separate mistake.
 	pub gaps: Vec<Span>
+	/// The message of each `requires` in a signature, by the index of its
+	/// word's token: what a call that breaks it panics with.
+	pub requirements: Vec<(i64, Symbol)> = Vec()
 }
 
 extend Lexed {
@@ -33,6 +36,9 @@ extend Lexed {
 				.StrEnd(symbol) => .StrEnd(symbol: map[symbol.index()])
 				_ => continue
 			}
+
+		for requirement in self.requirements do
+			requirement.1 = map[requirement.1.index()]
 	}
 }
 
@@ -64,8 +70,14 @@ pub fn lexAt(src: str, base: u32, interner: &var Interner): Lexed = {
 	)
 	lexer.run()
 	lexer.internAssertMessages()
+	val requirements = lexer.internRequirements()
 	interner = lexer.interner
-	return Lexed(tokens: lexer.tokens, diagnostics: lexer.diagnostics, gaps: lexer.gaps)
+	return Lexed(
+		tokens: lexer.tokens,
+		diagnostics: lexer.diagnostics,
+		gaps: lexer.gaps,
+		requirements:,
+	)
 }
 
 view struct Lexer {
@@ -223,6 +235,22 @@ extend Lexer {
 	/// `"assertion failed: <condition>"` where it gives none. `None` where what
 	/// follows is not `(` … `)`, which the parser reports.
 	fn assertMessage(at: i64): Option<String> = {
+		val .Some((condition, note, comma)) = self.conditionAt(at) else return .None
+		// A note built when the assert fails comes first, and this after it.
+		return .Some(
+			match (note, comma) {
+				(.Some(note), _) => "\(note): \(condition)"
+				(.None, .Some(_)) => ": \(condition)"
+				(.None, .None) => "assertion failed: \(condition)"
+			},
+		)
+	}
+
+	/// What the parentheses after the token at `at` hold: the condition's
+	/// text, the note where it is a string written there, and the comma
+	/// before a note, where one is given. `None` where what follows is not
+	/// `(` ... `)`, which the parser reports.
+	fn conditionAt(at: i64): Option<(String, Option<str>, Option<i64>)> = {
 		if at + 1 >= self.tokens.len() || self.tokens[at + 1].kind != .LParen then
 			return .None
 
@@ -249,21 +277,131 @@ extend Lexer {
 			}
 		}
 		val .Some(close) = close else return .None
-		val condition = self.source(open, self.tokens[comma.unwrapOr(close)].span.lo)
+		// A comma the formatter leaves before the parenthesis ends the list,
+		// and is not one before a note.
+		val trailing = close > 0 && self.tokens[close - 1].kind == .Comma
+		val end = if trailing then close - 1 else close
+		if comma == end then
+			comma = .None
+
+		val condition = self.source(open, self.tokens[comma.unwrapOr(end)].span.lo)
 		// A note is a string written at the call, as a panic's message is;
 		// anything else is reported by the checker, and
 		// the message is the condition alone.
 		var note: Option<str> = .None
-		if comma is .Some(comma) && comma + 2 == close {
+		if comma is .Some(comma) && comma + 2 == end {
 			if self.tokens[comma + 1].kind is .Str(symbol) then
 				note = self.interner.resolve(symbol)
 		}
-		// A note built when the assert fails comes first, and this after it.
+		return (condition, note, comma)
+	}
+
+	/// The message of each `requires` in a signature, by its word's token:
+	/// `` `Vec.insert` requires `index <= self.len()` ``, after a note written
+	/// as one string and a colon, or after a colon alone where the note is
+	/// built when it fails. The function is the last named by `fn`, and its
+	/// type the `extend` or `interface` the signature is in. A `requires` is
+	/// in a signature from `fn` to the `=` or `{` that begins its body.
+	var fn internRequirements(): Vec<(i64, Symbol)> = {
+		var found: Vec<(i64, Symbol)> = Vec()
+		// The types of the blocks the scan is in, by their brace's depth.
+		var owners: Vec<(i64, String)> = Vec()
+		var heading: Option<String> = .None
+		var braces = 0
+		var nested = 0
+		var function: Option<String> = .None
+		var signature = false
+		for index in 0..self.tokens.len() {
+			match self.tokens[index].kind {
+				.Ident(symbol) if braces == 0 && self.interner.resolve(symbol) == "extend" => {
+					heading = self.ownerAt(index + 1)
+				}
+				.Interface => heading = self.identAt(index + 1)
+				.Fn => {
+					function = self.identAt(index + 1)
+					signature = true
+					nested = 0
+				}
+				.LParen | .LBracket => nested += 1
+				.RParen | .RBracket => if nested > 0 then nested -= 1
+				.LBrace => {
+					if nested == 0 then
+						signature = false
+
+					braces += 1
+					if heading is .Some(name) {
+						owners.push((braces, name.clone()))
+						heading = .None
+					}
+				}
+				.RBrace => {
+					if owners.last() is .Some((depth, _)) && depth == braces then
+						owners.pop()
+
+					if braces > 0 then
+						braces -= 1
+				}
+				.Eq if nested == 0 => signature = false
+				.Ident(symbol) if signature &&
+					nested == 0 &&
+					self.interner.resolve(symbol) == "requires" => {
+					val .Some(name) = function.clone() else continue
+					val whose = match owners.last() {
+						.Some((_, owner)) => "\(owner).\(name)"
+						.None => name
+					}
+					val .Some(message) = self.requirementMessage(index, whose) else continue
+					found.push((index, self.interner.intern(message)))
+				}
+				_ => {}
+			}
+		}
+		return found
+	}
+
+	/// The name the token at `at` is, where it is one.
+	/// The type an `extend` names from the token at `at`, as a panic's
+	/// trace names it: its name, or `slice` or `array` for `[T]` and
+	/// `[T; N]`.
+	fn ownerAt(at: i64): Option<String> = {
+		if at >= self.tokens.len() || self.tokens[at].kind != .LBracket then
+			return self.identAt(at)
+
+		var depth = 0
+		for index in at..self.tokens.len() {
+			match self.tokens[index].kind {
+				.LBracket | .LParen | .Lt => depth += 1
+				.RBracket | .RParen | .Gt => {
+					depth -= 1
+					if depth == 0 then
+						return "slice"
+				}
+				.Semi if depth == 1 => return "array"
+				.LBrace | .Eof => return .None
+				_ => {}
+			}
+		}
+		return .None
+	}
+
+	fn identAt(at: i64): Option<String> = {
+		if at >= self.tokens.len() then
+			return .None
+
+		val .Ident(symbol) = self.tokens[at].kind else return .None
+		return self.interner.resolve(symbol).toString()
+	}
+
+	/// The message of the `requires` of `whose` whose word is the token at
+	/// `at`, as `assertMessage` makes an assert's.
+	fn requirementMessage(at: i64, whose: str): Option<String> = {
+		val .Some((condition, note, comma)) = self.conditionAt(at) else return .None
+		val said = "`\(whose)` requires `\(condition)`"
 		return .Some(
 			match (note, comma) {
-				(.Some(note), _) => "\(note): \(condition)"
-				(.None, .Some(_)) => ": \(condition)"
-				(.None, .None) => "assertion failed: \(condition)"
+				(.Some(note), _) => "\(note): \(said)"
+				(.None, .Some(_)) => ": \(said)"
+				(.None, .None) => said
 			},
 		)
 	}

@@ -392,7 +392,7 @@ method      = annotation* visibility? ( "var" | "move" | "static" | "lend" )? fn
 
 fnDecl      = fnSig "=" expr ;
 fnSig       = "fn" IDENT generics? "(" params? ")" secondList? ( ":" type ( "as" IDENT )? lendsFrom? )? keeps?
-              "empties"? assertExpr* ;
+              "empties"? requires* ;
                                          (* `secondList`: the one parameter
                                             a call gives in braces after its
                                             parentheses, `fn column(gap: i64)
@@ -410,12 +410,17 @@ fnSig       = "fn" IDENT generics? "(" params? ")" secondList? ( ":" type ( "as"
                                          (* `as IDENT`: the name of the
                                             generator a function that yields
                                             answers, a type of the module *)
-                                         (* `assertExpr`: a generic's fact
-                                            about its type and length
-                                            parameters, checked while the
-                                            program compiles for each
-                                            instance a call makes; it may
-                                            begin a line of its own *)
+requires    = "requires" "(" expr ( "," expr )? ","? ")" ;
+                                         (* what every call must satisfy,
+                                            checked before the body runs: the
+                                            condition reads the parameters,
+                                            and the second expression is a
+                                            note that says what went wrong;
+                                            not on a C function or on a
+                                            method that implements an
+                                            interface's; it may begin a line
+                                            of its own; `requires` is a word
+                                            here alone *)
 lendsFrom   = "from" lendPath ( "," lendPath )* ;
                                          (* what the result borrows, and
                                             nothing else; `from` is a word

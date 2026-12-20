@@ -9,6 +9,7 @@
 // directory, and a mode set says read only where its owner may not write.
 // A file has no user or group numbers, which are 0.
 
+import std::bytes
 import std::io
 import std::libc
 import std::path
@@ -57,6 +58,16 @@ extern "C" {
 	fn CreateSymbolicLinkA(at: cstring, target: cstring, flags: u32): u8
 	fn CreateHardLinkA(at: cstring, target: cstring, security: ptr<u8>): c_int
 	fn GetTempPathA(size: u32, into: ptr<var u8>): u32
+	fn DeviceIoControl(
+		device: i64,
+		code: u32,
+		input: ptr<u8>,
+		inputSize: u32,
+		output: ptr<var u8>,
+		outputSize: u32,
+		returned: &var u32,
+		overlapped: ptr<u8>,
+	): c_int
 }
 
 /// `BY_HANDLE_FILE_INFORMATION`: what a file is, by its open handle.
@@ -131,6 +142,15 @@ val FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000
 /// and that it is a Unix-domain socket.
 val NAME_SURROGATE: u32 = 0x20000000
 val IO_REPARSE_TAG_AF_UNIX: u32 = 0x80000023
+val IO_REPARSE_TAG_SYMLINK: u32 = 0xA000000C
+/// A junction: a link to a directory, its target written whole.
+val IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA0000003
+val FSCTL_GET_REPARSE_POINT: u32 = 0x000900A8
+/// The most a reparse point holds, `MAXIMUM_REPARSE_DATA_BUFFER_SIZE`.
+val REPARSE_ROOM: i64 = 16384
+// What asking for a reparse point's data answers where there is none: not
+// a link, as Unix's `readlink` answers EINVAL.
+val ERROR_NOT_A_REPARSE_POINT: i32 = 4390
 val MOVEFILE_REPLACE_EXISTING: u32 = 1
 val SYMBOLIC_LINK_FLAG_DIRECTORY: u32 = 1
 /// Made by a user who is not an administrator, where developer mode allows.
@@ -567,6 +587,61 @@ pub fn makeLink(target: str, at: str): Result<void, io::IoError> = {
 	}
 
 	return
+}
+
+/// What the symbolic link at `path` names, as it was written: a path read
+/// from the link's directory, unless it is a whole one, with Windows' `\`s.
+/// A junction's target is a whole path. An error where `path` is no link.
+pub fn readLink(path: str): Result<String, io::IoError> = {
+	val handle = openedToAsk(path, false)?
+	var room: Vec<u8> = .filled(REPARSE_ROOM, 0)
+	var got: u32 = 0
+	val asked = DeviceIoControl(
+		handle,
+		FSCTL_GET_REPARSE_POINT,
+		null,
+		0,
+		room.items(),
+		room.len() as u32,
+		got,
+		null,
+	)
+	val failed = io::lastSystemError()
+	libc::CloseHandle(handle)
+	if asked == 0 then
+		return .Err(if failed == .Other(ERROR_NOT_A_REPARSE_POINT) then .InvalidInput else failed)
+
+	// `REPARSE_DATA_BUFFER`: its tag, then for a link the substitute name's
+	// place and length and the printed name's, in bytes from its path's
+	// start, which a link's flags come before and a junction's do not. The
+	// printed name is the target as written; the substitute, `\??\` and a
+	// whole path, where a link was made with no printed name.
+	val tag = bytes::u32le(room, 0)
+	val names = match tag {
+		IO_REPARSE_TAG_SYMLINK => 20
+		IO_REPARSE_TAG_MOUNT_POINT => 16
+		_ => return .Err(.InvalidInput)
+	}
+	val printed = (bytes::u16le(room, 12) as i64, bytes::u16le(room, 14) as i64)
+	if printed.1 > 0 then
+		return bytes::fromWide(room, names + printed.0, printed.1)
+
+	val substitute = bytes::fromWide(
+		room,
+		names + bytes::u16le(room, 8) as i64,
+		bytes::u16le(room, 10) as i64,
+	)
+	val .Some(rest) = substitute.stripPrefix("\\??\\") else return substitute
+	// A drive's path reads as it is written, and a share's as `\\server\share`;
+	// anything else, a volume by its name, keeps the prefix that says the
+	// path is not to be read again, as `\\?\`.
+	if rest.startsWith("UNC\\") then
+		return "\\\\\(rest[4..rest.len()])"
+
+	if rest.len() >= 2 && rest[1] == b':' then
+		return rest.toString()
+
+	return "\\\\?\\\(rest)"
 }
 
 /// Makes `at` another name of the file at `target`, a hard link: the file

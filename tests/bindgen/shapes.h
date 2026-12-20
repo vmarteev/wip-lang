@@ -146,6 +146,18 @@ typedef struct Point Position;
 typedef Position Spot;
 typedef struct Point *PointRef;
 
+// A struct and a union with no name of their own, which the typedef they
+// are written in names, as many libraries declare all of theirs.
+typedef struct {
+    int width;
+    int height;
+} Extent;
+typedef union {
+    int whole;
+    float part;
+} Amount;
+Extent canvas_extent(const struct Canvas *canvas, Amount scale);
+
 // A pointer to pointers: only the outermost may be a reference, since
 // nothing may hold one.
 void point_collect(struct Point **found, int count);

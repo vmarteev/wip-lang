@@ -13,6 +13,7 @@
 import std::c
 import std::io
 import std::libc
+import std::time::{Instant}
 
 @link("kernel32")
 extern "C" {
@@ -66,6 +67,12 @@ extern "C" {
 		returned: ptr<var u8>,
 	): c_int
 	fn DeleteProcThreadAttributeList(list: ptr<var u8>)
+	/// A pseudo-console of `size`, a `COORD` of columns and rows, which
+	/// reads what is typed from `input` and writes what it shows to
+	/// `output`: an `HRESULT`, 0 where it was made.
+	fn CreatePseudoConsole(size: u32, input: i64, output: i64, flags: u32, console: &var i64): i32
+	fn ResizePseudoConsole(console: i64, size: u32): i32
+	fn ClosePseudoConsole(console: i64)
 	fn GetExitCodeProcess(process: i64, code: &var u32): c_int
 	fn TerminateProcess(process: i64, code: u32): c_int
 	fn WriteFile(
@@ -133,6 +140,8 @@ val STARTF_USESTDHANDLES: u32 = 0x100
 val EXTENDED_STARTUPINFO_PRESENT: u32 = 0x00080000
 /// The attribute that lists the handles a program inherits.
 val PROC_THREAD_ATTRIBUTE_HANDLE_LIST: u64 = 0x20002
+/// The attribute that gives a program a pseudo-console as its console.
+val PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: u64 = 0x20016
 val HANDLE_FLAG_INHERIT: u32 = 1
 val DUPLICATE_SAME_ACCESS: u32 = 2
 /// `GetStdHandle`'s three, as the system numbers them.
@@ -163,7 +172,25 @@ extend Command {
 	/// Starts it with its standard output and errors read into `String`s,
 	/// both at once, and waits for it. Its standard input reads what
 	/// `input` gave it, written as the program reads it, or nothing.
-	pub fn output(): Result<Output, io::IoError> = {
+	pub fn output(): Result<Output, io::IoError> = match self.gathered(-1, () => false) {
+		.Ok(.Some(output)) => output
+		.Ok(.None) => .Err(.Interrupted)
+		.Err(error) => .Err(error)
+	}
+
+	/// As `output`, but asks `stop` as the program's output comes, and
+	/// about every twentieth of a second while none does, and once `stop` answers true, ends the program as `kill`
+	/// does, waits for it, and answers nothing: a deadline, or a wait the
+	/// caller gave up on.
+	pub fn outputUntil(stop: &() => bool): Result<Option<Output>, io::IoError> = self.gathered(
+		STOP_PATIENCE,
+		stop,
+	)
+
+	/// What `output` and `outputUntil` do: `stop` asked after each read, and
+	/// each time nothing has come for `patience` milliseconds, where that is
+	/// not -1.
+	fn gathered(patience: i64, stop: &() => bool): Result<Option<Output>, io::IoError> = {
 		var started = self.spawn(2, self.given.isSome())?
 		val text = match self.given {
 			.Some(text) => text.toStr()
@@ -189,9 +216,24 @@ extend Command {
 				written,
 				buffer,
 				which,
+				patience,
 			)
-			if got <= 0 then
+			if got == 0 || got == -1 then
 				break
+
+			// Asked after each read as well as each wait, so that a program
+			// that writes without a pause is stopped too.
+			if stop() {
+				for fd in [started.output, started.errors, started.input] do
+					if fd >= 0 then
+						libc::close(fd as c_int)
+
+				TerminateProcess(started.handle, 1)
+				waitFor(started)
+				return .None
+			}
+			if got == WAITED then
+				continue
 
 			val read = str::fromBytes(buffer[0..got])
 			if which == 1 then
@@ -199,8 +241,19 @@ extend Command {
 			else
 				stderr.push(read)
 		}
+		// It closed its output, but may not have ended yet: where it may be
+		// stopped, it is asked after rather than waited for.
+		if patience >= 0 {
+			while libc::WaitForSingleObject(started.handle, patience as u32) != 0 {
+				if stop() {
+					TerminateProcess(started.handle, 1)
+					waitFor(started)
+					return .None
+				}
+			}
+		}
 		val exit = waitFor(started)?
-		return Output(exit:, stdout:, stderr:)
+		return .Some(Output(exit:, stdout:, stderr:))
 	}
 
 	/// Starts it with this program's streams, and goes on.
@@ -226,6 +279,67 @@ extend Command {
 			handle: started.handle,
 			input: started.input,
 			reading: io::reader(started.output as i32),
+		)
+	}
+
+	/// Starts it in a terminal of `columns` by `rows` cells that this
+	/// program is: a pseudo-console, ConPTY, which it has as its console,
+	/// reading what this program writes as typed and writing what it shows
+	/// for this program to read. What `input` gave it is not written.
+	/// Each of `columns` and `rows` is from 1 to 32767, which a console's
+	/// size holds.
+	pub fn inTerminal(columns: i64, rows: i64): Result<Terminal, io::IoError>
+		requires(
+			columns >= 1 && columns <= 32767 && rows >= 1 && rows <= 32767,
+			"a terminal of \(columns) by \(rows) cells: each is from 1 to 32767",
+		) = {
+		val ours = Security(inherits: 0)
+		// What is typed, read by the console, and what it shows, read here.
+		var typedReading = INVALID_HANDLE
+		var typedWriting = INVALID_HANDLE
+		var shownReading = INVALID_HANDLE
+		var shownWriting = INVALID_HANDLE
+		if CreatePipe(typedReading, typedWriting, ours, 0) == 0 then
+			return .Err(io::lastSystemError())
+
+		if CreatePipe(shownReading, shownWriting, ours, 0) == 0 {
+			val failed = io::lastSystemError()
+			closeAll([typedReading, typedWriting])
+			return .Err(failed)
+		}
+		var console: i64 = 0
+		val made = CreatePseudoConsole(
+			consoleSize(columns, rows),
+			typedReading,
+			shownWriting,
+			0,
+			console,
+		)
+		// The console keeps its own of the ends it uses.
+		libc::CloseHandle(typedReading)
+		libc::CloseHandle(shownWriting)
+		if made != 0 {
+			libc::CloseHandle(typedWriting)
+			libc::CloseHandle(shownReading)
+			return .Err(io::IoError::Other(made))
+		}
+		val (process, id) = match self.created([INVALID_HANDLE; 3], console) {
+			.Ok(started) => started
+			.Err(error) => {
+				ClosePseudoConsole(console)
+				libc::CloseHandle(typedWriting)
+				libc::CloseHandle(shownReading)
+				return .Err(error)
+			}
+		}
+		val writing = libc::descriptorOf(typedWriting, libc::O_WRONLY | libc::O_BINARY) as i64
+		val reading = libc::descriptorOf(shownReading, libc::O_RDONLY | libc::O_BINARY)
+		return Terminal(
+			id:,
+			handle: process,
+			console:,
+			writing:,
+			reading: io::terminalReader(reading),
 		)
 	}
 
@@ -305,7 +419,7 @@ extend Command {
 				}
 			}
 		}
-		val launched = self.created(given)
+		val launched = self.created(given, 0)
 		closeAll(made)
 		val (process, id) = match launched {
 			.Ok(made) => made
@@ -331,8 +445,10 @@ extend Command {
 	}
 
 	/// The program, made with `streams` its three, which are the handles it
-	/// inherits and no other: its handle and its number.
-	fn created(streams: &[i64; 3]): Result<(i64, i64), io::IoError> = {
+	/// inherits and no other; or, where `console` is a pseudo-console, with
+	/// that as its console, and inheriting nothing: its handle and its
+	/// number.
+	fn created(streams: &[i64; 3], console: i64): Result<(i64, i64), io::IoError> = {
 		// A batch file is run by `cmd.exe`, Windows' own, named whole so
 		// that one beside this program is not run in its place.
 		val batch = isBatch(self.program.toStr())
@@ -358,21 +474,21 @@ extend Command {
 
 		var handles = [streams[0], streams[1], streams[2]]
 		val handleList = addressOf<[i64; 3]>(handles) as ptr<i64>
+		// A pseudo-console is given as the handle itself, where a list of
+		// handles is given by where it is.
+		val inConsole = console != 0
+		val (attribute, value, length) =
+			if inConsole then (PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, console as ptr<i64>, 8)
+			else (PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handleList, 24)
 		if InitializeProcThreadAttributeList(list, 1, 0, size) == 0 ||
-			UpdateProcThreadAttribute(
-				list,
-				0,
-				PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-				handleList,
-				24 as size_t,
-				null,
-				null,
-			) ==
+			UpdateProcThreadAttribute(list, 0, attribute, value, length as size_t, null, null) ==
 				0 {
 			val failed = io::lastSystemError()
 			libc::free(list)
 			return .Err(failed)
 		}
+		// In a pseudo-console its streams are said to be none, so that it
+		// has the console's rather than inherit this program's.
 		var startup = StartupInfo(
 			flags: STARTF_USESTDHANDLES,
 			input: streams[0],
@@ -386,7 +502,7 @@ extend Command {
 			c::pointerTo(line.items()),
 			null,
 			null,
-			1,
+			if inConsole then 0 else 1,
 			EXTENDED_STARTUPINFO_PRESENT,
 			c::pointerTo(environment.items()),
 			if self.place.isEmpty() then null else c::pointerTo(directory.items()),
@@ -617,9 +733,11 @@ fn sameName(entry: str, name: str): bool = {
 // standard output and 2 for standard error; and writes what there is room
 // for of `text` from `written` on into `input`, closing it after the last
 // byte. A pipe that ends is closed, and its number set to -1; 0 is answered
-// once both output pipes have ended, and -1 where reading failed. A pipe
-// says what it holds but not when it holds something, so where nothing
-// came, it is looked into again a millisecond later.
+// once both output pipes have ended, `WAITED` where nothing came for
+// `patience` milliseconds (-1 waits as long as it takes), and -1 where
+// reading failed. A pipe says what it holds but not when it holds
+// something, so where nothing came, it is looked into again a millisecond
+// later.
 fn readOrWrite(
 	output: &var i64,
 	errors: &var i64,
@@ -628,7 +746,11 @@ fn readOrWrite(
 	written: &var i64,
 	buffer: &var [u8],
 	which: &var i64,
+	patience: i64,
 ): i64 = {
+	// Measured by the clock: a `Sleep(1)` lasts a tick of the system's
+	// timer, some 15 milliseconds, not one.
+	val started = Instant::now()
 	while true {
 		if output < 0 && errors < 0 {
 			if input >= 0 {
@@ -668,6 +790,9 @@ fn readOrWrite(
 			which = end
 			return got
 		}
+		if patience >= 0 && started.elapsed().asMillis() >= patience then
+			return WAITED
+
 		libc::Sleep(1)
 	}
 	return 0
@@ -900,6 +1025,144 @@ extend Connected: Destroy {
 		libc::CloseHandle(self.handle)
 	}
 }
+
+// Writes all of `bytes` to the pseudo-console, as typed. Once it is
+// closed, a write answers `.BrokenPipe`.
+extend Terminal: io::Write {
+	var fn writeAll(bytes: &[u8]): Result<void, io::IoError> = {
+		if self.writing < 0 then
+			return .Err(.BrokenPipe)
+
+		var written = 0
+		while written < bytes.len() {
+			val wrote = libc::write(self.writing as c_int, bytes[written..bytes.len()]) as i64
+			if wrote < 0 then
+				return .Err(.BrokenPipe)
+
+			written += wrote
+		}
+	}
+}
+
+extend Terminal {
+	/// Its process number.
+	pub fn id(): i64 = self.id
+
+	/// Writes all of `text` to the terminal, as `writeAll` writes bytes.
+	pub var fn writeText(text: str): Result<void, io::IoError> = self.writeAll(text)
+
+	/// What it shows, read as any `io::Reader` is. On Windows it ends when
+	/// the pseudo-console is closed, where it is dropped, rather than when
+	/// its program ends.
+	pub var fn output(): &var io::Reader = lend self.reading
+
+	/// A reader of its own of what it shows, which another thread may take
+	/// and read on while this one writes and resizes. Once it is made,
+	/// `wait` leaves the reading to it.
+	pub var fn reader(): Result<io::Reader, io::IoError> = {
+		var copy = INVALID_HANDLE
+		val mine = libc::handleOf(io::descriptorOf(self.reading))
+		if DuplicateHandle(
+			GetCurrentProcess(),
+			mine,
+			GetCurrentProcess(),
+			copy,
+			0,
+			0,
+			DUPLICATE_SAME_ACCESS,
+		) ==
+			0 {
+			return .Err(io::lastSystemError())
+		}
+
+		self.readElsewhere = true
+		return io::terminalReader(
+			libc::descriptorOf(copy, libc::O_RDONLY | libc::O_BINARY),
+			closes: true,
+		)
+	}
+
+	/// The terminal made `columns` by `rows` cells, which its program is
+	/// told of. Each is from 1 to 32767.
+	pub fn resize(columns: i64, rows: i64): Result<void, io::IoError>
+		requires(
+			columns >= 1 && columns <= 32767 && rows >= 1 && rows <= 32767,
+			"a terminal of \(columns) by \(rows) cells: each is from 1 to 32767",
+		) = {
+		val failed = ResizePseudoConsole(self.console, consoleSize(columns, rows))
+		if failed != 0 then
+			return .Err(io::IoError::Other(failed))
+
+		return
+	}
+
+	/// How it ended, if it has, without waiting.
+	pub var fn tryWait(): Option<Exit> = {
+		if self.finished then
+			return .None
+
+		val .Ok(.Some(exit)) = waitOn(self.handle, false) else return .None
+		self.finished = true
+		return exit
+	}
+
+	/// Waits for it, and says how it ended; the terminal stays open. The
+	/// console does not take more from a program than its output holds
+	/// until it is read, so what it shows is read meanwhile and held for
+	/// `output()`; where `reader()` made a reader of its own, that reader
+	/// is left to read it.
+	pub var fn wait(): Exit = {
+		if self.finished then
+			return .Code(-1)
+
+		self.finished = true
+		var patience = 1
+		while !self.readElsewhere {
+			match waitOn(self.handle, false) {
+				.Ok(.Some(exit)) => return exit
+				.Ok(.None) => {}
+				.Err(_) => return .Code(-1)
+			}
+			val .Ok(false) = io::holdWhatComes(self.reading, patience) else break
+
+			patience = (patience * 2).min(50)
+		}
+		return match waitOn(self.handle, true) {
+			.Ok(.Some(exit)) => exit
+			_ => .Code(-1)
+		}
+	}
+
+	/// Ends it, as `TerminateProcess` does; it is still waited for.
+	pub fn kill() = {
+		TerminateProcess(self.handle, 1)
+	}
+}
+
+extend Terminal: Destroy {
+	/// A dropped terminal is closed, which ends its program as a console
+	/// window closing does, and its program is waited for. What it shows is
+	/// closed first, so that the console, which may write as it closes,
+	/// does not wait for a reader.
+	var fn destroy() = {
+		val reading = io::descriptorOf(self.reading)
+		if reading >= 0 then
+			libc::close(reading)
+
+		if self.writing >= 0 then
+			libc::close(self.writing as c_int)
+
+		ClosePseudoConsole(self.console)
+		if !self.finished then
+			waitOn(self.handle, true)
+
+		libc::CloseHandle(self.handle)
+	}
+}
+
+/// A `COORD` of `columns` and `rows`, as the console's calls take it: the
+/// columns in its low half.
+fn consoleSize(columns: i64, rows: i64): u32 = (rows as u32 << 16) | (columns as u32 & 0xFFFF)
 
 extend Child: Destroy {
 	/// A dropped child is waited for.

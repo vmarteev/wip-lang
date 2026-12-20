@@ -3,23 +3,31 @@
 // has open but what its command says: every descriptor the library opens
 // is closed in a program started.
 
+import std::c
 import std::io
 import std::libc
 import std::path
+import std::time::{Duration, sleep}
 import std::libc::{
 	EAGAIN,
 	ENOMEM,
 	EINTR,
+	F_DUPFD_CLOEXEC,
 	F_SETFL,
+	O_NOCTTY,
 	O_NONBLOCK,
 	O_RDONLY,
+	O_RDWR,
 	O_WRONLY,
 	POLLIN,
 	POLLOUT,
 	PollFd,
 	Pipe,
+	SIGHUP,
 	SIGKILL,
+	TIOCSWINSZ,
 	WNOHANG,
+	WindowSize,
 	calloc,
 	close,
 	environ,
@@ -29,11 +37,15 @@ import std::libc::{
 	free,
 	getcwd,
 	getpid,
+	grantpt,
 	hidden,
 	holdPipeSignal,
+	ioctl,
 	kill,
 	malloc,
+	open,
 	poll,
+	posix_openpt,
 	posix_spawn_file_actions_addchdir_np,
 	posix_spawn_file_actions_addclose,
 	posix_spawn_file_actions_adddup2,
@@ -44,20 +56,27 @@ import std::libc::{
 	pthread_attr_init,
 	pthread_create,
 	pthread_detach,
+	ptsname_r,
 	read,
 	realpath,
 	releasePipeSignal,
 	sigaddset,
 	sigemptyset,
 	strlen,
+	tcgetpgrp,
+	unlockpt,
 	waitpid,
 	write
 }
 
+/// What a wait for a program's output answers where it wrote to the
+/// program's input and read nothing.
+val WROTE: i64 = -3
+
 extend Command {
 	/// Starts it with this program's terminal, and waits for it.
 	pub fn run(): Result<Exit, io::IoError> = {
-		var (pid, _, _, input) = self.spawn(0, self.given.isSome())?
+		var (pid, _, _, input) = self.spawn(0, self.given.isSome(), "")?
 		if self.given is .Some(text) {
 			var written = 0
 			val held = holdPipeSignal()
@@ -72,8 +91,26 @@ extend Command {
 	/// Starts it with its standard output and errors read into `String`s,
 	/// both at once, and waits for it. Its standard input reads what
 	/// `input` gave it, written as the program reads it, or nothing.
-	pub fn output(): Result<Output, io::IoError> = {
-		var (pid, output, errors, input) = self.spawn(2, self.given.isSome())?
+	pub fn output(): Result<Output, io::IoError> = match self.gathered(-1, () => false) {
+		.Ok(.Some(output)) => output
+		.Ok(.None) => .Err(.Interrupted)
+		.Err(error) => .Err(error)
+	}
+
+	/// As `output`, but asks `stop` as the program's output comes, and
+	/// about every twentieth of a second while none does, and once `stop` answers true, ends the program as `kill`
+	/// does, waits for it, and answers nothing: a deadline, or a wait the
+	/// caller gave up on.
+	pub fn outputUntil(stop: &() => bool): Result<Option<Output>, io::IoError> = self.gathered(
+		STOP_PATIENCE,
+		stop,
+	)
+
+	/// What `output` and `outputUntil` do: `stop` asked after each read and
+	/// write, and each time nothing has come for `patience` milliseconds,
+	/// where that is not -1.
+	fn gathered(patience: i64, stop: &() => bool): Result<Option<Output>, io::IoError> = {
+		var (pid, output, errors, input) = self.spawn(2, self.given.isSome(), "")?
 		val text = match self.given {
 			.Some(text) => text.toStr()
 			.None => ""
@@ -93,11 +130,11 @@ extend Command {
 		var buffer = own [0 as u8; 65536]
 		var which = 0
 		while true {
-			val got = readOrWrite(output, errors, input, text, written, buffer, which)
+			val got = readOrWrite(output, errors, input, text, written, buffer, which, patience)
 			if got == 0 then
 				break
 
-			if got < 0 {
+			if got == -1 {
 				// What failed, with the pipes left closed, so that the
 				// program does not wait for a reader, and it waited for.
 				val failed = io::lastError()
@@ -110,6 +147,23 @@ extend Command {
 				waitFor(pid)
 				return .Err(failed)
 			}
+			// Asked after each read and each write as well as each wait,
+			// so that a program that writes, or reads, without a pause is
+			// stopped too.
+			if stop() {
+				closeEnd(output as c_int)
+				closeEnd(errors as c_int)
+				closeEnd(input as c_int)
+				if writes then
+					releasePipeSignal(held)
+
+				kill(pid as c_int, SIGKILL)
+				waitFor(pid)
+				return .None
+			}
+			if got < 0 then
+				continue
+
 			val read = str::fromBytes(buffer[0..got])
 			if which == 1 then
 				stdout.push(read)
@@ -119,13 +173,29 @@ extend Command {
 		if writes then
 			releasePipeSignal(held)
 
-		val exit = waitFor(pid)?
-		return Output(exit:, stdout:, stderr:)
+		// It closed its output, but may not have ended yet: where it may be
+		// stopped, it is asked after rather than waited for.
+		if patience < 0 {
+			val exit = waitFor(pid)?
+			return .Some(Output(exit:, stdout:, stderr:))
+		}
+		while true {
+			if waitOn(pid, false)? is .Some(exit) then
+				return .Some(Output(exit:, stdout:, stderr:))
+
+			if stop() {
+				kill(pid as c_int, SIGKILL)
+				waitFor(pid)
+				return .None
+			}
+			sleep(Duration::millis(5))
+		}
+		return .None
 	}
 
 	/// Starts it with this program's terminal, and goes on.
 	pub fn start(): Result<Child, io::IoError> = {
-		val (pid, _, _, _) = self.spawn(0, false)?
+		val (pid, _, _, _) = self.spawn(0, false, "")?
 		return Child(id: pid)
 	}
 
@@ -135,7 +205,7 @@ extend Command {
 	/// be started to, it is ended and waited for at once, and the error
 	/// says why.
 	pub fn launch(): Result<void, io::IoError> = {
-		val (pid, _, _, _) = self.spawn(1, false)?
+		val (pid, _, _, _) = self.spawn(1, false, "")?
 		val failed = letGo(pid)
 		if failed != 0 {
 			kill(pid as c_int, SIGKILL)
@@ -151,15 +221,79 @@ extend Command {
 	/// this program's. What `input` gave it is not written: it is given
 	/// what this program writes, when it writes it.
 	pub fn connect(): Result<Connected, io::IoError> = {
-		val (pid, output, _, input) = self.spawn(3, true)?
+		val (pid, output, _, input) = self.spawn(3, true, "")?
 		return Connected(id: pid, input:, reading: io::reader(output as i32))
+	}
+
+	/// Starts it in a terminal of `columns` by `rows` cells that this
+	/// program is: its standard input, output and error the terminal, in a
+	/// session of its own of which the terminal is the controlling one, so
+	/// that it can ask its size, is told when it changes, and ends when it
+	/// closes. What this program writes, it reads as typed; what it
+	/// writes, with the terminal's echo of what it read, this program
+	/// reads. What `input` gave it is not written. `TERM` is not set: it
+	/// names the terminal this program emulates.
+	/// Each of `columns` and `rows` is from 1 to 32767, as on Windows.
+	pub fn inTerminal(columns: i64, rows: i64): Result<Terminal, io::IoError>
+		requires(
+			columns >= 1 && columns <= 32767 && rows >= 1 && rows <= 32767,
+			"a terminal of \(columns) by \(rows) cells: each is from 1 to 32767",
+		) = {
+		// The terminal, closed in every program started but this one from
+		// the moment it is opened, lest another thread start one first.
+		val terminal = posix_openpt(O_RDWR | O_NOCTTY | libc::O_CLOEXEC)
+		if terminal < 0 then
+			return .Err(io::lastError())
+
+		var name: [u8; 128] = [0; 128]
+		if grantpt(terminal) != 0 ||
+			unlockpt(terminal) != 0 ||
+			ptsname_r(terminal, name, 128) != 0 {
+			val failed = io::lastError()
+			close(terminal)
+			return .Err(failed)
+		}
+		val named = str::fromBytes(name[0..strlen(name) as i64])
+		// Its size is set through the other end, held open until the
+		// program has it, since a Mac forgets a size given before anything
+		// opens it; and set before the program starts, which reads it
+		// first thing.
+		val other = open(named.toString().toCstring(), O_RDWR | O_NOCTTY | libc::O_CLOEXEC)
+		val size = [WindowSize(rows: rows as u16, columns: columns as u16)]
+		if other < 0 || ioctl(other, TIOCSWINSZ, c::pointerTo(size)) != 0 {
+			val failed = io::lastError()
+			closeEnd(other)
+			close(terminal)
+			return .Err(failed)
+		}
+		val spawned = self.spawn(4, false, named)
+		close(other)
+		val (pid, _, _, _) = match spawned {
+			.Ok(started) => started
+			.Err(why) => {
+				close(terminal)
+				return .Err(why)
+			}
+		}
+		// The end read from is a second descriptor of it, so that reading
+		// and writing close each their own.
+		val reading = fcntl(terminal, F_DUPFD_CLOEXEC, 0)
+		if reading < 0 {
+			val failed = io::lastError()
+			close(terminal)
+			waitOn(pid, true)
+			return .Err(failed)
+		}
+		return Terminal(id: pid, writing: terminal as i64, reading: io::terminalReader(reading))
 	}
 
 	/// Starts it: 0 with this program's streams, 1 with none, 2 with its
 	/// output and errors in pipes, 3 with its output in a pipe and its errors
-	/// this program's; and where `fed`, its standard input a pipe too. The child, the reading ends of its output's pipes, and the
-	/// writing end of its input's, each -1 where there is none.
-	fn spawn(mode: i64, fed: bool): Result<(i64, i64, i64, i64), io::IoError> = {
+	/// this program's, 4 in a session of its own on the terminal named
+	/// `terminal`; and where `fed`, its standard input a pipe too. The
+	/// child, the reading ends of its output's pipes, and the writing end of
+	/// its input's, each -1 where there is none.
+	fn spawn(mode: i64, fed: bool, terminal: str): Result<(i64, i64, i64, i64), io::IoError> = {
 		var program = self.program.clone()
 		var arguments: Vec<String> = Vec()
 		for argument in self.arguments do
@@ -209,6 +343,14 @@ extend Command {
 			posix_spawn_file_actions_addopen(actions, 1, "/dev/null", O_WRONLY, 0)
 			posix_spawn_file_actions_addopen(actions, 2, "/dev/null", O_WRONLY, 0)
 		}
+		// Opened by its name in the program, after the session is made,
+		// which makes it the session's controlling terminal.
+		var opened = terminal.toString()
+		if mode == 4 {
+			posix_spawn_file_actions_addopen(actions, 0, opened.toCstring(), O_RDWR, 0)
+			posix_spawn_file_actions_adddup2(actions, 0, 1)
+			posix_spawn_file_actions_adddup2(actions, 0, 2)
+		}
 		if mode == 2 || mode == 3 {
 			if openedPipe(output) != 0 || (mode == 2 && openedPipe(errors) != 0) {
 				val failed = io::lastError()
@@ -249,7 +391,7 @@ extend Command {
 		if mode == 0 || mode == 3 then
 			kept.push(2)
 
-		val failed = started(child, program.toCstring(), actions, kept, argv, envp)
+		val failed = started(child, program.toCstring(), actions, kept, mode == 4, argv, envp)
 		posix_spawn_file_actions_destroy(actions)
 		free(argv as ptr<u8>)
 		free(envp as ptr<u8>)
@@ -276,8 +418,10 @@ extend Command {
 // for standard output and 2 for standard error; and writes what there is
 // room for of `text` from `written` on into `input`, closing it after the
 // last byte. A pipe that ends is closed, and its number set to -1; 0 is
-// answered once both output pipes have ended, and -1 where waiting or
-// reading failed, with `errno` saying why and the pipes left open.
+// answered once both output pipes have ended, `WAITED` where nothing came
+// for `patience` milliseconds (-1 waits as long as it takes), and -1 where
+// waiting or reading failed, with `errno` saying why and the pipes left
+// open.
 fn readOrWrite(
 	output: &var i64,
 	errors: &var i64,
@@ -286,6 +430,7 @@ fn readOrWrite(
 	written: &var i64,
 	buffer: &var [u8],
 	which: &var i64,
+	patience: i64,
 ): i64 = {
 	while true {
 		var watched = [PollFd(fd: 0, events: 0, answered: 0); 3]
@@ -313,18 +458,27 @@ fn readOrWrite(
 			}
 			return 0
 		}
-		if poll(watched[0..count], -1) < 0 {
+		val ready = poll(watched[0..count], patience as c_int)
+		if ready < 0 {
 			if errno() == EINTR then
 				continue
 
 			return -1
 		}
+		if ready == 0 then
+			return WAITED
+
 		for k in 0..count {
 			if watched[k].answered == 0 then
 				continue
 
 			if ends[k] == 3 {
 				writeSome(input, text, written)
+				// Where it may be stopped, the caller asks after each write,
+				// lest a program that reads without a pause hold it.
+				if patience >= 0 then
+					return WROTE
+
 				continue
 			}
 			val end = watched[k].fd
@@ -666,6 +820,138 @@ extend Connected: Destroy {
 	var fn destroy() = {
 		self.closeInput()
 		self.closeOutput()
+		if !self.finished then
+			waitOn(self.id, true)
+	}
+}
+
+// Writes all of `bytes` to the terminal, as typed, waiting while it holds
+// what it can. Where every program on it has gone, a write answers
+// `.BrokenPipe`, as one to a program talked to does.
+extend Terminal: io::Write {
+	var fn writeAll(bytes: &[u8]): Result<void, io::IoError> = {
+		if self.writing < 0 then
+			return .Err(.BrokenPipe)
+
+		var written = 0
+		while written < bytes.len() {
+			val wrote = write(self.writing as c_int, bytes[written..bytes.len()]) as i64
+			if wrote >= 0 then
+				written += wrote
+			else if errno() == libc::EIO then
+				return .Err(.BrokenPipe)
+			else if errno() != EINTR then
+				return .Err(io::lastError())
+		}
+	}
+}
+
+extend Terminal {
+	/// Its process number.
+	pub fn id(): i64 = self.id
+
+	/// Writes all of `text` to the terminal, as `writeAll` writes bytes.
+	pub var fn writeText(text: str): Result<void, io::IoError> = self.writeAll(text)
+
+	/// What it writes, with the terminal's echo of what it read, read as
+	/// any `io::Reader` is, and waiting at most what `setTimeout` says. It
+	/// ends where every program on the terminal has gone.
+	pub var fn output(): &var io::Reader = lend self.reading
+
+	/// A reader of its own of what it writes, which another thread may
+	/// take and read on while this one writes and resizes. It reads the
+	/// same bytes as `output()`, whichever asks first having each, so a
+	/// program reads with one of them. Once it is made, `wait` leaves the
+	/// reading to it.
+	pub var fn reader(): Result<io::Reader, io::IoError> = {
+		val another = fcntl(io::descriptorOf(self.reading), F_DUPFD_CLOEXEC, 0)
+		if another < 0 then
+			return .Err(io::lastError())
+
+		self.readElsewhere = true
+		return io::terminalReader(another, closes: true)
+	}
+
+	/// The terminal made `columns` by `rows` cells, which its program is
+	/// told of. Each is from 1 to 32767.
+	pub fn resize(columns: i64, rows: i64): Result<void, io::IoError>
+		requires(
+			columns >= 1 && columns <= 32767 && rows >= 1 && rows <= 32767,
+			"a terminal of \(columns) by \(rows) cells: each is from 1 to 32767",
+		) = {
+		val size = [WindowSize(rows: rows as u16, columns: columns as u16)]
+		if self.writing < 0 || ioctl(self.writing as c_int, TIOCSWINSZ, c::pointerTo(size)) != 0 {
+			return .Err(io::lastError())
+		}
+
+		return
+	}
+
+	/// How it ended, if it has, without waiting.
+	pub var fn tryWait(): Option<Exit> = {
+		if self.finished then
+			return .None
+
+		val .Ok(.Some(exit)) = waitOn(self.id, false) else return .None
+		self.finished = true
+		return exit
+	}
+
+	/// Waits for it, and says how it ended; the terminal stays open, so
+	/// that what it wrote last can still be read. A program does not end
+	/// while what it wrote waits to be read, on a Mac however little, so
+	/// what it shows is read meanwhile and held for `output()`; where
+	/// `reader()` made a reader of its own, that reader is left to read
+	/// it. Asked after `tryWait` said so already, it has nothing more to
+	/// say, and answers `.Code(-1)`.
+	pub var fn wait(): Exit = {
+		if self.finished then
+			return .Code(-1)
+
+		self.finished = true
+		// Whether it has ended is asked between reads, what it shows
+		// watched meanwhile for a time that grows to 50 milliseconds.
+		var patience = 1
+		while !self.readElsewhere {
+			match waitOn(self.id, false) {
+				.Ok(.Some(exit)) => return exit
+				.Ok(.None) => {}
+				.Err(_) => return .Code(-1)
+			}
+			// Where nothing more can come, the wait need read no more.
+			val .Ok(false) = io::holdWhatComes(self.reading, patience) else break
+
+			patience = (patience * 2).min(50)
+		}
+		return waitFor(self.id).unwrapOr(.Code(-1))
+	}
+
+	/// Ends it, as `SIGKILL` does; it is still waited for. Once it has been
+	/// waited for, its number may be another program's, and nothing is
+	/// sent.
+	pub fn kill() = {
+		if !self.finished then
+			kill(self.id as c_int, SIGKILL)
+	}
+}
+
+extend Terminal: Destroy {
+	/// What a program starts is part of it until it ends: a dropped
+	/// terminal is closed, which sends its programs `SIGHUP`, as a terminal
+	/// window closing does, and its program is waited for. The system sends
+	/// it once the last of this end is closed, which a reader of its own
+	/// on another thread may hold open still; so it is sent here, as the
+	/// system would, to the program the terminal is of and to what is in
+	/// its foreground.
+	var fn destroy() = {
+		if !self.finished {
+			val foreground = tcgetpgrp(self.writing as c_int)
+			kill(self.id as c_int, SIGHUP)
+			if foreground > 0 then
+				kill(-foreground, SIGHUP)
+		}
+		closeEnd(self.writing as c_int)
+		closeEnd(io::descriptorOf(self.reading))
 		if !self.finished then
 			waitOn(self.id, true)
 	}

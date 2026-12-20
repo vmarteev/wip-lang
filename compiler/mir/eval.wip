@@ -18,6 +18,7 @@ import hir::{
 	BOOL,
 	ConstId,
 	ConstValue,
+	ExprId,
 	FnId,
 	InterfaceId,
 	Layouts,
@@ -35,6 +36,7 @@ import syntax::{
 	Interner,
 	NOT_A_CONSTANT,
 	NOT_RUN_AT_COMPILE_TIME,
+	REQUIRES_BROKEN,
 	Span,
 	Symbol,
 	TEMPLATE_REFUSED,
@@ -99,12 +101,14 @@ pub fn evaluateWithin(
 	if ids.isEmpty() &&
 		program.asserts.isEmpty() &&
 		program.instanceAsserts.isEmpty() &&
+		program.requirementCalls.isEmpty() &&
 		program.templateChecks.isEmpty() {
 		return Vec()
 	}
 
 	var diagnostics: Vec<Diagnostic> = Vec()
 	var values: Vec<(ConstId, Built)> = Vec()
+	var checked: Vec<(FnId, ExprId)> = Vec()
 	var names = program.locationNames.clone()
 	{
 		var machine = Machine::new(program, interner, locate, steps)
@@ -151,6 +155,24 @@ pub fn evaluateWithin(
 					diagnostics.push(d.clone())
 			}
 		}
+		// What each call whose arguments are fixed as written requires, with
+		// them. One that cannot be worked out here is checked as the program
+		// runs, as any other call is, and so is one whose arguments, or the
+		// condition itself, panic on the way: only the check failing is the
+		// call breaking what the function requires.
+		for (caller, call) in program.requirementCalls.clone() {
+			machine.steps = 0
+			machine.broke = false
+			match machine.call(.Requirement(caller:, call:), Vec(), .None) {
+				.Ok(_) => checked.push((caller, call))
+				.Err(.Panic(message, ..)) => {
+					machine.calls.clear()
+					if machine.broke then
+						diagnostics.push(machine.requirementBroken(caller, call, message))
+				}
+				.Err(_) => machine.calls.clear()
+			}
+		}
 		// What each template refuses in each literal that builds it, asked
 		// once of each text and holes: the same literal written twice is
 		// refused twice, where each is.
@@ -190,6 +212,12 @@ pub fn evaluateWithin(
 	program.locationNames = names
 	for (id, built) in move values do
 		program.consts[id].value = built.intoValue(interner)
+
+	for (caller, call) in checked {
+		var .Some(body) = program.fns[caller].body.take() else continue
+		body.checkedCalls.add(call)
+		program.fns[caller].body = body
+	}
 
 	return diagnostics
 }
@@ -242,8 +270,8 @@ enum Subject {
 	Constant(id: ConstId)
 	/// A top-level `assert`'s function.
 	Assert(id: FnId)
-	/// A generic's signature `assert`, made for an instance: which of the
-	/// program's.
+	/// What a generic requires of its type and length parameters, made for
+	/// an instance: which of the program's.
 	InstanceAssert(index: i64)
 	/// A template's `refusal`, asked of a literal: which of the program's.
 	Template(index: i64)
@@ -252,8 +280,10 @@ enum Subject {
 /// Why running stopped.
 @derive(Clone)
 enum Stop {
-	/// A panic, with its message and where it was written.
-	Panic(message: String, at: Span)
+	/// A panic, with its message and where it was written, and the file,
+	/// line and column it names instead, where it was given a `Location`:
+	/// a broken `requires` names the call.
+	Panic(message: String, at: Span, located: Option<(String, u32, u32)>)
 	/// Something that cannot be done while the program is compiled.
 	Cannot(why: String)
 	/// What a constant's code built that the constant cannot keep.
@@ -272,12 +302,14 @@ struct Failure {
 }
 
 /// What can be called through an address: a function, or the drop function of
-/// an `own` of a type.
+/// an `own` of a type; and what a call whose arguments are fixed as written
+/// requires, checked with them.
 @derive(Eq, Hash)
 enum Callable {
 	Fn(id: FnId)
 	Drop(ty: Ty)
 	DropInPlace(ty: Ty)
+	Requirement(caller: FnId, call: ExprId)
 }
 
 /// An argument: a scalar's bits, or an aggregate's address.
@@ -296,6 +328,8 @@ enum Ran {
 /// One call being run: its body, and the address of each local.
 struct Frame {
 	body: Shared<Body>
+	/// Whether it checks a `requires`.
+	checks: bool
 	locals: Vec<u64>
 	/// The locals whose memory the frame took, freed when it returns.
 	owned: Vec<(u64, u64)>
@@ -328,6 +362,11 @@ view struct Machine {
 	/// The calls being run, outermost first, each with the place it has
 	/// reached.
 	calls: Vec<(String, Span)>
+	/// Whether the last panic was a check of a `requires` failing, called
+	/// from the call it checks: what a call whose arguments are fixed then
+	/// breaks, where any other panic is the arguments' or the condition's
+	/// own, left for the program's run.
+	broke: bool
 	evaluating: Vec<ConstId>
 	failed: Set<ConstId>
 }
@@ -358,6 +397,7 @@ extend Machine {
 			steps: 0,
 			budget:,
 			calls: Vec(),
+			broke: false,
 			evaluating: Vec(),
 			failed: Set(),
 		)
@@ -509,15 +549,18 @@ extend Machine {
 			).withNote(
 				"a top-level assert is checked while the program is compiled, for the target it is compiled for",
 			)
-			// A generic's signature `assert`, at the call whose type arguments
-			// it does not hold for.
+			// What a generic requires of its type arguments, at the call whose
+			// type arguments it does not hold for.
 			.Panic(message, ..) if instance.isSome() &&
 				failure.calls.len() == 1 => return self.instanceAssertFailed(
 				instance.unwrap(),
 				message,
 			)
-			.Panic(message, at) => {
-				val (file, line, column) = locate(at)
+			.Panic(message, at, located) => {
+				val (file, line, column) = match located {
+					.Some(place) => place.clone()
+					.None => locate(at)
+				}
 				Diagnostic::error(
 					CONSTANT_PANICKED,
 					"\(working) panicked: \(message)",
@@ -558,6 +601,9 @@ extend Machine {
 		val calls = &failure.calls
 		for index in 0..calls.len().min(SHOWN_CALLS) {
 			val (function, at) = calls[index]
+			if function.isEmpty() then
+				continue
+
 			val (file, line, _) = locate(at)
 			noted = noted.withNote("in \(function) (\(file):\(line))")
 		}
@@ -721,7 +767,7 @@ extend Machine {
 	}
 
 	/// The error where the `index`th instance assert does not hold: at the
-	/// call, with its type arguments, the `assert` as where it is asked, and
+	/// call, with its type arguments, the `requires` as where it is asked, and
 	/// the call of the generic where that was inside another's instance.
 	fn instanceAssertFailed(index: i64, message: &String): Diagnostic = {
 		val checked = &self.program.instanceAsserts[index]
@@ -741,14 +787,34 @@ extend Machine {
 			"\(message)\(forArgs)",
 			checked.call,
 			"does not hold for this call",
-		).withNote("`\(name)` asserts this of its type arguments, while the program is compiled, for each instance a call makes")
+		).withNote("`\(name)` requires this of its type arguments, checked while the program is compiled, for each instance a call makes")
 		if self.program.fns[checked.assertion].instanceOf is .Some((generic, _)) then
-			diagnostic = diagnostic.withSecondary(self.program.fns[generic].span, "asserted here")
+			diagnostic = diagnostic.withSecondary(self.program.fns[generic].span, "required here")
 
 		if checked.through is .Some(through) then
 			diagnostic = diagnostic.withSecondary(through, "called here, in a generic's instance")
 
 		return diagnostic
+	}
+
+	/// Where the call `call` in `caller` is written.
+	fn callSpan(caller: FnId, call: ExprId): Span = match self.program.fns[caller].body {
+		.Some(body) => body.exprs[call].span
+		.None => Span::at(0)
+	}
+
+	/// The error of a call whose arguments are fixed as written and break
+	/// what its function requires, with the panic the check made.
+	fn requirementBroken(caller: FnId, call: ExprId, message: &str): Diagnostic = {
+		val at = self.callSpan(caller, call)
+		return Diagnostic::error(
+			REQUIRES_BROKEN,
+			"this call breaks what its function requires",
+			at,
+			message,
+		).withNote(
+			"every argument is fixed as written, so what the function requires is checked while the program is compiled",
+		)
 	}
 
 	/// The calls being run, innermost first.
@@ -903,6 +969,12 @@ extend Machine {
 			}
 			.Drop(ty) => lowerDropFn(self.program, self.interner, ty)
 			.DropInPlace(ty) => lowerDropInPlaceFn(self.program, self.interner, ty)
+			.Requirement(caller, call) => lowerRequirementCall(
+				self.program,
+				self.interner,
+				caller,
+				call,
+			)
 		}
 		val shared = Shared::of(body)
 		self.bodies.put(callable, shared.share())
@@ -912,6 +984,7 @@ extend Machine {
 	fn nameOf(callable: &Callable): String = match callable {
 		.Fn(id) => self.program.fnName(id, self.interner)
 		.Drop(ty) | .DropInPlace(ty) => "drop<\(self.program.tyName(ty, self.interner))>"
+		.Requirement(caller, ..) => self.program.fnName(caller, self.interner)
 	}
 
 	/// Runs a call: its arguments, and where an aggregate result goes. Answers
@@ -930,16 +1003,25 @@ extend Machine {
 					return self.cCall(id, given)
 			}
 			val body = self.body(calling)?
-			val name = self.nameOf(calling)
+			// What checks a `requires` is the compiler's, and so is the entry a
+			// table of methods holds that checks with the call's place: each goes
+			// unnamed, and the calls noted pass over it to the call it checks.
+			val passedOver =
+				calling is .Fn(id) &&
+				(self.program.fns[id].requirementOf.isSome() ||
+					self.program.fns[id].generated is .Some(.DynEntry(..)))
+			val name = if passedOver then String() else self.nameOf(calling)
 			val at = match calling {
 				.Fn(id) => self.program.fns[id].span
+				.Requirement(caller, call) => self.callSpan(caller, call)
 				_ => Span::at(0)
 			}
 			if self.calls.len() >= MOST_CALLS then
 				return .Err(.Budget("many calls deep"))
 
 			self.calls.push((name, at))
-			var frame = Frame(body: body.share(), locals: Vec(), owned: Vec())
+			val checks = calling is .Fn(id) && self.program.fns[id].requirementOf.isSome()
+			var frame = Frame(body: body.share(), checks:, locals: Vec(), owned: Vec())
 			var next = 0
 			for decl in body.value().locals {
 				val aggregate = isAggregate(self.program, decl.ty)
@@ -1027,7 +1109,7 @@ extend Machine {
 					]
 					return .Became(callee:, args: values)
 				}
-				.Panic(note, message, at, ..) => {
+				.Panic(note, message, at, located) => {
 					var text = String()
 					if note is .Some(.Copy(place)) {
 						val address = self.place(frame, place)?
@@ -1038,7 +1120,13 @@ extend Machine {
 					if message is .Some(m) then
 						text.push(self.interner.resolve(m))
 
-					return .Err(.Panic(message: text, at:))
+					val place: Option<(String, u32, u32)> = match located {
+						.Some(.Copy(given)) => self.located(frame, given)?
+						_ => .None
+					}
+					// The check is called by the call it checks, so two deep.
+					self.broke = frame.checks && self.calls.len() == 2
+					return .Err(.Panic(message: text, at:, located: place))
 				}
 				.Unreachable => return .Err(.Cannot("reached code that no path was to reach"))
 			}
@@ -1126,6 +1214,7 @@ extend Machine {
 						return .Err(.Panic(
 							message: "a value was dropped after it was moved away",
 							at:,
+							located: .None,
 						))
 				}
 			}
@@ -1190,7 +1279,7 @@ extend Machine {
 				val l = self.scalar(frame, lhs)?
 				val r = self.scalar(frame, rhs)?
 				val .Some(value) = checked(program, ty, op, l, r) else {
-					return .Err(.Panic(message: overflowMessage(op), at:))
+					return .Err(.Panic(message: overflowMessage(op), at:, located: .None))
 				}
 				val address = self.place(frame, dest)?
 				self.store(address, ty, value)?
@@ -1261,7 +1350,7 @@ extend Machine {
 						self.narrowingMessage(bits, from, to)
 					}
 				}
-				return .Err(.Panic(message:, at:))
+				return .Err(.Panic(message:, at:, located: .None))
 			}
 		}
 		return
@@ -1819,6 +1908,24 @@ extend Machine {
 	}
 
 	fn readWord(address: u64): Result<u64, Stop> = self.readInt(address, 8)? as u64
+
+	/// The file, line and column the `Location` at `place` names: its line
+	/// and column as they are, and its file's name by its number.
+	var fn located(frame: &Frame, place: &Place): Result<Option<(String, u32, u32)>, Stop> = {
+		val body: &Body = &frame.body.value()
+		val ty = placeTy(self.program, body, place)
+		val address = self.place(frame, place)?
+		val offsets: Vec<u64> = [
+			for field in 0..3 do
+				yield self.layouts.fieldOffset(self.program, ty, field as u32) as u64
+		]
+
+		val line = self.readInt(address + offsets[0], 8)? as u32
+		val column = self.readInt(address + offsets[1], 8)? as u32
+		val file = self.readInt(address + offsets[2], 4)? as u32
+		val .Some(name) = self.names.name(file) else return .None
+		return .Ok((name.toString(), line, column))
+	}
 
 	var fn writeWord(address: u64, value: u64): Result<void, Stop> = self.writeInt(
 		address,

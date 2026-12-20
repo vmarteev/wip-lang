@@ -595,6 +595,11 @@ panicked: a placement places something: count > 0
 Tests also use `assert` to state what they expect; [page 12](12-tools.md)
 covers tests.
 
+If the condition is about a function's arguments, something the caller
+must get right, state it with `requires` on the function's signature
+instead. Its failure names the caller's line rather than a line inside the
+function. [Page 3](03-functions.md#what-a-call-requires) covers it.
+
 An assert written at the top level, among the declarations, is checked at
 compile time, for the target being compiled. If its condition is false,
 compilation fails with an error that says what the assert would say at run
@@ -636,10 +641,10 @@ fn main() = {
 ```
 
 An assert inside a function body is checked when it runs, in every build,
-even if its condition could be computed at compile time. An assert in a
-generic function's signature is checked at compile time, once for each set
-of type arguments that a call supplies
-([page 3](03-functions.md#generic-functions)).
+even if its condition could be computed at compile time. A generic
+function's `requires` that reads only its type and length parameters is
+checked at compile time, once for each set of type arguments that a call
+supplies ([page 3](03-functions.md#conditions-on-type-arguments)).
 
 ## `never`
 

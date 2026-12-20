@@ -3,6 +3,85 @@
 This file lists the changes in each published version of Wip, newest
 first.
 
+## 0.26.0 - 2026-12-19
+
+- **What a call requires, in the signature.** You can state what every
+  call must satisfy with `requires(condition)` or
+  `requires(condition, note)` after a function's signature, one to a
+  line. The compiler checks it at every call, before the body runs, in
+  every build. A call that breaks it panics at the caller's line, at the
+  function's name, and the message names the function and the condition.
+  - A condition reads the parameters, `self`, implicits and defaults,
+    each through `&`, so it cannot change them (E0412). A `pub`
+    function's condition reads only what is `pub` (E0516).
+  - If every argument of a call is fixed as written, made of literals,
+    constants and type arguments, the compiler checks the condition at
+    compile time instead, and a call that breaks it does not compile
+    (E0517).
+  - A function entered without a visible call, as a function value, from
+    C through a pointer, or exported with `@export("C")`, checks its
+    conditions as it is entered.
+  - An interface's method can have a `requires`, which every
+    implementation then has, through `&dyn` too. An implementation
+    cannot add one, nor can a C function, `main` or a test (E0515).
+  - A generic function's condition that reads only its type and length
+    parameters is checked at compile time, once for each set of type
+    arguments a call gives (E0445).
+  - Hover and signature help in the language server show a function's
+    conditions.
+- **Breaking: an `assert` after a signature is rejected.** What a generic
+  function asserted of its type arguments is now written `requires`
+  (E0465); `wip fix` rewrites it.
+- **Breaking: the standard library states its checks with `requires`.**
+  27 functions moved, among them `Vec`'s and `InlineVec`'s `insert`,
+  `remove`, `swapRemove` and `atLast`, a slice's `copyFrom`, `copyWithin`
+  and `split`, `str`'s `replace` and `repeat`, `io::setEnv`,
+  `sync::ring` and `Random`'s ranges. Those that took an `implicit at:
+  Location` only to blame the caller no longer take it, so a call that
+  passed `at:` must drop it. A call whose fixed arguments break a
+  condition, such as `Vec::withCapacity(-1)`, is now rejected at compile
+  time.
+- **A note on a line of its own is kept.** When `wip fmt` put a long
+  `assert`'s condition and note on lines of their own, with a comma after
+  the note, the note was dropped from the panic's message. It is kept
+  now.
+- **`Command.outputUntil(stop)`** runs a program and collects its output
+  as `output()` does, but asks `stop` as output comes and while none
+  does. Once `stop` answers true, it ends the program and answers
+  `.None`. A deadline and a cancellation are both a closure.
+- **`Command.inTerminal(columns, rows)`** starts a program on a new
+  pseudo-terminal, ConPTY on Windows, so that a shell is interactive, an
+  editor draws its screen, and Ctrl-C interrupts. A `Terminal` is written
+  to as typed, read through `output()` or a `reader()` of its own for
+  another thread, resized, waited for and killed. When it is dropped, the
+  terminal closes, which ends a shell, and its program is waited for.
+- **`fs::readLink(path)`** answers what a symbolic link names, as it was
+  written, and an error for a path that is not a link. On Windows it
+  reads junctions and links to shares as well.
+- **`@libraryPath("dir")`** on an extern block puts a directory of the
+  module on the linker's search path, so that a module can carry a
+  library already built, one written in Zig or Rust for example. A path
+  that is absolute or leaves the module is rejected, and so is a
+  directory that is not there. The header `wip build --header` writes
+  names these directories as whole paths.
+- **`wip bindgen` declares `typedef struct { ... } Point;`** under the
+  typedef's name. Before, such a struct was left out, and with it every
+  function and struct that used it.
+- **Type inference.**
+  - A generic struct built in an argument of a generic call is told what
+    the call knows of its type arguments, and its fields decide the rest.
+  - `.Variant` passed where an `Option` of a function is expected is
+    looked up in what the function answers.
+  - `?` finds a `From` conversion written in another file of the module,
+    whichever file is compiled first.
+- **A binding bound from another binding goes stale with their place.**
+  `if outer is .Some(view) && view is .Some(inner)`, then a change of
+  `outer`, then a use of `inner`, was accepted, and read what the change
+  had moved or freed. The compiler now rejects it.
+- **`wip fmt`** puts a lambda in braces on the call's line only where the
+  whole call fits on that line unbroken, so that formatting a file twice
+  gives the same result.
+
 ## 0.25.1 - 2026-12-16
 
 - **Built-in type names are reserved everywhere.** The compiler now

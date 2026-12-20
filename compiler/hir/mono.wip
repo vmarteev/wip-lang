@@ -32,8 +32,137 @@ val MAX_TYPE_DEPTH: u32 = 64
 /// order they are found.
 pub fn instantiate(program: &var Program, interner: &Interner): Vec<Diagnostic> = {
 	val diagnostics = makeInstances(program, interner)
+	checkedEntries(program)
+	program.requirementCalls = fixedCalls(program)
 	program.fnValues = fnValues(program)
 	return diagnostics
+}
+
+/// The calls of functions with `requires` whose every argument is fixed as
+/// written: what they require is checked while the program is compiled. An
+/// instance's call is judged as its generic writes it, so an argument that
+/// depends on the generic's parameters is not fixed, and is checked as the
+/// program runs, the same for every instance.
+fn fixedCalls(program: &Program): Vec<(FnId, ExprId)> = {
+	var found: Vec<(FnId, ExprId)> = Vec()
+	for id in program.fns.ids() {
+		val def = &program.fns[id]
+		if !program.isCompiled(id) then
+			continue
+
+		val .Some(body) = def.body else continue
+		val written: &Body = match def.instanceOf {
+			.Some((generic, _)) => match program.fns[generic].body {
+				.Some(b) => b
+				.None => continue
+			}
+			.None => body
+		}
+		for at in body.exprs.ids() {
+			val .Call(callee, ..) = body.exprs[at].kind else continue
+			if program.fns[callee].requirements.isEmpty() || at.index() >= written.exprs.len() then
+				continue
+
+			val .Call(args, typeArgs, ..) = written.exprs[at].kind else continue
+			if !program.types.list(typeArgs).all((ty) => !program.types.isGeneric(ty)) then
+				continue
+
+			if args.all((arg) => fixed(program, written, arg)) then
+				found.push((id, at))
+		}
+	}
+	return found
+}
+
+/// Whether an expression is made only of what is fixed as written: literals,
+/// constants, and type and length arguments that do not depend on the
+/// enclosing generic's parameters. A local binding is never read.
+fn fixed(program: &Program, body: &Body, e: ExprId): bool = {
+	val expr = &body.exprs[e]
+	if program.types.isGeneric(expr.ty) then
+		return false
+
+	return match expr.kind {
+		.Int(..) | .Float(..) | .Bool(..) | .Str(..) | .Null | .Zeroed | .Here | .Table(..) => true
+		.LengthOf(length) => !program.types.isGeneric(length)
+		.Unary(operand, ..) | .Cast(inner: operand, ..) | .Deref(operand) | .Ref(operand)
+		| .Lend(place: operand) | .Unsize(operand) => fixed(program, body, operand)
+		.Binary(lhs, rhs, ..) => fixed(program, body, lhs) && fixed(program, body, rhs)
+		.ArrayRepeat(elem, ..) => fixed(program, body, elem)
+		.SubSlice(base, lo, hi) =>
+			fixed(program, body, base) &&
+				[lo, hi].all((bound) => if bound is .Some(b) then fixed(program, body, b) else true)
+		.Array(elems) | .Struct(fields: elems, ..) | .Variant(args: elems, ..) => elems.all(
+			(part) => fixed(program, body, part),
+		)
+		_ => false
+	}
+}
+
+/// What a table of methods holds for `found`, which implements `method`: the
+/// function itself, or where the method says `requires`, an entry that
+/// takes the place of the call through `&dyn` last and checks first.
+fn dynEntry(program: &var Program, method: FnId, found: FnId): FnId = {
+	val checks = program.fns[method].requirements.clone()
+	if checks.isEmpty() then
+		return found
+
+	val located = program.fns[checks[0]].params[program.fns[checks[0]].params.len() - 1].ty
+	var entry = program.fns[found].clone()
+	entry.params.push(ParamDef(
+		name: Symbol::assertion(),
+		nameSpan: entry.span,
+		ty: located,
+		span: entry.span,
+		default: .None,
+	))
+	entry.generated = .DynEntry(of: found)
+	entry.body = .None
+	entry.requirements = Vec()
+	entry.requiredAs = .None
+	entry.exportsC = false
+	entry.isTailrec = false
+	entry.isInline = false
+	return program.fns.add(entry)
+}
+
+/// Gives each function with `requires` that is entered other than by a
+/// call the compiler sees an entry that checks first: one named as a value
+/// is named by its entry instead, and one exported to C exports its entry.
+/// A call the compiler sees checks at the call, and calls the function.
+fn checkedEntries(program: &var Program) = {
+	val named = fnValues(program)
+	var entries: Map<FnId, FnId> = Map()
+	for id in program.fns.ids() {
+		val def = &program.fns[id]
+		if def.requirements.isEmpty() ||
+			!program.isCompiled(id) ||
+			!named.contains(id) && !def.exportsC {
+			continue
+		}
+		var entry = def.clone()
+		entry.generated = .Entry(of: id)
+		entry.body = .None
+		entry.requirements = Vec()
+		entry.isTailrec = false
+		entry.isInline = false
+		val made = program.fns.add(entry)
+		program.fns[id].exportsC = false
+		entries.put(id, made)
+	}
+	if entries.isEmpty() then
+		return
+
+	for id in program.fns.ids() {
+		var .Some(body) = program.fns[id].body.take() else continue
+		for e in body.exprs.ids() {
+			if body.exprs[e].kind is .FnRef(id: named, typeArgs) &&
+				entries.get(named) is .Some(entry) {
+				body.exprs[e].kind = .FnRef(id: entry, typeArgs:)
+			}
+		}
+		program.fns[id].body = body
+	}
 }
 
 /// The functions some body uses as a value, by the instance it names.
@@ -89,7 +218,45 @@ extend Instances {
 		val instance = makeInstance(program, generic, args, module)
 		self.made.put(key, instance)
 		self.work.push((instance, depth + 1))
+		// What it requires, checked by the instances of its generic's checks
+		// for the same type arguments, or of its interface's method's for
+		// those arguments made this instance's.
+		val requirements = program.fns[generic].requirements.clone()
+		if !requirements.isEmpty() {
+			val checks: Vec<FnId> = [
+				for requirement in requirements do
+					if self.of(program, requirement, args, module, depth) is .Some(check) then
+						yield check
+			]
+			program.fns[instance].requirements = checks
+		} else if program.fns[generic].requiredAs is .Some((method, written)) {
+			val tys = program.types.list(args).toVec()
+			val substituted: Vec<Ty> = [
+				for ty in program.types.list(written).toVec() do
+					yield program.types.subst(ty, tys)
+			]
+			val list = program.types.internList(substituted)
+			program.fns[instance].requirements = self.required(program, method, list, module, depth)
+		}
 		return instance
+	}
+
+	/// The instances of the checks of what `method`, an interface's, requires,
+	/// for these type arguments.
+	var fn required(
+		program: &var Program,
+		method: FnId,
+		args: TyList,
+		module: u32,
+		depth: u32,
+	): Vec<FnId> = {
+		val requirements = program.fns[method].requirements.clone()
+		val checks: Vec<FnId> = [
+			for requirement in requirements do
+				if self.of(program, requirement, args, module, depth) is .Some(check) then
+					yield check
+		]
+		return checks
 	}
 }
 
@@ -110,6 +277,21 @@ fn makeInstances(program: &var Program, interner: &Interner): Vec<Diagnostic> = 
 	for id in program.fns.ids() do
 		if program.fns[id].generics.isEmpty() && program.fns[id].body.isSome() then
 			instances.work.push((id, 0))
+
+	// What an implementation of an interface's method requires, where the
+	// implementation is not generic: the method's checks, for its type.
+	for id in program.fns.ids() {
+		val def = &program.fns[id]
+		if !def.generics.isEmpty() || def.instanceOf.isSome() then
+			continue
+
+		val .Some((method, args)) = def.requiredAs else continue
+		if program.fns[method].requirements.isEmpty() then
+			continue
+
+		val module = def.module
+		program.fns[id].requirements = instances.required(program, method, args, module, 0)
+	}
 
 	// A `main` that returns a `Result` hands it to the prelude, which reports
 	// the error and answers with the exit code. Nothing calls that function,
@@ -244,24 +426,23 @@ fn makeInstances(program: &var Program, interner: &Interner): Vec<Diagnostic> = 
 				continue
 
 			val methods = program.interfaces[interfaceId].methods.clone()
-			var concrete: Vec<FnId> = Vec()
-			for method in methods {
+			val concrete: Vec<FnId> = [for method in methods {
 				val .Some(
 					(implementation, methodArgs),
 				) = implementationOf(program, interfaceId, method.id, [ty]) else {
 					continue
 				}
-				if methodArgs.isEmpty() {
-					concrete.push(implementation)
-					continue
-				}
-				val list = program.types.internList(methodArgs)
-				concrete.push(
-					instances.of(program, implementation, list, module, depth).unwrapOr(
+				val found =
+					if methodArgs.isEmpty() then implementation
+					else instances.of(
+						program,
 						implementation,
-					),
-				)
-			}
+						program.types.internList(methodArgs),
+						module,
+						depth,
+					).unwrapOr(implementation)
+				yield dynEntry(program, method.id, found)
+			}]
 			program.vtables.push(VTableDef(interfaceId:, ty:, methods: concrete))
 		}
 		// Calls whose `Self` is an array, which the slice's implementation

@@ -208,6 +208,7 @@
 "from" @keyword
 "keeps" @keyword
 "empties" @keyword
+"requires" @keyword
 ((modifier) @keyword (#eq? @keyword "implicit"))
 
 [

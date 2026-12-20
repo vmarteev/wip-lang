@@ -40,14 +40,21 @@ fn describe(n: i64): str = {
     return if n == 0 then "zero" else "positive"
 }
 
+// Checked at every call; a call that breaks it panics at the caller's line.
+fn percent(part: i64, whole: i64): i64
+    requires(whole > 0, "of nothing") = part * 100 / whole
+
 fn main() = {
     assert(area(3) == 3 && area(3, height: 4) == 12)
     assert(describe(-2) == "negative")
+    assert(percent(1, 4) == 25)
 }
 ```
 
 A function written as `= expression` returns the value of that
 expression. A function whose body is a block ends with `return`.
+`requires(condition)` after the signature states what every call must
+satisfy.
 [Page 3](03-functions.md)
 
 ## Choices

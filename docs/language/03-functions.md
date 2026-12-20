@@ -1502,6 +1502,25 @@ fn main() = {
 }
 ```
 
+Where the other arguments decide only some of a generic struct's type
+arguments, the struct is given those, and its own fields decide the
+rest. In `count(Labelled(items: Vec(), label: "none"))`, the parameter
+says the items are `i64`s, which `Vec()` alone cannot, and the label says
+that `L` is a `str`:
+
+```wip,run
+struct Labelled<T, L> {
+    items: Vec<T>
+    label: L
+}
+
+fn count<L>(numbers: Labelled<i64, L>): i64 = numbers.items.len()
+
+fn main() = {
+    assert(count(Labelled(items: Vec(), label: "none")) == 0)
+}
+```
+
 Among these, a lambda whose parameter types name a type argument that
 nothing has decided yet waits for the other arguments, which may decide
 it. A lambda with no parameters determines its return type first. A
@@ -1625,23 +1644,174 @@ fn main() = {
 }
 ```
 
-A generic function's signature can end with `assert(…)`: a fact about its
-type and length parameters that every call must satisfy, such as that a
-type fits the space a buffer has for it.
+## What a call requires
 
-- The fact can read only what is known at compile time: the type and
-  length parameters (the function's and its type's), constants,
-  `c::sizeOf`, and anything else that runs at compile time. It never reads
-  a value parameter, which is known only when the call runs.
-- The compiler checks the fact at compile time, once for each set of type
-  arguments a call gives. A fact that does not hold is an error at that
-  call (E0445), which names the type arguments. If the call comes through
-  another generic function, the error is at the call that created that
-  instance, and the generic function's call is shown as the way there.
+Some functions only make sense for some arguments: an index within a
+vector, a range that is not empty. You state that demand in the
+function's signature with `requires(condition)`, after the result type
+and before the body. The compiler checks it at every call, before the
+body runs:
+
+```wip,run
+fn twice(x: i64): i64
+    requires(x > 0) = x * 2
+
+fn floatIn(low: f64, high: f64): f64
+    requires(low < high, "a float is chosen from an empty range")
+    requires(low.isFinite() && high.isFinite()) = (low + high) / 2
+
+fn main() = {
+    assert(twice(4) == 8)
+    assert(floatIn(1.0, 3.0) == 2.0)
+}
+```
+
+Each `requires` goes on its own line, and you can write as many as you
+need. `wip fmt` puts each on its own line, even where the signature would
+fit with it on one. The parentheses are required. The second argument is an optional
+note, as an `assert`'s is: it says what went wrong in words, and it can
+read the arguments, `"\(low)..\(high) is empty"`.
+
+A call that breaks a condition panics at the caller's line, not inside
+the function, since the caller is the one to fix. The message names the
+function and the condition:
+
+```
+panicked: a float is chosen from an empty range: `floatIn` requires `low < high`
+  at main.wip:8:17
+```
+
+The check runs in every build, as an `assert` does, and nothing removes
+it. If a check costs too much to ship, say so in the condition itself:
+`requires(!DEBUG_BUILD || isSorted(values))`.
+
+If every argument of a call is fixed as written, the compiler checks the
+condition at compile time instead, and a call that breaks it does not
+compile (E0517). An argument is fixed when it is made only of literals,
+constants, and type or length arguments that don't depend on the
+enclosing generic's parameters. A call that reads a local variable is
+checked when the program runs, even if the variable never changes:
+
+```wip,error=E0517
+val SLOTS: i64 = 4
+
+fn slot(index: i64): i64
+    requires(index < SLOTS, "slot \(index) of \(SLOTS)") = index
+
+fn main() = {
+    val last = slot(SLOTS)
+}
+```
+
+A call checked at compile time is not checked again when the program
+runs. If the compiler can't work the condition out, because it calls C,
+for example, the call is checked at run time like any other.
+
+A condition reads the function's parameters, `self`, implicit parameters,
+and parameters left to their defaults, which are filled in first. It
+reads each of them through `&`, whatever the function takes them as, so a
+condition cannot change what it reads: calling a `var` method on a
+parameter there is an error (E0412).
+
+A `pub` function's condition reads only what is `pub`. A caller sees the
+condition in the signature and in the panic, and
+must be able to read it and to test for it before the call. So a
+condition written in terms of a private field is an error (E0516); a
+`pub` method that says the same thing reads well instead. The note is
+not held to this rule, since it only describes the failure:
+
+```wip,error=E0516
+pub struct Shelf {
+    items: Vec<i64>
+}
+
+extend Shelf {
+    pub fn len(): i64 = self.items.len()
+
+    // `self.len()` would do.
+    pub fn at(index: i64): i64
+        requires(index < self.items.len()) = self.items[index]
+}
+
+fn main() = {}
+```
+
+A function can also be entered without a call you can see: you pass it as
+a function value, C calls it through a function pointer, or C calls it
+by name because it is exported with `@export("C")`. The compiler checks
+the conditions there too, as the function is entered. With no call to
+blame, the panic names the function's own signature:
+
+```
+panicked: twice -1: `twice` requires `x > 0`
+  at main.wip:26:1
+  in twice (main.wip:26)
+  in apply (main.wip:29)
+```
+
+Use `requires` for what the caller must get right, stated in terms of the
+arguments before any work is done. A check that comes out of the work
+itself, such as a parser finding bad input, stays in the body.
+
+An interface's method can have a `requires` too. Every implementation of
+the method then has it, and every call checks it: a call of the
+implementation, a call through a constraint, and a call through `&dyn`,
+which names the call's own line:
+
+```wip,run
+interface Shelf {
+    fn len(): i64
+    fn at(index: i64): i64
+        requires(index >= 0 && index < self.len())
+}
+
+struct Row {
+    items: Vec<i64>
+}
+
+extend Row: Shelf {
+    fn len(): i64 = self.items.len()
+    fn at(index: i64): i64 = self.items[index]
+}
+
+fn second<S: Shelf>(shelf: &S): i64 = shelf.at(1)
+
+fn main() = {
+    val row = Row(items: [4, 5])
+    val shelf: &dyn Shelf = &row
+    assert(second(row) == 5 && shelf.at(0) == 4)
+}
+```
+
+Some functions cannot have a `requires` (E0515). A C function's
+declaration cannot, since the compiler does not call it through Wip: a
+function in Wip that wraps it states what it requires. A method that
+implements an interface's method cannot either. A caller through the
+interface knows only what the interface asks, so the method checks
+anything more in its body. Neither can `main` or a test: the program's
+start and `wip test` call them, and pass them nothing to check.
+
+### Conditions on type arguments
+
+A generic function's `requires` can state a fact about its type and
+length parameters alone, such as that a type fits the space a buffer has
+for it.
+
+- A condition that reads no value parameter is the same for every call
+  with the same type arguments. The compiler checks it at compile time,
+  once for each set of type arguments a call gives, and never at run
+  time. A fact that does not hold is an error at that call (E0445), which
+  names the type arguments. If the call comes through another generic
+  function, the error is at the call that created that instance, and the
+  generic function's call is shown as the way there.
+- The fact can read the type and length parameters (the function's and
+  its type's), constants, `c::sizeOf`, and anything else that runs at
+  compile time.
+- The check holds even where the call sits under an `if` that rules the
+  instance out, since the instance itself is wrong. A generic function
+  that guards such a call states the guard as its own `requires`, which
+  moves the error to where the instance is chosen.
 - The body is still checked only once, and assumes nothing from the fact.
-
-An `assert` in a body is checked when it runs, and one at the top level
-is checked once ([page 9](09-errors.md#assert)):
 
 ```wip,run
 import std::c
@@ -1649,7 +1819,7 @@ import std::c
 val ROOM: u64 = 16
 
 fn stored<C: copy>(value: &C): u64
-    assert(c::sizeOf<C>() <= ROOM, "a value fits the room") = c::sizeOf<C>()
+    requires(c::sizeOf<C>() <= ROOM, "a value fits the room") = c::sizeOf<C>()
 
 struct Ring<val N> {
     length: i64
@@ -1657,7 +1827,7 @@ struct Ring<val N> {
 
 extend Ring<val N> {
     static fn new(): Ring<N>
-        assert(N > 0 && (N & (N - 1)) == 0, "a power of two") = Ring(length: N)
+        requires(N > 0 && (N & (N - 1)) == 0, "a power of 2") = Ring(length: N)
 }
 
 fn main() = {
@@ -1671,11 +1841,23 @@ fn main() = {
 import std::c
 
 fn stored<C: copy>(value: &C): u64
-    assert(c::sizeOf<C>() <= 16, "a value fits the room") = c::sizeOf<C>()
+    requires(c::sizeOf<C>() <= 16, "a value fits the room") = c::sizeOf<C>()
 
 fn main() = {
     val wide = stored((1, 2, 3))
 }
+```
+
+An `assert` in a body is checked when it runs, and one at the top level
+is checked once ([page 9](09-errors.md#assert)). An `assert` after a
+signature is an error (E0465): what every call requires is written
+`requires`, and `wip fix` changes the word for you.
+
+```wip,error=E0465
+fn twice(x: i64): i64
+    assert(x > 0) = x * 2
+
+fn main() = {}
 ```
 
 ## `@tailrec` and `@inline`

@@ -105,12 +105,12 @@ extend Builder {
 			// A `@tailrec` function's call to itself: the arguments become the
 			// parameters, and control goes back to the top.
 			.Call(args, order, ..) if self.hir.tailCalls.contains(id) => {
-				self.tailCall(args, order)
+				self.tailCall(args, order, id)
 				Value::Unit
 			}
 			// `become f(x)`: the call takes this function's place.
 			.Call(callee, args, order, ..) if self.hir.becomes.contains(id) => {
-				self.becomeCall(callee, args, order)
+				self.becomeCall(callee, args, order, id)
 				Value::Unit
 			}
 			// A body the compiler writes.
@@ -127,7 +127,7 @@ extend Builder {
 			)
 			.Call(callee, args, order, ..) => {
 				val ret = self.program.fns[callee].ret
-				self.call(.Fn(callee), ret, args, order, .None)
+				self.call(.Fn(callee), ret, args, order, .None, self.checkAt(id))
 			}
 			// The function value is found first, then the arguments.
 			.CallValue(callee, args) => {
@@ -457,16 +457,18 @@ extend Builder {
 		_ => false
 	}
 
-	/// A call. An aggregate result is built at `dest`, or in a temporary. The
-	/// arguments are evaluated first, in order; an aggregate one is passed by
-	/// the address of its place, and the callee drops what it owns.
+	/// A call. An aggregate result is built at `dest`, or in a temporary.
+	/// The arguments are evaluated first, in order; an aggregate one is
+	/// passed by the address of its place, and the callee drops what it
+	/// owns. What it requires is checked at `checkAt`.
 	var fn call(
 		callee: Callee,
 		ret: Ty,
 		args: &[ExprId],
 		order: &[u32],
 		dest: Option<Place>,
-	): Value = self.callWith(callee, ret, args, order, dest, .None)
+		checkAt: Option<Span> = .None,
+	): Value = self.callWith(callee, ret, args, order, dest, .None, checkAt)
 
 	/// A `@tailrec` function's call to itself. The arguments are built in
 	/// temporaries first, as any call's are, so a parameter that one of them
@@ -475,13 +477,27 @@ extend Builder {
 	/// this frame needs dropping, the checker has made sure of it, but the
 	/// temporaries of the arguments and of the statements around the call
 	/// are dropped before the jump, as a `return` drops them.
-	var fn tailCall(args: &[ExprId], order: &[u32]) = {
+	var fn tailCall(args: &[ExprId], order: &[u32], call: ExprId) = {
 		var values: Vec<(i64, Place)> = Vec()
 		for i in evaluationOrder(order, args.len()) {
 			val ty = self.ty(args[i])
 			val temp = Place::of(self.temp(ty))
 			self.storeExpr(args[i], temp.clone())
 			values.push((i, temp))
+		}
+		// What the function requires holds of each call, its calls of itself
+		// among them, unless it was checked while the program was compiled.
+		if self.fnId is .Some(function) &&
+			!self.program.fns[function].requirements.isEmpty() &&
+			!self.hir.checkedCalls.contains(call) {
+			var given: Vec<Operand> = [
+				for _ in 0..values.len() do
+					yield Builder::int(0, PTR_U8)
+			]
+			for (i, temp) in values do
+				given[i] = .Copy(temp.clone())
+
+			self.checkRequirements(function, given, self.callPlace(call))
 		}
 		self.dropPendingTemps()
 		for (i, temp) in move values {
@@ -499,7 +515,7 @@ extend Builder {
 	/// is left to drop, the checkers made sure of it; the temporaries the
 	/// arguments and the statements around the call made are dropped before
 	/// the call, which no argument refers to.
-	var fn becomeCall(callee: FnId, args: &[ExprId], order: &[u32]) = {
+	var fn becomeCall(callee: FnId, args: &[ExprId], order: &[u32], call: ExprId) = {
 		var operands: Vec<Option<Operand>> = [
 			for _ in args do
 				yield .None
@@ -515,6 +531,9 @@ extend Builder {
 			for operand in move operands do
 				yield operand.unwrap()
 		]
+		if !self.hir.checkedCalls.contains(call) then
+			self.checkRequirements(callee, given, self.callPlace(call))
+
 		self.dropPendingTemps()
 		self.terminate(.TailCall(callee:, args: given))
 		self.dead = true
@@ -592,10 +611,12 @@ extend Builder {
 		order: &[u32],
 		ret: Ty,
 		dest: Option<Place>,
-	): Value = self.callWith(.Value(function), ret, args, order, dest, pointer)
+	): Value = self.callWith(.Value(function), ret, args, order, dest, pointer, .None)
 
 	/// A call whose first argument may already be an operand: the receiver of
-	/// a call through a `&dyn`.
+	/// a call through a `&dyn`. What the function requires is checked before
+	/// it, at `checkAt`; at nothing where it was checked while the program
+	/// was compiled.
 	var fn callWith(
 		callee: Callee,
 		ret: Ty,
@@ -603,6 +624,7 @@ extend Builder {
 		order: &[u32],
 		dest: Option<Place>,
 		first: Option<Operand>,
+		checkAt: Option<Span>,
 	): Value = {
 		val aggregate = self.isAggregate(ret)
 		val result: Option<Place> = if aggregate {
@@ -611,6 +633,23 @@ extend Builder {
 				.None => Place::of(self.temp(ret))
 			}
 		} else Option::None
+		val .Some(given) = self.arguments(callee, args, order, first) else {
+			return self.callNotReached(ret, result)
+		}
+		if callee is .Fn(id) && checkAt is .Some(place) then
+			self.checkRequirements(id, given, place)
+
+		return self.finishCall(callee, ret, given, result)
+	}
+
+	/// What a call to `callee` is given, an operand for each argument in the
+	/// order of the parameters; nothing where one of them never ends.
+	var fn arguments(
+		callee: &Callee,
+		args: &[ExprId],
+		order: &[u32],
+		first: Option<Operand>,
+	): Option<Vec<Operand>> = {
 		// Evaluated in the order written, passed in the order of the
 		// parameters.
 		var operands: Vec<Option<Operand>> = [
@@ -670,7 +709,7 @@ extend Builder {
 		}
 		self.forgetParts(pending)
 		if died then
-			return self.callNotReached(ret, result)
+			return .None
 
 		var given: Vec<Operand> = Vec()
 		for operand in move operands {
@@ -679,7 +718,81 @@ extend Builder {
 				.None => panic("every argument was evaluated")
 			}
 		}
-		return self.finishCall(callee, ret, given, result)
+		return given
+	}
+
+	/// Where what the call `call` requires is checked: where its name is
+	/// written.
+	fn callPlace(call: ExprId): Span = match self.hir.callPlaces.get(call) {
+		.Some(place) => place
+		.None => self.hir.exprs[call].span
+	}
+
+	/// Where the call `call` checks what it requires, or nothing where that
+	/// was checked while the program was compiled.
+	fn checkAt(call: ExprId): Option<Span> =
+		if self.hir.checkedCalls.contains(call) then .None else self.callPlace(call)
+
+	/// What `callee` requires, each checked by its function with what the
+	/// call passes, `given`, and the call's place, `at`: a value is lent to
+	/// the check, which reads everything through `&`, and a reference is
+	/// passed as it is. Nothing is checked where nothing is required.
+	var fn checkRequirements(callee: FnId, given: &[Operand], at: Span) = {
+		val checks = self.program.fns[callee].requirements.clone()
+		if checks.isEmpty() then
+			return
+
+		// The call's place: its line and column, and its file's and its
+		// function's names, as a `Location` filled at a call is. The check's
+		// last parameter is one.
+		val lent = &self.program.fns[checks[0]].params
+		val location = Place::of(self.temp(lent[lent.len() - 1].ty))
+		val parts: [LocationPart; 4] = [.Line, .Column, .File, .Function]
+		for (field, part) in parts.indexed() {
+			val located = Const::Located(at:, part:, function: self.fnId)
+			self.assign(location.project(.Field(field as u32)), .Use(.Const(located)))
+		}
+		self.checkRequirementsAt(callee, given, .Copy(location))
+	}
+
+	/// What `callee` requires, each checked with what the call passes and
+	/// the `Location` of the call given.
+	var fn checkRequirementsAt(callee: FnId, given: &[Operand], location: Operand) = {
+		val checks = self.program.fns[callee].requirements.clone()
+		if checks.isEmpty() then
+			return
+
+		val params = self.program.fns[callee].params.clone()
+		// The check's parameters, each the `&` it reads one of the callee's
+		// through.
+		val lent = self.program.fns[checks[0]].params.clone()
+		var passed: Vec<Operand> = Vec()
+		for (i, operand) in given.indexed() {
+			val ty = params[i].ty
+			// A reference is passed as it is where the check reads what it
+			// refers to; a value is lent, a reference that a type parameter
+			// stands for among them, which the check reads through one more.
+			val same = match (self.kind(ty), self.kind(lent[i].ty)) {
+				(.Ref(inner: have, ..), .Ref(inner: want, ..)) => have == want
+				_ => false
+			}
+			if same {
+				passed.push(operand.clone())
+				continue
+			}
+			val place: Place = match operand {
+				.Copy(place) => place.clone()
+				_ => {
+					val temp = Place::of(self.temp(ty))
+					self.assign(temp.clone(), .Use(operand.clone()))
+					temp
+				}
+			}
+			passed.push(self.value(lent[i].ty, .AddressOf(place)))
+		}
+		passed.push(location)
+		for check in checks do
+			self.push(.Call(callee: .Fn(check), args: passed.clone(), dest: .None))
 	}
 
 	/// What a C function taking a `ptr<T>` is given for a place lent to it: a

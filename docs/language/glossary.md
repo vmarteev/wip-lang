@@ -206,6 +206,11 @@ A program cannot declare any of them again. [Page 2](02-modules.md#the-prelude)
 reference parameters, written with `lend`: `fn at(i: i64): &i64 = lend
 self.cells[i]`. [Page 7](07-references.md#projections-lending-a-place-out-of-a-call)
 
+**`requires`**: `fn twice(x: i64): i64 requires(x > 0)` states what every
+call must satisfy, a precondition. The compiler checks it at each call,
+before the body runs, and a call that breaks it panics at the caller's
+line. [Page 3](03-functions.md#what-a-call-requires)
+
 **second-class reference**: a `&var` can appear only as an argument. It is
 never a variable's type, a field's type, or a return type. The exceptions
 are a projection's return type and a stored closure that writes, which
