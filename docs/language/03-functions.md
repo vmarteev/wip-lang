@@ -1783,6 +1783,11 @@ fn main() = {
 }
 ```
 
+The prelude's `Sequence` states its `at` this way, so `v[i]` past the end
+of a vector panics at the line of `v[i]`. A write, `v[i] = x`, is checked
+the same way: the writing half of a `lend fn` requires what its reading
+half does, since both lend the same place.
+
 Some functions cannot have a `requires` (E0515). A C function's
 declaration cannot, since the compiler does not call it through Wip: a
 function in Wip that wraps it states what it requires. A method that

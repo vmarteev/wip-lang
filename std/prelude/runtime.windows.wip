@@ -1,38 +1,90 @@
-// The runtime's own on Windows: what C's `main` calls first, and the calls
-// that led to a panic, as Windows walks them.
+// The runtime's own on Windows: what C's `main` calls first, the calls that
+// led to a panic, as Windows walks them, and a stack that overflowed.
 
 import std::libc
 
 /// What C's `main` calls before the program's: the three standard streams
 /// made bytes as they come, where the C library would write `\n` as `\r\n`,
-/// and a console told the text is UTF-8.
+/// a console told the text is UTF-8, and a stack that overflows made ready
+/// for.
 @export("C")
 fn wip_start() = {
 	for fd in 0..3 do
 		libc::setmode(fd as c_int, libc::O_BINARY)
 
 	libc::SetConsoleOutputCP(libc::CP_UTF8)
+	if SANITIZER.isEmpty() {
+		guardStack()
+		libc::AddVectoredExceptionHandler(1, onException)
+	}
 }
 
-/// The address each call that led here returns to, innermost first, into
-/// `frames` while there is room: each frame taken back one call at a time
-/// by its function's unwind information, as a debugger walks them. Windows'
-/// `RtlCaptureStackBackTrace` follows the chain of frame pointers on Arm64,
-/// which code that keeps none breaks, and loses calls. Spliced where it is
-/// called, so that the first is its caller's, where the context is taken,
-/// as a Unix's unwinder gives it first.
+// A stack that overflows raises an exception on the thread whose stack it
+// is, which Windows lets a handler run on what it keeps of that stack: each
+// thread the program starts keeps enough to walk the calls and print them.
+
+/// How much of each thread's stack is kept for the handler of its overflow.
+val FAULT_STACK: u32 = 64 * 1024
+
+/// Keeps room on the calling thread's stack for the handler of its
+/// overflow.
+package fn guardStack() = {
+	if !SANITIZER.isEmpty() then
+		return
+
+	var size = FAULT_STACK
+	libc::SetThreadStackGuarantee(size)
+}
+
+/// Nothing to take back as a thread ends: what is kept is its own stack.
+package fn unguardStack() = {}
+
+/// An exception: a panic where it is a stack's overflow, walked from where
+/// it was raised. Any other is left to the rest.
+fn onException(pointers: ptr<u8>): i32 = {
+	val words = pointers as ptr<u64>
+	val record = words[0] as ptr<u32>
+	if record[0] != libc::STATUS_STACK_OVERFLOW then
+		return libc::EXCEPTION_CONTINUE_SEARCH
+
+	overflowing()
+	var walk = Walk(printing: true)
+	walkFrom(words[1] as ptr<var u64>, walk, true)
+	endCalls(walk.shown)
+	// Nothing more is run: the overflow may have stopped code that holds
+	// a lock that ending the usual way would wait for.
+	libc::exitAtOnce(101)
+}
+
+/// The address each call that led here returns to, innermost first, given
+/// to `walk` until it has enough. Windows' `RtlCaptureStackBackTrace`
+/// follows the chain of frame pointers on Arm64, which code that keeps none
+/// breaks, and loses calls. Spliced where it is called, so that the first
+/// is its caller's, where the context is taken, as a Unix's unwinder gives
+/// it first.
 @inline
-fn collectFrames(frames: &var Frames) = {
+fn collectFrames(walk: &var Walk) = {
 	var room: ContextRoom = [0; CONTEXT_ROOM]
 	// Windows asks for a `CONTEXT` 16 bytes aligned.
 	val start = addressOf<ContextRoom>(room) as i64
 	val context = (if start % 16 == 0 then start else start +% 8) as ptr<var u64>
 	libc::RtlCaptureContext(context as ptr<var u8>)
-	if !frames.tryPush(context[PC_AT] as i64) then
+	walkFrom(context, walk, false)
+}
+
+/// Each frame from `context` out, given to `walk` until it has enough or
+/// the frames end: each taken back one call at a time by its function's
+/// unwind information, as a debugger walks them. The first is the
+/// instruction the context was stopped at where `exact`. The walk ends
+/// where a frame does not move the stack up, as a frame it cannot take
+/// back would not.
+fn walkFrom(context: ptr<var u64>, walk: &var Walk, exact: bool) = {
+	if !note(walk, context[PC_AT] as i64, exact) then
 		return
 
-	while frames.len() < MOST_FRAMES {
+	while true {
 		val pc = context[PC_AT]
+		val stack = context[SP_AT]
 		var base: u64 = 0
 		val function = libc::RtlLookupFunctionEntry(pc, base, null)
 		if function.isNull then
@@ -53,7 +105,11 @@ fn collectFrames(frames: &var Frames) = {
 		}
 
 		val next = context[PC_AT]
-		if next == 0 || next == pc || !frames.tryPush(next as i64) then
+		val above = context[SP_AT]
+		if next == 0 || above < stack || above == stack && next == pc then
+			return
+
+		if !note(walk, next as i64, false) then
 			return
 	}
 }
@@ -71,6 +127,9 @@ val PC_AT: i64 = 0x108 / 8
 
 @target(arch = "arm64")
 val LR_AT: i64 = 0xF8 / 8
+
+@target(arch = "arm64")
+val SP_AT: i64 = 0x100 / 8
 
 /// A leaf, which has no unwind information, returns to its link register.
 @target(arch = "arm64")

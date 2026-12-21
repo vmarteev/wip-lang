@@ -63,7 +63,9 @@ calls only the one that applies: `found.fold(() => 0, (n) => n *
 call, so the function may change the variables it captures.
 
 `unwrap` panics if there is no value, and reports the line that called
-it. Use it only for cases that cannot happen.
+it. On a `Result`, the panic also prints the error, through its `Text`, so
+`unwrap` needs an error type that implements `Text`. Use it only for cases
+that cannot happen.
 
 `asRef()` borrows an option's value in place, as an `Option<&T>`, and
 `map` turns that into whatever view you need. For example, to read an
@@ -1322,7 +1324,7 @@ While a value is leased, it is not in the arena:
 - `get` and `contains` respond as if the value had been removed.
 - Iteration and `len` leave it out.
 - `arena[handle]`, `remove` and a second `lease` panic, with a message
-  saying the value is out on lease. This catches a call that asks for the
+  saying the value is on lease. This catches a call that asks for the
   value it is changing, at the point where it asks.
 
 Dropping a `Leased` without giving it back also panics. Use `pair` for two

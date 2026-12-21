@@ -3,6 +3,62 @@
 This file lists the changes in each published version of Wip, newest
 first.
 
+## 0.27.0 - 2026-12-20
+
+- **One `extend` block for several types.** You can write the types
+  between commas, `extend i8, i16, i32: Hash { ... }`, and each type gets
+  the block's methods and constants, with `Self` naming it. A doc comment
+  and annotations before the block apply to each type's block, so
+  `@target` keeps or drops them together.
+  - The compiler checks the body once for each type. An error it finds
+    for some of them is reported once, worded for the first, with a note
+    that names each type it was found for. A warning true of every type
+    is given once, with a note that says so. A warning true of only some
+    of them is not given, since its fix would break the block for the
+    others.
+  - The compiler rejects a listed type that takes type parameters
+    (E0518), an interface in the list (E0519), and a type named twice,
+    also through C's name for it such as `c_int` for `i32` (E0520).
+  - In the shared body, hover and go to definition answer as in the first
+    type's block, and hover says so. `wip fmt` writes the list on one line
+    if it fits, and otherwise one type to a line.
+  - The standard library uses it: 267 blocks for one number type are now
+    21 lists and 65 blocks, 1,038 lines fewer. No method changed.
+- **A stack that overflows panics.** The program prints "the stack
+  overflowed", the calls that led there, and exits with 101, where before
+  the system ended it with a signal and nothing said. This holds for the
+  first thread and for every thread `std::future` starts, on macOS, iOS,
+  Linux and Windows. A run of the same call is printed three times and
+  then counted, "... the same call 8567 more times", so the list reaches
+  the call that began the recursion. The program ends at once, without
+  running what was registered for its exit. A fault that is not an
+  overflow goes to the handler installed before the program's, such as a
+  C library's, and a sanitized build keeps the sanitizer's own handler.
+- **An index past the end panics at the line of the index.** `v[i]` on a
+  `Vec`, an `InlineVec`, a `Deque` or any `Sequence` now names the
+  caller's line, and an index the compiler knows to be out of range is
+  rejected at compile time (E0517). A slice's range out of bounds names
+  the range: "range 0..9 is out of bounds for length 6".
+- **Breaking: `Result.unwrap` says the error.** It panics with the
+  error's text, "called `unwrap` on a Result that holds an error: too
+  deep", so the error type must implement `Text`, as an error `main`
+  returns already must (E0342).
+- **Messages in plain words.** Every compiler error, warning, label, note
+  and help says what is wrong, why the rule exists and what to do, in
+  common terms. So do the library's panics, `wip --help` and `wip
+  bindgen`'s usage. A command with more to say has its own `--help`;
+  `wip fix --help` lists every fix. An error's trace reads "created in"
+  and "returned from", and an error made while the program reports
+  another no longer replaces its trace.
+- **Fixes.**
+  - `wip bindgen` reads the tree clang 22 writes for `typedef struct {
+    ... } Name;`, which it left out with every function that used it.
+  - On Windows, a temporary directory whose name is still held by a
+    removed one is passed over, where `TempDir::new` failed.
+  - A C function declared under two names no longer gives the second
+    the first's promises about its arguments, which let LLVM turn a
+    valid null into a panic.
+
 ## 0.26.0 - 2026-12-19
 
 - **What a call requires, in the signature.** You can state what every

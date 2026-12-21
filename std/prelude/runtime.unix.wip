@@ -1,23 +1,198 @@
-// The runtime's own on a Unix: what C's `main` calls first, and the calls
-// that led to a panic, as C's unwinder walks them.
+// The runtime's own on a Unix: what C's `main` calls first, the calls that
+// led to a panic, as C's unwinder walks them, and a stack that overflowed,
+// told from another fault.
 
 import std::libc
 
-/// What C's `main` calls before the program's: nothing on a Unix, whose
-/// streams are bytes as they come.
+/// What C's `main` calls before the program's: its streams are bytes as
+/// they come, so only a stack that overflows is made ready for, here.
 @export("C")
-fn wip_start() = {}
+fn wip_start() = {
+	if !SANITIZER.isEmpty() then
+		return
 
-/// The address each call that led here returns to, innermost first, as C's
-/// unwinder walks them, into `frames` while there is room. Spliced where it
-/// is called, so that the first is its caller's.
-@inline
-fn collectFrames(frames: &var Frames) = {
-	libc::_Unwind_Backtrace(noteFrame, addressOf<Frames>(frames))
+	guardStack()
+	// What handled each fault before, kept to hand a fault back to: a
+	// library's handler, installed as it was loaded, that maps a page
+	// where its code faults.
+	val page = libc::sysconf(libc::SC_PAGESIZE)
+	val kept = libc::mmap(
+		null,
+		page as size_t,
+		libc::PROT_READ | libc::PROT_WRITE,
+		libc::MAP_PRIVATE | libc::MAP_ANON,
+		-1,
+		0,
+	)
+	if kept as i64 != libc::MAP_FAILED then
+		runtimeWord(FAULT_ACTIONS)[0] = kept as i64
+
+	handleFault(libc::SIGSEGV)
+	handleFault(libc::SIGBUS)
 }
 
-/// What the unwinder calls for each frame, with the `Frames` it was given.
-fn noteFrame(context: ptr<void>, state: ptr<var void>): c_int = note(
-	referenceAt<Frames>(state),
-	libc::_Unwind_GetIP(context) as i64,
-)
+/// The address each call that led here returns to, innermost first, as C's
+/// unwinder walks them, given to `walk` until it has enough. Spliced where
+/// it is called, so that the first is its caller's.
+@inline
+fn collectFrames(walk: &var Walk) = {
+	libc::_Unwind_Backtrace(noteFrame, addressOf<Walk>(walk))
+}
+
+/// What the unwinder calls for each frame, with the `Walk` it was given:
+/// anything but `_URC_NO_REASON` ends the walk.
+fn noteFrame(context: ptr<void>, state: ptr<var void>): c_int = {
+	var before: c_int = 0
+	val address = libc::_Unwind_GetIPInfo(context, before) as i64
+	return if note(referenceAt<Walk>(state), address, before != 0) then 0 else 1
+}
+
+// A stack that overflows touches the guard below it, and the fault is
+// raised on the thread whose stack it is, which has no room left to handle
+// it: each thread the program starts is given a stack of its own for that,
+// which the handler finds again through `sigaltstack`. A fault at an
+// address just below the thread's stack is an overflow, and panics; any
+// other is the system's to report, as it was with no handler. A program
+// built with a sanitizer leaves the fault to it.
+
+/// How much stack a fault's handler is given: room to walk the calls and
+/// print them.
+val FAULT_STACK: i64 = 64 * 1024
+
+/// The words a fault's stack begins with, below the stack itself: the
+/// lowest address the thread's own stack may grow to; how large a page is;
+/// where the fault's stack was mapped, and how much, to unmap it; and
+/// `FAULT_MARK`.
+val HEADER_WORDS: i64 = 5
+
+/// What the last word of a fault stack's header holds, with the stack's
+/// size of its own, so that a signal stack a library set up is not read as
+/// one of these.
+val FAULT_MARK: i64 = 0x5749_5046_4155_4C54
+
+/// The size of a fault's stack as `sigaltstack` is told it.
+val FAULT_STACK_SIZE: i64 = FAULT_STACK - HEADER_WORDS * 8
+
+/// How far below a thread's stack a fault is still an overflow: a frame
+/// larger than the guard page touches beyond it.
+val OVERFLOW_REACH: i64 = 1024 * 1024
+
+/// Gives the calling thread a stack for a fault's handler.
+package fn guardStack() = {
+	if !SANITIZER.isEmpty() then
+		return
+
+	// Where the stack cannot be found, no fault is taken for its overflow.
+	val low = stackLow()
+	if low == 0 then
+		return
+
+	val page = libc::sysconf(libc::SC_PAGESIZE)
+	val length = page + FAULT_STACK
+	val mapped = libc::mmap(
+		null,
+		length as size_t,
+		libc::PROT_READ | libc::PROT_WRITE,
+		libc::MAP_PRIVATE | libc::MAP_ANON,
+		-1,
+		0,
+	)
+	if mapped as i64 == libc::MAP_FAILED then
+		return
+
+	// Its lowest page is a guard, so that a handler that runs out of room
+	// faults rather than write over what lies below.
+	libc::mprotect(mapped, page as size_t, libc::PROT_NONE)
+	val header = offsetBytes(mapped, page) as ptr<var i64>
+	header[0] = low
+	header[1] = page
+	header[2] = mapped as i64
+	header[3] = length
+	header[4] = FAULT_MARK
+	var stack = libc::SignalStack(
+		base: offsetBytes(header as ptr<u8>, HEADER_WORDS * 8),
+		size: FAULT_STACK_SIZE as size_t,
+	)
+	libc::sigaltstack(addressOf(stack) as ptr<libc::SignalStack>, null)
+}
+
+/// Takes back the stack `guardStack` gave the calling thread, as it ends.
+package fn unguardStack() = {
+	val header = faultHeader()
+	if header.isNull then
+		return
+
+	var none = libc::SignalStack(flags: libc::SS_DISABLE)
+	libc::sigaltstack(addressOf(none) as ptr<libc::SignalStack>, null)
+	libc::munmap(header[2] as ptr<u8>, header[3] as size_t)
+}
+
+/// The words the calling thread's stack for a fault begins with, null where
+/// it has none, or has one that C code set up: its size is another, and
+/// nothing below it is read.
+fn faultHeader(): ptr<i64> = {
+	var current = libc::SignalStack()
+	if libc::sigaltstack(null, addressOf(current) as ptr<var libc::SignalStack>) != 0 ||
+		current.flags & libc::SS_DISABLE != 0 ||
+		current.base.isNull ||
+		current.size as i64 != FAULT_STACK_SIZE {
+		return null
+	}
+	val header = ((current.base as i64) -% HEADER_WORDS *% 8) as ptr<i64>
+	return if header[4] == FAULT_MARK then header else null
+}
+
+/// Handles `signal` with `onFault`, on the thread's stack for a fault,
+/// keeping what handled it before.
+fn handleFault(signal: c_int) = {
+	var action = libc::SignalAction(handler: onFault, flags: libc::SA_SIGINFO | libc::SA_ONSTACK)
+	libc::sigaction(signal, addressOf(action) as ptr<libc::SignalAction>, previousAction(signal))
+}
+
+/// Where what handled `signal` before the program is kept, null where there
+/// is no room for it.
+fn previousAction(signal: c_int): ptr<var libc::SignalAction> = {
+	val kept = runtimeWord(FAULT_ACTIONS)[0]
+	if kept == 0 then
+		return null
+
+	val slot = if signal == libc::SIGSEGV then 0 else 1
+	return offsetBytes(
+		kept as ptr<u8>,
+		slot * (sizeOf<libc::SignalAction>() as i64),
+	) as ptr<var libc::SignalAction>
+}
+
+/// A fault: a panic where the stack overflowed. Any other goes to what
+/// handled it before the program, called from here so that this handler
+/// stays for the next overflow, as a library's that maps the page its code
+/// faulted on expects. Where nothing handled it, the system's handling is
+/// put back, and the instruction that faulted faults again once this
+/// returns.
+fn onFault(signal: c_int, info: ptr<u8>, context: ptr<u8>) = {
+	val address = (offsetBytes(info, libc::SIGINFO_ADDRESS) as ptr<i64>)[0]
+	val header = faultHeader()
+	if !header.isNull &&
+		address >= header[0] -% OVERFLOW_REACH &&
+		address < header[0] +% header[1] {
+		overflowing()
+		printCalls()
+		// Nothing more is run: the overflow may have stopped code that holds
+		// a lock, such as the allocator's, that ending the usual way would
+		// wait for.
+		libc::exitAtOnce(101)
+	}
+	val previous = previousAction(signal)
+	// `SIG_DFL` is 0 and `SIG_IGN` 1: a fault ignored would fault forever,
+	// so either is the system's. Any other is a function, which takes the
+	// fault's information whether or not it asked for it, since a handler
+	// of one argument reads only the first.
+	if !previous.isNull && (previous as ptr<i64>)[0] > 1 {
+		if previous[0].handler is .Some(handler) then
+			handler(signal, info, context)
+
+		return
+	}
+	var plain = libc::SignalAction()
+	libc::sigaction(signal, addressOf(plain) as ptr<libc::SignalAction>, null)
+}

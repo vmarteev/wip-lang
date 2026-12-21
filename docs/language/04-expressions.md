@@ -1046,7 +1046,19 @@ fn main() = {
 
 `x[i]` reads the element at a position, and writes it if the container
 allows. Indexing works on arrays, slices, `Vec`, and any type that
-implements `Sequence`. An index outside the container panics.
+implements `Sequence`. An index outside the container panics, and the
+panic names the line of the index. For a `Sequence`, this is because
+`Sequence.at` requires an index from 0 to below `len()`, which every
+call checks (see [what a call requires](03-functions.md#what-a-call-requires)):
+
+```
+panicked: index 5 is out of bounds for length 1: `Sequence.at` requires `i >= 0 && i < self.len()`
+  at main.wip:14:2
+```
+
+A range outside the container panics too, with the range and the length:
+`range 0..9 is out of bounds for length 6`. A range that starts after it
+ends panics with `range 3..1 starts after it ends`.
 
 ```wip,run
 fn total(values: &[i64]): i64 = {

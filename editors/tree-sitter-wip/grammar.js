@@ -350,7 +350,8 @@ module.exports = grammar({
     ),
 
     // `extend Type: Interface { … }`, `extend [T: Ord] { … }`,
-    // `extend own<T: Clone> { … }`.
+    // `extend own<T: Clone> { … }`, and `extend i8, i16: Hash { … }`, one
+    // block for several types.
     extend_block: $ => seq(
       repeat($.annotation),
       'extend',
@@ -360,6 +361,7 @@ module.exports = grammar({
         seq('[', $.type_parameter, optional(seq(';', field('length', $._type_identifier))), ']'),
         seq('own', $.type_parameters),
       )),
+      repeat(seq(',', field('type', choice($.scoped_type_identifier, $._type_identifier)))),
       optional(seq(':', field('interface', $._interface_name), optional($.type_arguments))),
       field('body', $.declaration_list),
     ),

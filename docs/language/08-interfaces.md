@@ -121,6 +121,103 @@ default. An interface can use it more than once, each time for a separate
 group. The prelude's `Text` is an example: a type implements `toString`
 or `appendTo` ([page 4](04-expressions.md)).
 
+## One block for several types
+
+When several types implement an interface with the same code, you can
+write one `extend` block for all of them. You list the types between
+commas, before the interface:
+
+```wip,run
+interface Describe {
+    fn describe(): String
+}
+
+extend i8, i16, i32: Describe {
+    fn describe(): String = "\(self) is small"
+}
+
+fn main() = {
+    val a: i8 = 3
+    val b: i32 = 70000
+    assert(a.describe() == "3 is small")
+    assert(b.describe() == "70000 is small")
+}
+```
+
+The compiler treats the block as one block for each type, as if you had
+written it out for each of them. Inside the body, `Self` names the type of
+each block. A block without an interface works the same way, and gives
+each type its own methods and constants:
+
+```wip,run
+struct Meters {
+    value: i64
+}
+
+struct Feet {
+    value: i64
+}
+
+extend Meters, Feet {
+    val STEP: i64 = 1
+
+    fn twice(): Self = Self(value: self.value * 2)
+}
+
+fn main() = {
+    assert(Meters(value: 4).twice().value == 8)
+    assert(Feet(value: 5).twice().value == 10)
+    assert(Feet::STEP == 1)
+}
+```
+
+A doc comment and annotations before the block apply to each type's block.
+So `@target(family = "unix")` before a list keeps or drops all of its
+blocks together ([page 2](02-modules.md#a-file-may-be-for-one-target)).
+
+The compiler checks the body once for each type, at the place where it is
+written. If the body is wrong for some of the types, you get one error,
+worded for the first of those types, with a note that names each type it
+was found for:
+
+```wip,error=E0301
+interface Scaled {
+    fn scaled(by: i64): i64
+}
+
+// `f32 * i64` is not defined, so the compiler reports the error once,
+// for `f32` and `f64`.
+extend i32, f32, i64, f64: Scaled {
+    fn scaled(by: i64): i64 = self * by
+}
+
+fn main() = {}
+```
+
+A list names each type once. The compiler compares the types themselves,
+so it rejects a list that names a type twice, even through another name
+for it such as C's `c_int` for `i32` (E0520). It also rejects a type that
+takes type parameters, such as `Vec<T>` (E0518), since every type in the
+list shares one body and none can bring parameters and bounds of its own.
+And it rejects an interface in the list (E0519): a block that extends an
+interface gives methods to every type that implements it, which is a
+different kind of block ([below](#methods-for-every-implementer-where-its-types-allow)).
+
+```wip,error=E0520
+interface Size {
+    fn size(): i64
+}
+
+extend i32, c_int: Size {
+    fn size(): i64 = 4
+}
+
+fn main() = {}
+```
+
+A type in a list implements the interface there, so a separate block of
+the same interface for that type implements it twice (E0340).
+
 ## Constraints
 
 A constraint on a type parameter states which interfaces its type must
@@ -1060,7 +1157,7 @@ Every file can use these interfaces without an import:
 | `Items<type Item>` | a container iterated over as a slice: `for x in container` |
 | `Iterator<type Item>` | values one at a time, with the adapters ([page 10](10-library.md)) |
 | `IntoIterator<type Iter: Iterator>` | a container that gives up its elements, as the iterator `Iter`: `for x in move container` ([page 4](04-expressions.md)) |
-| `Sequence<type Item>` | `len()` and `at(i)`, both constant time: `x[i]` and `for` |
+| `Sequence<type Item>` | `len()` and `at(i)`, both constant time, `at` requiring `i` from 0 to below `len()`: `x[i]` and `for` |
 | `Index<K, type V>` | a lookup whose key is not a position |
 | `Collect<T>` | a collection that a list literal builds where one is expected ([page 1](01-types.md#arrays-and-slices)) |
 | `Template` | what an interpolated literal builds where one is expected ([page 4](04-expressions.md#the-type-a-literal-produces)) |

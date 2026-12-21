@@ -357,8 +357,11 @@ variantField = fieldName ":" type ( "=" expr )? ;
                                          (* a field's `= value` is its default,
                                             as a parameter's *)
 
-extendBlock = "extend" extendType ( ":" path typeArgs? )?
+extendBlock = "extend" extendType ( "," path )* ( ":" path typeArgs? )?
               "{" ( ( method | typeConst ) ( lsep ( method | typeConst ) )* lsep? )? "}" ;
+            (* types after the first, between commas: the block is one for
+               each, `Self` naming it; none takes type parameters, and none
+               is an interface *)
 extendType  = path generics?              (* a type of this module, or an
                                              interface of it, extended under
                                              a condition on its types *)

@@ -81,9 +81,19 @@ fn panicAt(file: str, line: i64, column: i64): never = {
 // line of the call, the call inlined it is in, and whether a panic passes
 // over it.
 
-/// How many calls are shown at most, and how many frames are walked.
+/// How many calls are shown at most, and how many frames are kept for an
+/// allocation's trace.
 val MOST_CALLS: i64 = 64
 val MOST_FRAMES: i64 = 256
+
+/// How many frames a panic's walk goes through at most: a stack that
+/// overflowed is walked to its end, a gigabyte of the smallest frames, so
+/// that its first call is shown.
+val MOST_WALKED: i64 = 1 << 26
+
+/// How many times a call is printed again, the same function at the same
+/// line, as recursion makes it, before the rest of its run is counted.
+val SHOWN_AGAIN: i64 = 2
 
 /// The words a function's entry takes before its rows, the `u32`s a row
 /// takes, and the words a call inlined takes.
@@ -108,38 +118,105 @@ package fn referenceAt<T>(data: ptr<var void>): &var T
 /// The frames the unwinder has given: the address each returns to.
 type Frames = InlineVec<i64, MOST_FRAMES>
 
-/// Notes a frame's return address, while there is room; where there is
-/// none, anything but `_URC_NO_REASON` ends the walk.
-fn note(frames: &var Frames, address: i64): c_int = if frames.tryPush(address) then 0 else 1
+/// A walk of the calls that led here, a frame at a time: each frame's
+/// address kept, for an allocation's trace, while there is room; or each
+/// call printed as it is met, for a panic, so that nothing bounds how many
+/// frames are walked but `MOST_WALKED`.
+struct Walk {
+	printing: bool
+	frames: Frames = InlineVec()
+	shown: Shown = Shown()
+	walked: i64 = 0
+	/// The function the last frame was in: a recursion's frames are all
+	/// in one, so most are found without looking through every entry.
+	last: Found = Found(
+		entry: 0 as ptr<i64>,
+		files: 0 as ptr<i64>,
+		inlined: 0 as ptr<i64>,
+		names: 0,
+	)
+}
+
+/// Takes the frame whose code is at `address`: the address its call
+/// returns to, or, where `exact`, the instruction it was stopped at, as a
+/// fault stops one. Whether the walk goes on.
+fn note(walk: &var Walk, address: i64, exact: bool): bool = {
+	// Each frame is the address its call returns to, one past the call.
+	val returnsTo = if exact then address +% 1 else address
+	if !walk.printing then
+		return walk.frames.tryPush(returnsTo)
+
+	// The call is the instruction before the one it returns to.
+	val at = returnsTo -% 1
+	val last = walk.last.entry
+	val found =
+		if !last.isNull && at >= last[0] && at < last[0] +% last[1] then walk.last else lookUp(at)
+	walk.last = found
+	walk.walked = walk.walked +% 1
+	if walk.walked > MOST_WALKED || walk.shown.count >= MOST_CALLS {
+		walk.shown.cut = !found.entry.isNull
+		return false
+	}
+	if found.entry.isNull then
+		walk.shown.throughC = walk.shown.count > 0
+	else
+		printFrame(walk.shown, found, at -% found.entry[0])
+
+	return true
+}
 
 /// What the calls printed so far are: how many, and whether frames of C
-/// have been passed since the last.
+/// have been passed since the last; the last call printed, its function's
+/// name, its file's and its line, and how many times it has come again
+/// since; and whether calls of Wip's were left unwalked.
 struct Shown {
-	count: i64
-	throughC: bool
+	count: i64 = 0
+	throughC: bool = false
+	lastName: i64 = 0
+	lastFile: i64 = 0
+	lastLine: i64 = 0
+	again: i64 = 0
+	cut: bool = false
 }
 
 /// Prints each call that led here, innermost first, from the function that
 /// panicked out, passing over the runtime's own frames and the code the
 /// compiler writes on its own, such as a drop function. A run of frames of
 /// C between two of Wip's is one line, `in C`; those before the first of
-/// Wip's and after the last say nothing of the program.
+/// Wip's and after the last say nothing of the program. A call that comes
+/// again and again, as recursion makes it, is printed three times and the
+/// rest of its run counted.
 fn printCalls() = {
-	var frames: Frames = InlineVec()
-	collectFrames(frames)
-	var shown = Shown(count: 0, throughC: false)
-	var i = 0
-	while i < frames.len() && shown.count < MOST_CALLS {
-		// The call is the instruction before the one it returns to.
-		val address = frames[i] -% 1
-		val found = lookUp(address)
-		if found.entry.isNull then
-			shown.throughC = shown.count > 0
-		else
-			printFrame(shown, found, address -% found.entry[0])
+	var walk = Walk(printing: true)
+	collectFrames(walk)
+	endCalls(walk.shown)
+}
 
-		i = i +% 1
+/// After the last call printed, the count of the run it ended, and whether
+/// calls were left out after it.
+fn endCalls(shown: &var Shown) = {
+	printAgain(shown)
+	if shown.cut then
+		fwrite("  ... more calls left out\n", 1, stderr())
+}
+
+/// The count of a run of the same call beyond those printed, where it was
+/// longer.
+fn printAgain(shown: &var Shown) = {
+	if shown.again > SHOWN_AGAIN {
+		val more = shown.again -% SHOWN_AGAIN
+		val times: cstring = if more == 1 then "time" else "times"
+		fprintf(stderr(), "  ... the same call %lld more %s\n", more, times)
+		shown.count = shown.count +% 1
 	}
+	shown.again = 0
+}
+
+/// A stack overflowed: the panic's first line, whose calls the platform's
+/// handler of the fault prints after it.
+fn overflowing() = {
+	panicking()
+	fwrite("the stack overflowed\n", 1, stderr())
 }
 
 /// A function's entry, and what the entries of its part share: the files,
@@ -223,7 +300,9 @@ fn printFrame(shown: &var Shown, found: Found, offset: i64) = {
 }
 
 /// `in name (file:line)`, or `in name` where `file` is -1, after `in C` if
-/// frames of C were passed since the last call printed.
+/// frames of C were passed since the last call printed; or nothing, where
+/// it is the same call as the last, come again more than `SHOWN_AGAIN`
+/// times, which `printAgain` counts.
 fn printCall(
 	shown: &var Shown,
 	name: i64,
@@ -232,6 +311,21 @@ fn printCall(
 	file: i64,
 	line: i64,
 ) = {
+	val fileName = if file < 0 then 0 else files[file *% 2]
+	if !shown.throughC &&
+		shown.count > 0 &&
+		name == shown.lastName &&
+		fileName == shown.lastFile &&
+		line == shown.lastLine {
+		shown.again = shown.again +% 1
+		if shown.again > SHOWN_AGAIN then
+			return
+	} else {
+		printAgain(shown)
+		shown.lastName = name
+		shown.lastFile = fileName
+		shown.lastLine = line
+	}
 	if shown.throughC {
 		fwrite("  in C\n", 1, stderr())
 		shown.throughC = false
@@ -290,6 +384,25 @@ fn wip_panic_index(index: i64, length: i64, file: str, line: i64, column: i64): 
 	panicAt(file, line, column)
 }
 
+/// A range outside the elements, or one that starts after it ends. A
+/// `length` of -1 is one not known, as through a C pointer.
+@export("C")
+fn wip_panic_range(start: i64, end: i64, length: i64, file: str, line: i64, column: i64): never = {
+	panicking()
+	when {
+		start > end => fprintf(stderr(), "range %lld..%lld starts after it ends", start, end)
+		length < 0 => fprintf(stderr(), "range %lld..%lld is out of bounds", start, end)
+		else => fprintf(
+			stderr(),
+			"range %lld..%lld is out of bounds for length %lld",
+			start,
+			end,
+			length,
+		)
+	}
+	panicAt(file, line, column)
+}
+
 @export("C")
 fn wip_panic_length(length: i64, file: str, line: i64, column: i64): never = {
 	panicking()
@@ -307,7 +420,7 @@ fn wip_panic_division(file: str, line: i64, column: i64): never = {
 @export("C")
 fn wip_panic_null_text(file: str, line: i64, column: i64): never = {
 	panicking()
-	fwrite("a null C string read as text", 1, stderr())
+	fwrite("a null C string cannot be read as text", 1, stderr())
 	panicAt(file, line, column)
 }
 
@@ -372,10 +485,10 @@ fn wip_panic_narrowing(value: i64, from: i64, to: i64, file: str, line: i64, col
 fn wip_panic_overflow(op: i64, file: str, line: i64, column: i64): never = {
 	panicking()
 	val message = match op {
-		0 => "the sum does not fit"
-		1 => "the difference does not fit"
-		2 => "the product does not fit"
-		_ => "the answer does not fit"
+		0 => "the sum does not fit in its type"
+		1 => "the difference does not fit in its type"
+		2 => "the product does not fit in its type"
+		_ => "the result does not fit in its type"
 	}
 	fwrite(message, 1, stderr())
 	panicAt(file, line, column)

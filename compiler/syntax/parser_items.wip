@@ -78,7 +78,7 @@ extend Parser {
 			name = self.name("the package's name")
 		} else {
 			val diagnostic = self.expected("`package` and the package's name").withNote(
-				"a `package.wip` is annotations and `package NAME`, and nothing else",
+				"a `package.wip` holds only annotations and `package NAME`",
 			)
 			self.report(diagnostic)
 		}
@@ -86,11 +86,11 @@ extend Parser {
 		if name.isSome() && !self.at(.Eof) {
 			val diagnostic = Diagnostic::error(
 				EXPECTED,
-				"a `package.wip` holds nothing after its `package`",
+				"unexpected code after `package` in a `package.wip`",
 				self.span(),
 				"not part of a package's declaration",
 			).withNote(
-				"the package's modules are its directories; `package.wip` only names it and says what it depends on",
+				"a package's modules are its directories. `package.wip` only names the package and declares what it depends on",
 			)
 			self.report(diagnostic)
 		}
@@ -151,11 +151,11 @@ extend Parser {
 		if pubSpan is .Some(pubAt) && !(field && self.at(.Var)) {
 			val diagnostic = Diagnostic::error(
 				MEMBER_SYNTAX,
-				"`pub` and `package` say two things of one item",
+				"an item cannot be both `pub` and `package`",
 				Span::new(pubAt.lo, at.hi),
-				"which one",
+				"choose one",
 			).withNote(
-				"`pub` is everyone's and `package` its package's; together they say a field's reading and its writing, `pub package var`",
+				"`pub` makes an item visible everywhere, and `package` only in its package. Both together apply only to a field, as `pub package var`: everyone can read it, and its package can write it",
 			).withFix("remove `package`", [Edit::replace(Span::new(pubAt.hi, at.hi), "")])
 			self.report(diagnostic)
 			return .None
@@ -170,7 +170,7 @@ extend Parser {
 			MEMBER_SYNTAX,
 			"`package` belongs on a function, a type, an interface, a constant, a field or a method",
 			at,
-			"nothing here is seen or not",
+			"visibility does not apply here",
 		).withFix("remove `package`", [Edit::replace(Span::new(at.lo, at.hi + 1), "")])
 		self.report(diagnostic)
 	}
@@ -195,11 +195,11 @@ extend Parser {
 			val span = self.span()
 			val diagnostic = Diagnostic::error(
 				EXPECTED,
-				"a global variable is not supported yet",
+				"global variables are not supported yet",
 				span,
 				"not a constant",
 			).withNote(
-				"a top-level `val` is a constant, whose value is known where it is written; a variable that lives as long as the program raises questions of its own",
+				"a top-level `val` is a constant, computed at compile time. A variable that lives as long as the program raises questions of its own",
 			).withHelp("write `val`, or declare it inside a function")
 			self.report(diagnostic)
 			self.skipToItem()
@@ -263,9 +263,9 @@ extend Parser {
 				IMPL_KEYWORD,
 				"`impl` is written `extend`",
 				span,
-				"not a word of the language",
+				"not a Wip keyword",
 			).withFix("write `extend`", [Edit::replace(span, "extend")]).withNote(
-				"a type's methods are `extend Type { … }`, and an interface's are `extend Type: Interface { … }`",
+				"a type's methods go in `extend Type { ... }`, and an interface's in `extend Type: Interface { ... }`",
 			)
 			self.report(diagnostic)
 			self.skipBraced()
@@ -468,7 +468,7 @@ extend Parser {
 		if generics.len() != 1 {
 			val diagnostic = Diagnostic::error(
 				EXPECTED,
-				"a box is extended with one type parameter, the type of what it holds",
+				"extending a box takes exactly one type parameter, the type of the value it holds",
 				word.to(self.prevSpan()),
 				if generics.isEmpty() then "no type parameter" else "more than one",
 			).withHelp("write `extend own<T>`")
@@ -536,11 +536,11 @@ extend Parser {
 			val span = self.span()
 			val diagnostic = Diagnostic::error(
 				EXPECTED,
-				"one interface at a time",
+				"an `extend` block can implement only one interface",
 				span,
 				"a second interface",
 			).withNote(
-				"a block is exactly one interface's methods, so that a method belongs to one of them",
+				"an `extend` block holds the methods of exactly one interface, so each method belongs to one interface",
 			).withHelp("write another `extend` block for it")
 			self.report(diagnostic)
 			self.skipBraced()
@@ -584,14 +584,22 @@ extend Parser {
 		}
 		// The type's own parameters: `extend Slots<T>`, `extend Boxed<V>`.
 		val generics = self.genericParams()
+		// `extend i8, i16, i32: Hash { … }`: one block for several types.
+		var listed: Vec<Vec<Name>> = Vec()
+		while self.eat(.Comma) {
+			val .Some(more) = self.listedType() else {
+				self.skipToItem()
+				return .None
+			}
+			listed.push(more)
+		}
+		if !listed.isEmpty() && !generics.isEmpty() then
+			self.listedWithParameters(path.last().unwrap().span.to(self.prevSpan()))
+
 		val (interfaceModule, interfaceName, interfaceArgs) = self.extendedInterface()?
-		val open = self.itemBodyOpen()?
-		val list = BraceList(sep: .Comma, what: "a method", items: "methods", code: SEPARATOR)
-		val (members, close) = self.braceList(open, list, startsMember, (p) => p.member(
-			(q, _, _, annotations) => q.noMember(annotations),
-		))
-		val (_, methods, consts) = splitMembers(members)
-		return ExtendBlock(
+		val bodyAt = self.pos
+		val (methods, consts, close) = self.extendBody()?
+		var block = ExtendBlock(
 			annotations:,
 			sliceOf: .None,
 			boxed: .None,
@@ -605,6 +613,87 @@ extend Parser {
 			derived: .None,
 			span: start.to(close),
 		)
+		if listed.isEmpty() then
+			return block
+
+		// Each listed type's block is the body parsed again, so that each of
+		// its nodes is the block's own while it sits where it is written; the
+		// second reading's diagnostics are the first's, and are dropped.
+		val end = self.pos
+		val reported = self.diagnostics.len()
+		val paired = self.bracePairs.len()
+		val lastError = self.lastErrorAt
+		var types = Vec::of([block.path.clone()])
+		types.append(listed.clone())
+		var copies: Vec<ExtendBlock> = Vec()
+		for (i, more) in listed.indexed() {
+			self.pos = bodyAt
+			val (methods, consts, _) = self.extendBody()?
+			copies.push(ExtendBlock(
+				annotations: block.annotations.clone(),
+				sliceOf: .None,
+				boxed: .None,
+				interfaceName: block.interfaceName,
+				interfaceModule: block.interfaceModule.clone(),
+				interfaceArgs: block.interfaceArgs.clone(),
+				path: more.clone(),
+				generics: Vec(),
+				methods:,
+				consts:,
+				derived: .None,
+				list: BlockList(index: i + 1, types: types.clone()),
+				span: block.span,
+			))
+			self.diagnostics.truncate(reported)
+			self.bracePairs.truncate(paired)
+			self.lastErrorAt = lastError
+		}
+		self.pos = end
+		block.listed = listed
+		block.copies = copies
+		block.list = BlockList(index: 0, types:)
+		return block
+	}
+
+	/// The body of an `extend` block, from its `{`: its methods, its
+	/// constants, and where it closes.
+	var fn extendBody(): Option<(Vec<FnDecl>, Vec<ValDecl>, Span)> = {
+		val open = self.itemBodyOpen()?
+		val list = BraceList(sep: .Comma, what: "a method", items: "methods", code: SEPARATOR)
+		val (members, close) = self.braceList(open, list, startsMember, (p) => p.member(
+			(q, _, _, annotations) => q.noMember(annotations),
+		))
+		val (_, methods, consts) = splitMembers(members)
+		return (methods, consts, close)
+	}
+
+	/// A type after the first in an `extend` of several types: a name, or a
+	/// path, which the checker reports as it does the first's. One with type
+	/// parameters is refused here.
+	var fn listedType(): Option<Vec<Name>> = {
+		var path = Vec::of([self.name("a type name")?])
+		while self.eat(.ColonColon) do
+			path.push(self.name("a type name")?)
+
+		if self.at(.Lt) {
+			val from = path.last().unwrap().span
+			self.genericParams()
+			self.listedWithParameters(from.to(self.prevSpan()))
+		}
+		return path
+	}
+
+	/// Reports a type with parameters in an `extend` of several types.
+	var fn listedWithParameters(span: Span) = {
+		val diagnostic = Diagnostic::error(
+			LISTED_GENERIC,
+			"an `extend` of several types cannot name a type with type parameters",
+			span,
+			"takes type parameters",
+		).withNote(
+			"each type in the list gets the same body, with `Self` that type, so no type can bring parameters and bounds of its own",
+		).withHelp("write a separate block for this type")
+		self.report(diagnostic)
 	}
 
 	/// Expects `{` to open the body of an item; on failure, skips to the next
@@ -680,11 +769,11 @@ extend Parser {
 			val (gapLo, gapHi) = (self.prevSpan().hi, brace.lo)
 			val diagnostic = Diagnostic::error(
 				STRUCT_BODY,
-				"a struct's body starts on the line of its name",
+				"a struct's body must start on the line of its name",
 				brace,
 				"on the next line",
 			).withNote(
-				"a struct with no fields is written without braces, so a `{` on the line after its name would begin nothing",
+				"a struct with no fields has no braces, so a `{` on the line after its name would not start its body",
 			).withFix("move the `{` up", [Edit::replace(Span::new(gapLo, gapHi), " ")])
 			self.report(diagnostic)
 		}
@@ -734,11 +823,11 @@ extend Parser {
 		if varSpan is .Some(at) && pubSpan.isNone() && packageSpan.isNone() {
 			val diagnostic = Diagnostic::error(
 				MEMBER_SYNTAX,
-				"`var` on a field says who else may write it",
+				"`var` on a field needs `pub` or `package`",
 				at,
 				"not exported",
 			).withNote(
-				"a field its module does not export is that module's to read and write; `pub var` is what lets another module write it",
+				"a module can always read and write its own fields, so `var` only marks a field other modules can write, as in `pub var`",
 			).withFix("remove `var`", [Edit::replace(at, "")])
 			self.report(diagnostic)
 		}
@@ -757,19 +846,19 @@ extend Parser {
 			.Plain => return
 			.View(at) => Diagnostic::error(
 				STRUCT_BODY,
-				"a `view struct` borrows through its fields, and this one has none",
+				"a `view struct` needs fields to borrow through, and this one has none",
 				at,
 				"a view of nothing",
 			).withNote(
-				"a struct with no fields borrows nothing, so it is a plain one",
+				"a struct with no fields borrows nothing, so it is a plain struct",
 			).withFix("remove `view`", [Edit::replace(Span::new(at.lo, start.lo), "")])
 			.Extern | .Union => Diagnostic::error(
 				STRUCT_BODY,
-				"C has no struct or union without members",
+				"C does not allow a struct or union without members",
 				start,
-				"C's layout, and nothing in it",
+				"C layout with no members",
 			).withHelp(
-				"a C type whose contents Wip does not know is `type Name` in an `extern \"C\"` block",
+				"declare a C type with unknown contents as `type Name` in an `extern \"C\"` block",
 			)
 		}
 		self.report(diagnostic)
@@ -927,20 +1016,20 @@ extend Parser {
 				val first = unnamed[0]
 				var diagnostic = Diagnostic::error(
 					EXPECTED,
-					"a variant's fields are named",
+					"a variant's field needs a name",
 					first,
-					"a type without a name",
+					"a type with no field name",
 				).withNote(
-					"a field is `name: type`, as a struct's is: a pattern binds it by its name, and a variant built with two or more fields names each",
+					"a variant's field is written `name: type`, like a struct's, because a pattern binds it by name and a variant built with several fields names each one",
 				)
 				for i in 1..unnamed.len() do
 					diagnostic = diagnostic.withSecondary(unnamed[i], "and this")
 
 				if unnamed.len() == 1 && parsed.isEmpty() {
-					val help = "name it, as `value: \(self.text(first))`"
+					val help = "name it, for example `value: \(self.text(first))`"
 					diagnostic = diagnostic.withFix(help, [Edit::insert(first.lo, "value: ")])
 				} else
-					diagnostic = diagnostic.withHelp("name each, as `name: type`")
+					diagnostic = diagnostic.withHelp("name each field, as in `name: type`")
 
 				self.report(diagnostic)
 			} else if parsed.isEmpty() && self.text(close) == ")" {
@@ -1038,7 +1127,7 @@ extend Parser {
 			self.report(
 				Diagnostic::error(
 					TRAILING_PARAM,
-					"a second list takes no `...`",
+					"a second parameter list cannot take `...`",
 					at,
 					"here",
 				).withNote(
@@ -1051,12 +1140,12 @@ extend Parser {
 			self.report(
 				Diagnostic::error(
 					TRAILING_PARAM,
-					"a second list holds no parameter",
+					"empty second parameter list",
 					open.to(close),
-					"an empty list",
+					"no parameter",
 				).withNote(
 					"the second list holds the one parameter a call gives in braces after its parentheses",
-				).withFix("take it away", [Edit::replace(open.to(close), "")]),
+				).withFix("remove it", [Edit::replace(open.to(close), "")]),
 			)
 			return close
 		}
@@ -1064,11 +1153,11 @@ extend Parser {
 			self.report(
 				Diagnostic::error(
 					TRAILING_PARAM,
-					"a second list holds one parameter",
+					"a second parameter list holds only one parameter",
 					extra.span,
-					"a second one",
+					"an extra parameter",
 				).withNote(
-					"a call gives one argument in braces after its parentheses; the others are given in them",
+					"a call passes one argument in braces after its parentheses, and the others inside them",
 				),
 			)
 
@@ -1077,11 +1166,11 @@ extend Parser {
 			self.report(
 				Diagnostic::error(
 					TRAILING_PARAM,
-					"an implicit parameter is not given in braces",
+					"an implicit parameter cannot be passed in braces",
 					given.span,
 					"implicit here",
 				).withNote(
-					"an implicit is filled for the call, so it stands in the first list, after the others",
+					"the compiler fills an implicit parameter for the call, so it belongs in the first list, after the others",
 				),
 			)
 			return close
@@ -1182,11 +1271,11 @@ extend Parser {
 				self.report(
 					Diagnostic::error(
 						SIGNATURE_ASSERT,
-						"what a call requires is written `requires`, not `assert`",
+						"a function's precondition is written `requires`, not `assert`",
 						self.ast.exprs[asked].span,
 						"an `assert` in a signature",
 					).withFix("write `requires`", [Edit::replace(word, "requires")]).withNote(
-						"an `assert` is a statement in a body; a signature says what every call requires",
+						"an `assert` is a statement in a body, while a signature states what every call requires",
 					),
 				)
 			} else if isIdent(self.peek()) &&
@@ -1234,7 +1323,7 @@ extend Parser {
 		if args.len() < 1 || args.len() > 2 {
 			val diagnostic = Diagnostic::error(
 				ASSERT_ARGUMENTS,
-				"`requires` takes a condition and a note, but \(args.len()) were given",
+				"`requires` takes a condition and an optional note, but \(args.len()) arguments were given",
 				span,
 				"not a condition and a note",
 			).withNote(
@@ -1375,11 +1464,11 @@ extend Parser {
 				val at = self.span()
 				val diagnostic = Diagnostic::error(
 					ANNOTATION_SYNTAX,
-					"an annotation takes numbers, strings, `true` or `false`, and names",
+					"an annotation's argument must be a number, a string, `true`, `false` or a name",
 					at,
 					"not a literal",
 				).withNote(
-					"an annotation is read before the program has a meaning, so nothing in it is computed",
+					"the compiler reads an annotation before it analyzes the program, so nothing in it is computed",
 				)
 				self.report(diagnostic)
 				self.bump()
@@ -1445,7 +1534,7 @@ extend Parser {
 					"expected `=` before the function body",
 					brace,
 					"the body starts here",
-				).withNote("a function is declared `fn name(…): T = body`").withFix("add `=`", [
+				).withNote("a function is declared `fn name(...): T = body`").withFix("add `=`", [
 					Edit::insert(brace.lo, "= "),
 				])
 				self.report(diagnostic)
@@ -1456,8 +1545,8 @@ extend Parser {
 					FUNCTION_BODY,
 					"function `\(self.text(sig.name.span))` has no body",
 					Span::at(sig.span.hi),
-					"expected `= …` here",
-				).withHelp("to declare a C function, put it in an `extern \"C\" { … }` block")
+					"expected `= ...` here",
+				).withHelp("to declare a C function, put it in an `extern \"C\" { ... }` block")
 				self.report(diagnostic)
 				self.errorExpr()
 			}
@@ -1531,7 +1620,7 @@ extend Parser {
 		if items.isEmpty() {
 			val diagnostic = Diagnostic::error(
 				IMPORT_LIST,
-				"an import list must name something",
+				"empty import list",
 				open.to(close),
 				"names nothing",
 			).withFix("import the module itself", [Edit::replace(colons.to(close), "")])
@@ -1552,7 +1641,7 @@ extend Parser {
 					"unsupported ABI \(text)",
 					abi,
 					"only \"C\" is supported",
-				).withNote("a library in another language is called through its C interface")
+				).withNote("Wip calls a library in another language through its C interface")
 				self.report(diagnostic)
 			}
 		} else {

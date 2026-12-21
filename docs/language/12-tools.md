@@ -241,7 +241,7 @@ program is linked by Microsoft's linker through `clang`, producing
 is no suitable `clang`, the build reports it before it reads the program:
 
 ```
-error: wip builds with a clang 15 or newer: `clang` is not a clang 15 or newer, or is not there; WIP_CLANG names one
+error: wip needs clang 15 or newer: no `clang` 15 or newer was found on the path. Install one, or set WIP_CLANG to its path
 ```
 
 Every build is split into parts of about a megabyte of LLVM IR. The parts
@@ -839,9 +839,9 @@ like this:
 
 ```
 [E0303] Error: cannot apply `==` to `Result<i64, Wrong>`
-    │ Help 1: `Result<i64, Wrong>` implements `Eq` where `Wrong` does, and `Wrong` does not
-    │ Help 2: write `@derive(Eq)` on `Wrong`, and the compiler writes it field by field
-    │ Note: an implementation may hold only for some type arguments
+    │ Help 1: `Result<i64, Wrong>` implements `Eq` when `Wrong` does, and `Wrong` does not
+    │ Help 2: add `@derive(Eq)` to `Wrong` to have the compiler implement it field by field
+    │ Note: an implementation may apply only to some type arguments
 ```
 
 The note explains why the rule exists, which is the fastest way from an
@@ -865,7 +865,7 @@ file main.wip
 error E0201 `twice` is defined more than once
   primary main.wip:3:4-3:9 defined again here
   secondary main.wip:1:4-1:9 first defined here
-error E0010 digits are separated by one `_`
+error E0010 repeated `_` in a number literal
   primary main.wip:6:13-6:15 more than one `_`
   fix keep one `_`
   edit main.wip:6:13-6:15 _

@@ -466,34 +466,51 @@ fn main(): Result<void, io::IoError> = {
 ## Where an error came from
 
 In a debug build, when an error ends the program, Wip prints after it where
-the error was made and each place that passed it on, innermost first, in
-the same way it prints a panic's calls:
+the error was created and each function that returned it, innermost first,
+in the same way it prints a panic's calls:
 
 ```
 error: no such name
-  made in found (main.wip:1)
-  passed on in total (main.wip:4)
-  passed on in main (main.wip:9)
+  created in found (main.wip:1)
+  returned from total (main.wip:4)
+  returned from main (main.wip:9)
 ```
 
-An error is *made* where an `.Err(…)` is built. Each `?` that returns it
-*passes it on*, including a `?` that converts it through `From`. An `.Err`
-built from what another `.Err` held also passes the error on, so the first
-line still shows where the error was made. Examples are `mapErr`, and a
-`match` that hands the error back as `.Err(e) => .Err(e)`, whether or not
-it wraps `e`. A `?` on an `Option` records nothing, because there is no
-error to report.
+An error is *created* where an `.Err(...)` is built. Each `?` that returns
+it adds a line, including a `?` that converts it through `From`. An `.Err`
+built from what another `.Err` held also adds a line rather than starting
+over, so the first line still shows where the error was created. Examples
+are `mapErr`, and a `match` that hands the error back as
+`.Err(e) => .Err(e)`, whether or not it wraps `e`. A `?` on an `Option`
+records nothing, because there is no error to report.
 
-The runtime records only the last error made on each thread, in a buffer.
-The record holds where the error was made and the 31 places nearest the
-end, with a count of the places left out between them. Suppose you hold an
-error in a variable while another error is made and handled, and then pass
-the first error on: its trace begins where the other error was made. A
-thread starts with no record.
+The runtime records only the last error created on each thread, in a
+buffer. The record holds where the error was created and the 31 functions
+nearest the end, with a count of the calls left out between them. Suppose
+you hold an error in a variable while another error is created and
+handled, and then return the first error: its trace begins where the other
+error was created. A thread starts with no record.
 
-`unwrap` of an error prints the same record after its panic's calls, under
-the heading `where the error came from:`. This is how a test, which returns
-nothing, reports an error that ends it.
+`unwrap` of an error panics with the error's text, so it needs an error
+type that implements `Text`, as `main` does. In a debug build, the panic
+prints the same record after its calls, under the heading `where the error
+came from:`. This is how a test, which returns nothing, reports an error
+that ends it:
+
+```
+panicked: called `unwrap` on a Result that holds an error: too deep
+  at main.wip:21:24
+  in std::prelude::Result.unwrap<i64, str> (std/prelude/result.wip:137)
+  in main (main.wip:21)
+where the error came from:
+  created in deeper (main.wip:14)
+  ... 9 calls left out
+  returned from deeper (main.wip:15)
+```
+
+Building the error's text may create and handle errors of its own. They
+leave the record as it was, so the trace still shows the error that ended
+the program.
 
 A release build records nothing, and prints only the error.
 
@@ -534,13 +551,14 @@ message of its own that names the location:
 - arithmetic that overflows;
 - converting a number to a type that cannot hold it.
 
-If the mistake is the caller's, as with an `unwrap` of nothing, a
-`copyFrom` of a different length or an `atLast` on an empty vector, the
+If the mistake is the caller's, as with an `unwrap` of nothing, an index
+past a vector's end, a `copyFrom` of a different length or an `atLast` on
+an empty vector, the
 location is the line that made the call. The library's line appears among
 the calls below it:
 
 ```
-panicked: unwrap of an Option that holds nothing
+panicked: called `unwrap` on an Option that holds nothing
   at main.wip:5:23
   in std::prelude::Option.unwrap<i64> (std/prelude/option.wip:22)
   in main (main.wip:5)
@@ -562,6 +580,35 @@ generates on its own, such as the code that drops a value. If the calls
 went through C, as with a callback that `qsort` or a library's event loop
 calls, the C frames appear as a single line, `in C`, and the list continues
 with the Wip code that called into C.
+
+When the same call repeats, as recursion makes it, the list shows it three
+times and then counts the rest, so it still reaches the call that started
+the recursion. The list shows at most 64 calls, and says so if it leaves
+any out.
+
+### A stack that overflows
+
+If a thread's stack overflows, as a recursion that never ends does, the
+program panics with `the stack overflowed` and the calls that led there.
+There is no `at` line, because no expression failed. The first call is the
+one that did not fit:
+
+```
+panicked: the stack overflowed
+  in down (main.wip:6)
+  in down (main.wip:6)
+  in down (main.wip:6)
+  ... the same call 8567 more times
+  in deep (main.wip:12)
+  in main (main.wip:18)
+```
+
+This applies to the program's first thread and to every thread that
+`std::future` starts, on every platform. A thread that C started, and a
+program built with `--sanitize`, end as they did before: the sanitizer
+reports the overflow itself. Any other fault, such as a read through a C
+pointer that is null, still ends the program the way the operating system
+ends it.
 
 ## `assert`
 
