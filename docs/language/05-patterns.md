@@ -363,6 +363,58 @@ question: whether a pattern is useful, given the patterns before it. The
 compiler answers it with Maranget's algorithm, which `rustc` and OCaml also
 use.
 
+### A case no value can reach
+
+Some types have no values: `never`, an enum with no variants, and a
+reference to either. A variant with a field of such a type can never be
+made, so a `match` does not need an arm for it. The `.Err` of a
+`Result<T, never>` is one, and `.Ok` alone covers the type. A pattern in
+`val` that leaves out only such variants always matches, and needs no
+`else`:
+
+```wip,run
+struct Meters {
+    value: i64
+}
+
+fn meters(value: i64): Result<Meters, never> = Meters(value:)
+
+fn main() = {
+    val long = match meters(3) {
+        .Ok(m) => m.value
+    }
+    val .Ok(short) = meters(1)
+    assert(long + short.value == 4)
+}
+```
+
+A `match` on a type with no values needs no arm at all. Its type is
+`never`, which fits wherever a value is expected:
+
+```wip
+enum Nothing {}
+
+fn absurd(n: Nothing): i64 = match n {}
+```
+
+If you write an arm for such a case anyway, the compiler warns that it is
+unreachable (E0312), and `wip fix` removes it. It says nothing if the type
+may be different on another target, where the arm may be needed.
+
+The types written in the function decide which cases can be left out. In a
+generic function, `Result<T, E>` still needs an arm for `.Err`, even if
+every caller uses `never` for `E`. The rule also does not look inside a
+struct or a tuple that holds a value of such a type:
+
+```wip,error=E0311
+fn value<T, E>(result: Result<T, E>): T = match move result {
+    .Ok(v) => v
+}
+```
+
+Only memory written by C can hold a value that its type rules out. If a
+`match` or a `val` receives one, the program panics.
+
 ## `val`, and `val … else`
 
 A `val` can take a value apart if the pattern always matches, as a struct
@@ -919,7 +971,7 @@ fn main() = {
 A `val` without `else` and the binding of a `for` loop take apart every
 value they receive, so their patterns cannot test anything:
 
-```wip,error=E0123
+```wip,error=E0434
 fn main() = {
     val found: Option<i64> = .Some(1)
     val .Some(n) = found

@@ -3,6 +3,45 @@
 This file lists the changes in each published version of Wip, newest
 first.
 
+## 0.28.0 - 2026-12-23
+
+- **A lambda's names take a tuple apart.** If a function is expected to
+  take one tuple, a lambda can name the tuple's elements:
+  `rows.any((name, value) => name == "Size" && value > 10)`. Each name is
+  what a `match` would bind, so through a `&var` it writes the element in
+  place. `_` passes over an element, and one name is still the whole
+  tuple. The names take no types of their own, and their number must
+  match the number of elements (E0349).
+- **A case no value can reach needs no arm.** A variant that holds a
+  `never`, or an enum with no variants, can never be made, so `.Ok` alone
+  covers a `Result<T, never>`, and `val .Ok(x) = f()` needs no `else`. An
+  arm for such a case is now unreachable (E0312), and `wip fix` removes
+  it. A `val` whose pattern can fail and has no `else` is now E0434, and
+  E0123 is retired.
+- **A type's members through `Self`.** Among a type's own members,
+  `Self::of(...)`, `Self::ZERO` and `Self::Circle` name the type's static
+  functions, constants and variants. This works in methods, constants and
+  field defaults, and in an `extend` block for several types, where
+  `Self::MAX` is each type's own. In a generic type's block, `Self` has
+  the block's type arguments.
+- **An integer's width in bits, `BITS`.** Every integer type has it beside
+  `MIN` and `MAX`: `u8::BITS` is 8. It has the integer type itself, so it
+  compares with a shift amount directly.
+- **`wip check --tests`** checks a program's tests too, without building
+  or running anything. With `--target`, it checks tests that only another
+  system runs.
+- **`wip fmt` keeps an arm's pattern and guard whole.** A call too long for
+  the arrow's line now moves to the next line, where before the pattern or
+  the guard was broken to make room for it. Formatting a program again
+  may change such arms.
+- **A number out of range, when decoded,** is reported by its limits, "the
+  value is not an integer from 0 to 255", where it was "not a u8". A
+  program that compares this text must change.
+- **Fixes.**
+  - A static function found through a constraint keeps the constraint's
+    type arguments: `T::empty()` through `T: Holder<U>` was rejected
+    (E0315).
+
 ## 0.27.0 - 2026-12-20
 
 - **One `extend` block for several types.** You can write the types

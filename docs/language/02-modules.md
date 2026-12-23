@@ -931,6 +931,26 @@ fn main() = {
 }
 ```
 
+Among the type's own members, you can write `Self::ZERO` for
+`Money::ZERO`, and a constant's type and value can use `Self` as a
+method's can ([page 3](03-functions.md#methods)):
+
+```wip,run
+struct Money {
+    cents: i64
+
+    val ZERO: Self = Self(cents: 0)
+}
+
+extend Money {
+    fn isZero(): bool = self.cents == Self::ZERO.cents
+}
+
+fn main() = {
+    assert(Money(cents: 0).isZero() && !Money(cents: 5).isZero())
+}
+```
+
 An `extend` block that implements an interface cannot hold a constant:
 it holds only what the interface declares, and an interface declares no
 constants. A type with type parameters cannot have constants either, since `Pair::ORIGIN` would not say which `Pair` it

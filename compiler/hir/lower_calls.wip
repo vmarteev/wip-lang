@@ -1061,10 +1061,8 @@ extend Lowerer {
 			.Path(leadingDot: false, segments, typeArgs: .None) => match self.resolvePathQuietly(
 				segments,
 			) {
-				.Item(module, name) if self.moduleTypesContain(
-					module,
-					name.sym,
-				) => self.modules[module].types.get(name.sym).map((f) => f.0)
+				.Item(module, name) if self.moduleTypesContain(module, name.sym) =>
+					self.modules[module].types.get(name.sym).map((f) => f.0)
 				_ => .None
 			}
 			_ => .None
@@ -1159,6 +1157,9 @@ extend Lowerer {
 			.Variant(module, enumName: typeName, variant: member) => {
 				var used = item
 				used.nameSegment = segments.len() - 2
+				if self.selfRefused(module, typeName, member, used) then
+					return self.giveUpItem(used)
+
 				// `T::name(…)` is a function of an interface the type parameter
 				// requires.
 				if self.moduleOf(module) == self.current &&
@@ -1435,8 +1436,12 @@ extend Lowerer {
 	}
 
 	/// The type a path names before `::NAME`: a type of that module, or,
-	/// where the path named this module, the prelude's or a built-in one.
-	fn constOwnerNamed(module: i64, typeName: ast::Name): Option<TypeDef> = {
+	/// where the path named this module, the prelude's or a built-in one,
+	/// or the type `Self` is.
+	var fn constOwnerNamed(module: i64, typeName: ast::Name): Option<TypeDef> = {
+		if self.selfOwner(module, typeName) is .Some((owner, _)) then
+			return owner
+
 		if self.modules[module].types.get(typeName.sym) is .Some((owner, _)) then
 			return owner
 
@@ -1448,6 +1453,43 @@ extend Lowerer {
 
 		val ty = self.builtin(typeName.sym)?
 		return .Builtin(BuiltinOwner::of(self.kind(ty))?)
+	}
+
+	/// Reports `Self::name` where it means nothing: with type arguments of
+	/// its own, which the block's are, and outside a type's members. Whether
+	/// it was.
+	var fn selfRefused(module: i64, typeName: ast::Name, member: ast::Name, used: ItemUse): bool = {
+		if !self.isSelfName(module, typeName) || self.typeParam(typeName.sym).isSome() then
+			return false
+
+		if self.selfOwner(module, typeName) is .Some((owner, _)) &&
+			used.typeArgs is .Some(written) &&
+			written.after == used.nameSegment {
+			val typeText = self.typeName(owner)
+			val name = String::of(self.text(member.sym))
+			self.report(
+				Diagnostic::error(
+					TYPE_ARGUMENT_COUNT,
+					"`Self` is not generic, and takes no type arguments",
+					written.span,
+					"type arguments for `Self`",
+				).withNote(
+					"`Self` is the type with the type arguments of the block it is written in",
+				).withHelp("to give other type arguments, name the type: `\(typeText)<...>::\(name)`"),
+			)
+			if used.rest is .Some(r) then
+				self.infer(r, .None)
+
+			return true
+		}
+		if self.selfTy.isNone() {
+			self.selfOutside(typeName.span)
+			if used.rest is .Some(r) then
+				self.infer(r, .None)
+
+			return true
+		}
+		return false
 	}
 
 	/// A function named through its module: `io::print(1)`.
@@ -1622,7 +1664,14 @@ extend Lowerer {
 		ownerTy: Ty,
 		inference: &var Inference,
 	) = {
-		val .Some(owner) = self.program.ownerOfFn(id) else return
+		val .Some(owner) = self.program.ownerOfFn(id) else {
+			// A variant as a function is no type's, and answers its enum.
+			val ret = self.program.fns[id].ret
+			if self.program.fns[id].interfaceId.isNone() && self.kind(ret) is .Enum(..) then
+				self.unify(ret, ownerTy, inference.tys)
+
+			return
+		}
 		val params: Vec<Ty> = [
 			for (index, param) in generics.indexed() do
 				yield self.intern(

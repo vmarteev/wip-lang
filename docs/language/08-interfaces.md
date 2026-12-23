@@ -171,6 +171,26 @@ fn main() = {
 }
 ```
 
+Because `Self` is each type, `Self::` reaches each type's own static
+functions and constants. One body can use `Self::MAX` and get `i8::MAX`
+for `i8` and `i16::MAX` for `i16`:
+
+```wip,run
+interface Bounded {
+    fn top(): i64
+}
+
+extend i8, i16, u8: Bounded {
+    fn top(): i64 = Self::MAX as i64
+}
+
+fn main() = {
+    val small: i8 = 1
+    val byte: u8 = 1
+    assert(small.top() == 127 && byte.top() == 255)
+}
+```
+
 A doc comment and annotations before the block apply to each type's block.
 So `@target(family = "unix")` before a list keeps or drops all of its
 blocks together ([page 2](02-modules.md#a-file-may-be-for-one-target)).
@@ -886,7 +906,10 @@ fn main() = {
 
 The body is written like a default method's, with the condition in
 scope: `self` is whatever implements the interface, and `T::zero()` and
-`+` are what `T: Add + Zero` promises. If you call the method on a type
+`+` are what `T: Add + Zero` promises. `Self::name(...)` calls a static
+function the interface declares, as in a default method, with the
+interface's own type arguments: in `extend Holder<T: Clone>`,
+`Self::empty()` is the `empty` of `Holder<T>`, with that `T`. If you call the method on a type
 whose type arguments do not meet the condition, the error says which one
 lacks what. The same happens for a call through a constraint that does
 not promise it.

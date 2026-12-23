@@ -606,9 +606,14 @@ panicked: the stack overflowed
 This applies to the program's first thread and to every thread that
 `std::future` starts, on every platform. A thread that C started, and a
 program built with `--sanitize`, end as they did before: the sanitizer
-reports the overflow itself. Any other fault, such as a read through a C
-pointer that is null, still ends the program the way the operating system
-ends it.
+reports the overflow itself. After it prints the calls, the program ends
+at once. It does not run functions registered to run at exit, because the
+overflow may have stopped code that holds a lock they would wait for.
+
+Any other fault, such as a read through a C pointer that is null, still
+ends the program the way the operating system ends it. If a C library
+installed its own handler for the fault before the program started, the
+fault goes to that handler, as it would without Wip.
 
 ## `assert`
 

@@ -746,6 +746,68 @@ You call a method with a dot, and a `static fn` through the type:
 `Counter::by(3)`. A method can be `pub`, which exports it from the module
 like any other name.
 
+Among a type's own members, `Self` names the type, so `Self::by(3)` means
+`Counter::by(3)`. You can reach every member that the type's name
+reaches: a static function, a constant, and a variant, which you can
+build, pass as a function or match. This works in a method, in a lambda
+inside one, in a constant of the type and in a field's default:
+
+```wip,run
+enum Shape {
+    Circle(radius: i64)
+    Square(side: i64)
+
+    static fn unit(): Self = Self::Circle(radius: 1)
+}
+
+extend Shape {
+    fn grown(): Self = match self {
+        Self::Circle(radius) => Self::Circle(radius: radius + 1)
+        Self::Square(side) => Self::Square(side: side + 1)
+    }
+
+    fn size(): i64 = match self {
+        Self::Circle(radius) => radius
+        Self::Square(side) => side
+    }
+
+    static fn squares(sides: Vec<i64>): Vec<Self> = sides.copies()
+        .map(Self::Square)
+        .toVec()
+}
+
+fn main() = {
+    assert(Shape::unit().grown().size() == 2)
+    assert(Shape::squares([3, 4])[1].size() == 4)
+}
+```
+
+In a generic type's block, `Self` is the type with the block's own type
+arguments. In `extend Pair<T>`, `Self::of(a, b)` means
+`Pair<T>::of(a, b)`, with the block's `T`. To make a `Pair` of another
+type, you name the type, as in `Pair::of(1, 2)`, and the compiler infers
+its type arguments as usual. `Self` takes no type arguments of its own
+(E0211):
+
+```wip,error=E0211
+struct Pair<T> {
+    a: T
+    b: T
+}
+
+extend Pair<T> {
+    static fn of(a: T, b: T): Pair<T> = Pair(a:, b:)
+
+    fn numbers(): Pair<i64> = Self<i64>::of(1, 2)
+}
+
+fn main() = {}
+```
+
+Outside a type's methods, constants and field defaults, there is no type
+for `Self` to name, and the compiler rejects it (E0336). That includes a
+field's type.
+
 If the type is expected, as it is for a field, an argument or a `val`
 with a declared type, you can call a `static fn` that returns the type
 with a leading dot and without the type's name, as you write an enum
@@ -885,6 +947,53 @@ fn main() = {
 }
 ```
 
+If a lambda is expected to take one tuple, you can name the tuple's
+elements instead of the whole. Write one name for each element, as you
+would in a `for` loop over the same values:
+
+```wip,run
+fn main() = {
+    val rows = [("Kind", "file"), ("Size", "12")]
+    assert(rows.any((name, value) => name == "Kind" && value == "file"))
+    // `_` passes over an element.
+    assert(rows.any((name, _) => name == "Size"))
+    // One name is the whole tuple.
+    assert(rows.any((row) => row.0 == "Size"))
+}
+```
+
+The names mean what they would mean in a `match` on the tuple. If the
+function lends the tuple to be written, as `&var`, assigning to a name
+writes the element in place. If it gives the tuple by value, a name takes
+its element:
+
+```wip,run
+fn change(pairs: &var [(str, i64)], f: &(pair: &var (str, i64)) => void) = {
+    for i in 0..pairs.len() do
+        f(pairs[i])
+}
+
+fn main() = {
+    var counts = [("a", 1), ("bcd", 2)]
+    // `count` refers to the second element of the pair in `counts`.
+    change(counts, (name, count) => count += name.len())
+    assert(counts[0].1 == 2 && counts[1].1 == 5)
+}
+```
+
+The expected type decides which form you get, so the names have no types
+of their own. It works for tuples only: the fields of a struct already
+have names. A function that takes two parameters does not take a pair, so
+call it from a lambda, `pairs.map((a, b) => add(a, b))`. The number of names
+must match the number of elements:
+
+```wip,error=E0349
+fn main() = {
+    val pairs = [(1, 2)]
+    assert(pairs.any((a, b, c) => a == b))
+}
+```
+
 A type's function is also a value, written through the type as
 `Type::name`, as a module's function is written by its name. A
 `static fn` is the function itself. A method takes its receiver as its
@@ -930,6 +1039,7 @@ type, so that it takes its type arguments as the call did. It is not
 offered:
 
 - when a parameter's type differs from the function's;
+- when the lambda's names are the elements of a tuple;
 - for a function that cannot be a value;
 - when the lambda writes its parameter types.
 

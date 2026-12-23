@@ -17,7 +17,10 @@ The signed integer types are `i8`, `i16`, `i32`, `i64`, `i128` and
 is a keyword.
 
 Each integer type has the constants `MIN` and `MAX`, its smallest and
-largest values. Each float type has these constants:
+largest values, and `BITS`, its width in bits. `BITS` has the integer
+type itself, as the bit counts below do, so you can compare it with a
+shift amount directly. `isize` and `usize` are 64 bits wide on every
+platform Wip builds for. Each float type has these constants:
 
 - `INFINITY` and `NAN`;
 - `MAX`, its largest finite value;
@@ -27,6 +30,7 @@ largest values. Each float type has these constants:
 ```wip,run
 assert(i64::MAX == 9223372036854775807 && u8::MAX == 255 && i8::MIN == -128)
 assert(i64::MAX +% 1 == i64::MIN)
+assert(u8::BITS == 8 && i128::BITS == 128 && usize::BITS == 64)
 assert(f64::INFINITY > f64::MAX && f32::NAN.isNaN())
 assert(1.0 + f64::EPSILON > 1.0 && 1.0 + f64::EPSILON / 2.0 == 1.0)
 ```
@@ -316,7 +320,7 @@ Each one compiles to a single processor instruction:
 | Method | Returns |
 |---|---|
 | `x.countOnes()` | how many of its bits are one |
-| `x.leadingZeros()`, `x.trailingZeros()` | how many zero bits come before its highest one bit, and after its lowest; its width, for 0 |
+| `x.leadingZeros()`, `x.trailingZeros()` | how many zero bits come before its highest one bit, and after its lowest; `BITS`, for 0 |
 | `x.rotateLeft(n)`, `x.rotateRight(n)` | its bits rotated by `n`, with the bits that leave one end coming in at the other |
 | `x.swapBytes()`, `x.reverseBits()` | its bytes, and its bits, in reverse order |
 
@@ -335,7 +339,7 @@ assert(
 assert((0x12345678 as u32).swapBytes() == 0x78563412)
 assert((0x81 as u8).rotateLeft(1) == 3 && (-1 as i8).countOnes() == 8)
 val size: u64 = 1000
-assert(1 << (64 - (size - 1).leadingZeros()) == 1024)
+assert(1 << (u64::BITS - (size - 1).leadingZeros()) == 1024)
 ```
 
 ## `bool` and `char`

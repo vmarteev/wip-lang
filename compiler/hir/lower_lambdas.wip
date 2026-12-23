@@ -594,15 +594,14 @@ extend Lowerer {
 		if expectedFn is .Some((inner, _)) && self.kind(inner) is .Fn(params: list, ret: r, ..) then
 			expected = (self.program.types.list(list).toVec(), r)
 
-		if expected is .Some((expectedParams, _)) && expectedParams.len() != params.len() {
-			self.report(
-				Diagnostic::error(
-					LAMBDA_PARAMS,
-					"this lambda takes \(plural(params.len(), "parameter", "parameters")), but \(self.tyName(hint.unwrap())) is expected here",
-					span,
-					"a different number of parameters",
-				),
-			)
+		val taken: Option<Ty> = match expected {
+			.Some((expectedParams, _)) => self.takenTuple(params, expectedParams)
+			.None => .None
+		}
+		if taken.isNone() &&
+			expected is .Some((expectedParams, _)) &&
+			expectedParams.len() != params.len() {
+			self.wrongCount(params, expectedParams, hint.unwrap(), span)
 			return self.errorExpr(span)
 		}
 		// Each parameter's type: written, or from the expected type.
@@ -613,6 +612,10 @@ extend Lowerer {
 				.Some(first) => self.duplicate(param.name, first)
 				.None => seen.put(param.name.sym, param.name.span)
 			}
+			// An element of the tuple, bound where the body is checked.
+			if taken.isSome() then
+				continue
+
 			val ty: Ty = when {
 				param.ty is .Some(written) => {
 					val resolved = self.resolveTy(written)
@@ -645,6 +648,16 @@ extend Lowerer {
 				nameSpan: param.name.span,
 				ty:,
 				span: param.span,
+				default: .None,
+			))
+		}
+		if taken is .Some(tuple) {
+			val names = params[0].span.to(params[params.len() - 1].span)
+			defs.push(ParamDef(
+				name: Symbol::takenTuple(),
+				nameSpan: names,
+				ty: tuple,
+				span: names,
 				default: .None,
 			))
 		}
@@ -724,6 +737,7 @@ extend Lowerer {
 			expectedRet,
 			closure,
 			self.ast.pathLambdas.contains(exprId),
+			params[0..(if taken.isSome() then params.len() else 0)],
 		)
 		if ownUnwritten && !captures.isEmpty() {
 			// The values kept of the indexes a path works out are named by
@@ -791,7 +805,10 @@ extend Lowerer {
 			.None => valueTy
 			_ => ERROR
 		}
-		self.callsOnly(exprId, id, valueTy, madeTy, expectedRet.isSome(), span)
+		// A function takes the elements one by one, where this takes a tuple.
+		if taken.isNone() then
+			self.callsOnly(exprId, id, valueTy, madeTy, expectedRet.isSome(), span)
+
 		// A kept lambda that captured nothing takes no environment: it is a
 		// plain function value, as it was before it could be kept.
 		var made = closure
@@ -835,6 +852,102 @@ extend Lowerer {
 				self.alloc(.FnRef(id:, typeArgs:), valueTy, span)
 			}
 		}
+	}
+
+	/// The one parameter expected of a lambda, where the names it is written
+	/// with are that tuple's elements: `(name, value) => …` given to a
+	/// function of one pair. A call names one function, so the type expected
+	/// says which they are. Names with types are parameters, and a struct's
+	/// fields have names of their own.
+	fn takenTuple(params: &[ast::LambdaParam], expected: &[Ty]): Option<Ty> = {
+		if params.len() < 2 || expected.len() != 1 || params.any((p) => p.ty.isSome()) then
+			return .None
+
+		return if self.tupleSize(expected[0]) == params.len() then expected[0] else .None
+	}
+
+	/// How many elements the tuple `ty` is, or refers to, has; 0 where it is
+	/// none. Through a reference to a reference too, as a `match` sees it:
+	/// a walk lent to `find` lends each reference it gives.
+	fn tupleSize(ty: Ty): i64 = {
+		var held = ty
+		while self.kind(held) is .Ref(inner, ..) do
+			held = inner
+
+		val .Struct(id, ..) = self.kind(held) else return 0
+		val def = &self.program.structs[id]
+		return if def.isTuple then def.fields.len() else 0
+	}
+
+	/// Reports a lambda with more or fewer names than the function expected
+	/// has parameters, and than its one parameter, a tuple, has elements.
+	var fn wrongCount(params: &[ast::LambdaParam], expected: &[Ty], hint: Ty, span: Span) = {
+		val one = expected.len() == 1
+		val written = plural(params.len(), "name", "names")
+		// Its type waited for an argument that says it, and none did.
+		if one && self.hasError(expected[0]) {
+			self.report(
+				Diagnostic::error(LAMBDA_PARAMS, "the type of the lambda's parameter is not known here", span, "has \(written), but takes one parameter").withNote(
+					"a lambda gets its parameter types from the function type expected where it is written",
+				).withHelp("write one name and its type: `(pair: (i64, i64)) => ...`"),
+			)
+			return
+		}
+		val size = if one then self.tupleSize(expected[0]) else 0
+		if size > 0 && !params.isEmpty() {
+			// As many names as elements, so what is wrong is their types.
+			val typed = params.len() == size
+			self.report(
+				Diagnostic::error(
+					LAMBDA_PARAMS,
+					if typed then
+						"this lambda takes one tuple, so the names of its elements cannot have types"
+					else "this lambda has \(written), but takes one tuple of \(size) elements",
+					span,
+					if typed then "written with types" else "a different number of names",
+				).withHelp(
+					if typed then "remove the types"
+					else "write one name for the tuple, or \(size) for its elements",
+				),
+			)
+			return
+		}
+		self.report(
+			Diagnostic::error(
+				LAMBDA_PARAMS,
+				"this lambda takes \(plural(params.len(), "parameter", "parameters")), but \(self.tyName(hint)) is expected here",
+				span,
+				"a different number of parameters",
+			),
+		)
+	}
+
+	/// Binds a lambda's names to the elements of the tuple `local`, its one
+	/// parameter, as the arm of a `match` on it would: they refer into one
+	/// lent, and take one given by value. The names are in a scope of their
+	/// own, which the caller ends; what is taken apart, and the pattern.
+	var fn takeTuple(local: LocalId, names: &[ast::LambdaParam]): (ExprId, Pattern) = {
+		val ty = self.state.body.locals[local].ty
+		val span = self.state.body.locals[local].span
+		val whole = self.alloc(.Local(local), ty, span)
+		val scrut =
+			if self.kind(ty) is .Ref(..) then self.autoderef(whole)
+			else self.alloc(.Move(whole), ty, span)
+		val binders: Vec<ast::Binder> = [for name in names {
+			val passed = name.name.sym == Symbol::ignored()
+			val pattern: Option<ast::Pattern> =
+				if passed then ast::Pattern(kind: .Wildcard, span: name.span) else .None
+			yield ast::Binder(
+				field: if passed then ast::Name(sym: Symbol::positional(), span: name.span)
+				else name.name,
+				pattern:,
+				span: name.span,
+			)
+		}]
+		self.state.scopes.push(Map())
+		val written = ast::Pattern(kind: .Parens(binders:, rest: false), span:)
+		val binds = Binds(alias: self.aliasKind(scrut), source: scrut, settle: true)
+		return (scrut, self.pattern(written, self.tyOf(scrut), binds))
 	}
 
 	/// A lambda whose body only calls a function with its parameters, each
@@ -986,13 +1099,16 @@ extend Lowerer {
 
 	/// Checks a lambda's body as a function of its own, whose parameters are
 	/// those of its definition `id`, and returns what it captured. Where no
-	/// result is expected, the body's type is the result.
+	/// result is expected, the body's type is the result. `names` are what it
+	/// was written with where they are the elements of its one parameter, a
+	/// tuple, and empty otherwise.
 	var fn checkLambdaBody(
 		id: FnId,
 		body: ast::ExprId,
 		expectedRet: Option<Ty>,
 		capturesAllowed: Option<CaptureKind>,
 		path: bool,
+		names: &[ast::LambdaParam],
 	): Vec<Capture> = {
 		// The enclosing body waits, whole, while this one is checked: a name
 		// this one does not declare is looked for in it, and is a capture.
@@ -1006,8 +1122,11 @@ extend Lowerer {
 			val local = self.declare(p.name, p.ty, .Param, p.nameSpan)
 			self.state.body.params.push(local)
 		}
+		val taken: Option<(ExprId, Pattern)> =
+			if names.isEmpty() then .None
+			else self.takeTuple(self.state.body.params[self.state.body.params.len() - 1], names)
 		// Without an expected result, the body's own type is the lambda's.
-		val value = if expectedRet.isSome() {
+		var value = if expectedRet.isSome() {
 			if self.state.ret == UNIT then
 				self.unitBody(body, id)
 			else
@@ -1030,6 +1149,12 @@ extend Lowerer {
 			}
 			self.program.fns[id].ret = self.state.ret
 			settled
+		}
+		if move taken is .Some((scrut, pattern)) {
+			self.endScope()
+			val (ty, span) = (self.tyOf(value), self.state.body.exprs[value].span)
+			val arms: Vec<Arm> = [Arm(pattern:, guard: .None, body: value, span:)]
+			value = self.alloc(.Match(scrutinee: scrut, arms:), ty, span)
 		}
 		self.state.body.value = value
 		// A lambda that lends a place is a projection of its own: every path

@@ -9,6 +9,7 @@ wip build main.wip -o game       # write an executable
 wip test main.wip                # compile the tests and run them
 wip check main.wip               # report every error, and write nothing
 wip check --target all main.wip  # the same, as every target compiles it
+wip check --tests main.wip       # the same, with the program's tests
 wip build game                   # a package: its directory, with what it depends on
 wip fmt .                        # lay every .wip file out in one way
 wip debug game                   # the debugger, showing Wip's values as they are
@@ -110,7 +111,7 @@ and a build fetches what the lock names
 | `wip build file.wip` | writes an executable, named after the file unless `-o` names it otherwise |
 | `wip build dir` | builds the package whose root is `dir`, under the name the package declares, into that root |
 | `wip test file.wip [filter]` | compiles the program with its `.test.wip` files and runs the `@test` functions; given a package, runs only that package's tests |
-| `wip check file.wip` | reports everything wrong, and writes nothing; given a package, checks every module of it, imported or not; `--target` checks the program as another target compiles it; `--dump-diagnostics` writes the diagnostics in a plain format, [for a tool](#diagnostics); `--dump-hir` writes what the checker made of the program, [for a tool](#the-checked-program), including the standard library's items with `--library` |
+| `wip check file.wip` | reports everything wrong, and writes nothing; given a package, checks every module of it, imported or not; `--target` checks the program as another target compiles it; `--tests` checks its tests too; `--dump-diagnostics` writes the diagnostics in a plain format, [for a tool](#diagnostics); `--dump-hir` writes what the checker made of the program, [for a tool](#the-checked-program), including the standard library's items with `--library` |
 | `wip fmt [paths]` | lays out `.wip` files in one standard way; `--check` writes nothing and fails if any file would change; `-` formats standard input |
 | `wip fix [programs]` | applies the fixes that change no meaning to programs and their tests ([below](#fixes)); `--check` writes nothing and fails if anything would change |
 | `wip doc [program]` | writes the program's documentation as pages, along with its packages' and the standard library's, into `doc` unless `-o` names another directory; `--std` writes the standard library's alone |
@@ -666,6 +667,15 @@ A test takes no parameters and returns nothing. `wip test main.wip`
 builds one program, runs each test in declaration order, and prints a line
 per test.
 
+`wip check` does not read the tests. To check them without building or
+running anything, add `--tests`. With `--target`, it also checks the
+tests that only another system runs, such as those in a `.linux.test.wip`
+file:
+
+```
+wip check --tests --target all main.wip
+```
+
 Given a package, `wip test` and `wip check` load every module of it,
 whether anything imports it yet or not. That is each directory below the
 root that holds `.wip` files, except a hidden directory, `target`, or
@@ -904,7 +914,7 @@ fn main() = {
 A use counts even if it is outside this target and this build. A name
 that only code for another target uses, under `@target(os = "linux")` or
 in a `.linux.wip` file, is used. So is a function that only a test calls,
-even though `wip check` reads no tests.
+even though `wip check` reads no tests without `--tests`.
 
 The compiler does not warn about:
 

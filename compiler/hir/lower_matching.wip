@@ -302,7 +302,7 @@ extend Lowerer {
 				if self.program.types.widens(self.tyOf(hirArms[i].body), t) then
 					hirArms[i].body = self.widen(hirArms[i].body, t)
 		}
-		self.exhaustiveness(scrutTy, file.exprs[scrutinee].span, arms, hirArms)
+		self.exhaustiveness(scrut, file.exprs[scrutinee].span, arms, hirArms)
 		val ty = result.unwrapOr(NEVER)
 		return self.alloc(.Match(scrutinee: scrut, arms: hirArms), ty, span)
 	}
@@ -456,7 +456,7 @@ extend Lowerer {
 		val always =
 			!patternHasError(lowered) &&
 			!self.isPoisoned(scrutTy) &&
-			self.alwaysMatches(lowered, scrutTy)
+			self.alwaysMatches(lowered, scrutTy, .Declared)
 		val tested = if always {
 			self.reportAlwaysTrue(pattern, lowered)
 			Pattern::Error
@@ -538,9 +538,20 @@ extend Lowerer {
 
 		// A pattern that leaves nothing out always matches, so an `else` beside
 		// it never runs, and one that can fail has no path to take without it.
-		val irrefutable = self.alwaysMatches(lowered, scrutTy)
+		val irrefutable = self.alwaysMatches(lowered, scrutTy, .Possible)
+		// Where it leaves out only what no value can be, that is why.
+		val leftOut: Option<String> =
+			if irrefutable && !self.isPoisoned(scrutTy) && lowered !is .Error then
+				self.leftOut([[Shape::of(self.program, lowered, scrutTy)]], [Shape::Wild], scrutTy)
+			else .None
+		if leftOut.isSome() then
+			self.state.body.leavesOut.add(scrut)
+
+		// The `else` may be needed on another target, whose type for what is
+		// left out has values: it is kept there, and never runs here.
+		val elsewhere = leftOut.isSome() && self.mayDifferByTarget(scrut)
 		// A pattern already refused says nothing more.
-		if elseHir.isSome() && irrefutable && lowered !is .Error {
+		if elseHir.isSome() && irrefutable && lowered !is .Error && !elsewhere {
 			val at = elseBlock.unwrap().span
 			self.report(
 				Diagnostic::error(
@@ -549,7 +560,9 @@ extend Lowerer {
 					at,
 					"never reached",
 				).withNote(
-					"a pattern that leaves nothing out, such as a name or a struct or tuple taken apart, cannot fail",
+					leftOut.unwrapOr(
+						"a pattern that leaves nothing out, such as a name or a struct or tuple taken apart, cannot fail",
+					),
 				),
 			)
 		} else if elseHir.isNone() && !irrefutable && lowered !is .Error then
@@ -561,7 +574,7 @@ extend Lowerer {
 					"may not match",
 				).withNote(
 					"`val pattern = value else { ... }` runs the `else` block when the value does not match, and that block must exit",
-				),
+				).withHelp("to test without exiting, write `if value is pattern { ... }`"),
 			)
 
 		return .Guard(scrutinee: scrut, pattern: lowered, elseBlock: elseHir)
@@ -735,7 +748,7 @@ extend Lowerer {
 			val binds = Binds(alias: kind, source:, copy: false, settle: false, variables: false)
 			val lowered = self.pattern(pattern, elem.unwrapOr(ERROR), binds)
 			// Every element is taken apart, so the pattern must match them all.
-			if elem is .Some(t) && !self.alwaysMatches(lowered, t) {
+			if elem is .Some(t) && !self.alwaysMatches(lowered, t, .Possible) {
 				self.report(
 					Diagnostic::error(
 						INVALID_PATTERN,
@@ -802,20 +815,21 @@ extend Lowerer {
 					yield .Wild
 			]
 			val row = Vec::of([Shape::Ctor(ctor: .Variant(variant as u32), fields: wilds)])
-			if useful(self.program, matrix, row, [scrutTy]) is .Some(witness) then
+			if useful(self.program, matrix, row, [scrutTy], .Possible) is .Some(witness) then
 				missing.push(witness.text(self.program, scrutTy, self.interner))
 		}
 		return missing
 	}
 
 	/// Whether a pattern matches every value of its type: nothing is left for
-	/// an `else` or a next arm.
-	fn alwaysMatches(pattern: &Pattern, ty: Ty): bool = {
+	/// an `else` or a next arm. `counted` says whether a variant no value can
+	/// be is one it must match.
+	fn alwaysMatches(pattern: &Pattern, ty: Ty, counted: Counted): bool = {
 		if self.isPoisoned(ty) || pattern is .Error then
 			return true
 
 		val row = Vec::of([Shape::of(self.program, pattern, ty)])
-		return useful(self.program, [row], [Shape::Wild], [ty]).isNone()
+		return useful(self.program, [row], [Shape::Wild], [ty], counted).isNone()
 	}
 
 	/// A pattern where a field name could stand, in a pattern whose type has
@@ -2174,12 +2188,59 @@ extend Lowerer {
 		return .Variant(variant: index, binders: locals)
 	}
 
+	/// Why no value matches `row` and none of `matrix`, though a variant its
+	/// type declares would: "`.Err` holds a `never`, which has no values".
+	/// Nothing where it is not for that.
+	var fn leftOut(matrix: &[Vec<Shape>], row: &[Shape], ty: Ty): Option<String> = {
+		val witness = useful(self.program, matrix, row, [ty], .Declared)?
+		val (owner, variant) = impossibleIn(self.program, witness.shapes[0], ty)?
+		val .Enum(id, args) = self.kind(owner) else return .None
+		val name = String::of(self.text(self.program.enums[id].variants[variant].name))
+		val at = self.program.fieldWithNoValues(owner, variant)?
+		val list = self.program.types.list(args).toVec()
+		val empty = self.program.types.subst(
+			self.program.enums[id].variants[variant].fields[at].ty,
+			list,
+		)
+		return "`.\(name)` holds a value of type \(self.tyName(empty)), which has no values"
+	}
+
+	/// The warning of an arm of a `match` on `scrut` that no value takes, for
+	/// the reason `why`. Not of one the compiler wrote: a derived `match` has
+	/// an arm for each variant, and a path's step through a variant one for
+	/// every other. Nor where the type may be another on another target,
+	/// which may need the arm.
+	var fn warnNoValue(scrut: ExprId, arms: &[ast::Arm], i: i64, why: String) = {
+		val .Some(withComma) = arms[i].withComma else return
+		if self.mayDifferByTarget(scrut) then
+			return
+
+		self.report(
+			Diagnostic::warning(
+				UNREACHABLE_ARM,
+				"unreachable match arm",
+				arms[i].pattern.span,
+				"no value can reach it",
+			).withNote(why).withFix("remove it", [Edit::replace(withComma, "")]),
+		)
+	}
+
 	/// Whether the arms cover every value, and whether each can be reached:
 	/// both are whether a pattern matches something the arms before it do
 	/// not.
-	var fn exhaustiveness(scrutTy: Ty, scrutSpan: Span, astArms: &[ast::Arm], arms: &[Arm]) = {
+	var fn exhaustiveness(scrut: ExprId, scrutSpan: Span, astArms: &[ast::Arm], arms: &[Arm]) = {
+		val scrutTy = self.tyOf(scrut)
 		if self.isPoisoned(scrutTy) then
 			return
+
+		// A type with no values needs no arm, and no arm on it runs.
+		if self.program.hasNoValues(scrutTy) {
+			self.state.body.leavesOut.add(scrut)
+			for i in 0..astArms.len() do
+				self.warnNoValue(scrut, astArms, i, "\(self.tyName(scrutTy)) has no values")
+
+			return
+		}
 
 		var matrix: Vec<Vec<Shape>> = Vec()
 		var hasError = false
@@ -2193,15 +2254,19 @@ extend Lowerer {
 				continue
 			}
 			val row = Vec::of([Shape::of(self.program, arm.pattern, scrutTy)])
-			if useful(self.program, matrix, row, [scrutTy]).isNone() then
-				self.report(
-					Diagnostic::warning(
-						UNREACHABLE_ARM,
-						"unreachable match arm",
-						astArm.pattern.span,
-						"never reached",
-					).withNote("the arms above it match every value this one does"),
-				)
+			if useful(self.program, matrix, row, [scrutTy], .Possible).isNone() {
+				if self.leftOut(matrix, row, scrutTy) is .Some(why) then
+					self.warnNoValue(scrut, astArms, i - 1, why)
+				else if astArm.withComma.isSome() then
+					self.report(
+						Diagnostic::warning(
+							UNREACHABLE_ARM,
+							"unreachable match arm",
+							astArm.pattern.span,
+							"never reached",
+						).withNote("the arms above it match every value this one does"),
+					)
+			}
 
 			// An arm with a guard may not match, whatever its pattern, so it
 			// covers nothing.
@@ -2211,7 +2276,18 @@ extend Lowerer {
 		if hasError then
 			return
 
-		val .Some(witness) = useful(self.program, matrix, [Shape::Wild], [scrutTy]) else return
+		val .Some(witness) = useful(
+			self.program,
+			matrix,
+			[Shape::Wild],
+			[scrutTy],
+			.Possible,
+		) else {
+			if self.leftOut(matrix, [Shape::Wild], scrutTy).isSome() then
+				self.state.body.leavesOut.add(scrut)
+
+			return
+		}
 		// Where whole variants are left out, each is named: that is what an arm
 		// for it would say, and there may be several; so is each run of numbers
 		// or characters no arm has. Anything deeper is one value that no arm
@@ -2235,20 +2311,15 @@ extend Lowerer {
 		// A type with more values than can be listed — text, or a number no arm
 		// narrows — is covered only by a `_` or a name.
 		if missing == "_" {
-			// An enum with no variants has none for an arm to name.
-			val note = if self.kind(self.underRefs(scrutTy)) is .Enum(id, ..) &&
-				self.program.enums[id].variants.isEmpty() {
-				"an enum with no variants has none for an arm to name, so a `match` on it must end with `_` or a name"
-			} else {
-				"a `match` on a value that is not an enum must end with `_` or a name, which matches the values the other arms do not list"
-			}
 			self.report(
 				Diagnostic::error(
 					NON_EXHAUSTIVE_MATCH,
 					"non-exhaustive match on \(self.tyName(scrutTy))",
 					scrutSpan,
 					"needs a `_` arm",
-				).withNote(note),
+				).withNote(
+					"a `match` on a value that is not an enum must end with `_` or a name, which matches the values the other arms do not list",
+				),
 			)
 			return
 		}

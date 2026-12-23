@@ -550,7 +550,8 @@ patternStmt = ( "val" | "var" ) pattern "=" expr ( "else" ( block | branch ) )? 
                                             range or "_" is not read here, and
                                             a name alone is a bindStmt. A
                                             pattern that can fail needs `else`,
-                                            whose block or branch must leave;
+                                            which the checker decides by the
+                                            type of the value, and whose block or branch must leave;
                                             after `var`, each name is a variable
                                             of its own *)
 deferStmt   = "defer" expr ;             (* runs when the block exits *)
@@ -657,7 +658,9 @@ primary     = lambda
 lambda      = "(" ( lambdaParam ( "," lambdaParam )* ","? )? ")"
               ( ":" type )? "=>" expr ;
 lambdaParam = ( IDENT | "_" ) ( ":" type )? ;  (* the type comes from what is
-                                             expected, where it is left out *)
+                                             expected, where it is left out;
+                                             where one tuple is expected, two
+                                             names or more are its elements *)
 
 assertExpr  = "assert" "(" expr ( "," STRING )? ")" ;
                                          (* the condition holds, or the program
@@ -1000,7 +1003,6 @@ rather than the generic "unexpected token" (E0101).
 - A function type written `fn(A, B): R`, or with a parameter that has no
   name (E0121).
 - A positional argument after a named one (E0122).
-- A pattern that can fail, after `val` or `var`, without `else` (E0123).
 - `var` before a name in a pattern that follows `var` (E0136), with a fix
   that removes it. `var` before anything other than a name (E0101).
 - A missing `,` between two arms on one line, as described in R4 (E0104),
